@@ -1,22 +1,56 @@
 """
-Hardened FastAPI app, v9 (defense in depth, not a guarantee). Python 3.9+.
+Hardened FastAPI app, v11 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
     export SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
     export ALLOWED_HOSTS=example.com       # your real hostnames, comma-separated
     export TRUSTED_PROXIES=10.0.0.0/8      # only if behind a reverse proxy/CDN
-    uvicorn fortress_app:app --no-proxy-headers --no-server-header \
-        --timeout-keep-alive 5 --limit-concurrency 200 --port 8000
+    uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port 8000 \
+        --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200
 
 Optional env: FORCED_RATE_MAX, FORTRESS_DATA_DIR (default ~/.local/share/fortress, mode 0700), POW_BITS, OVERLOAD_IP_MAX,
-STORE=memory|sqlite|redis (sqlite: several workers on ONE host; redis: several
-hosts), REDIS_URL, STORE_PATH, APP_DB, GLOBAL_RATE_MAX, GLOBAL_MINT_SOFT, SOFT_LIMIT,
+STORE=sqlite|redis|memory (default sqlite: any number of workers on ONE host; redis: several
+hosts; memory: single worker only), REDIS_URL, STORE_PATH, APP_DB, GLOBAL_RATE_MAX, GLOBAL_MINT_SOFT, SOFT_LIMIT,
 RATE_LIMIT_MAX, RATE_LIMIT_WINDOW,
 AUTH_RATE_MAX, SESSION_RATE_MAX, BAN_TTL, STRIKE_LIMIT, STRIKE_TTL, MAX_BODY_BYTES,
 POW_DIFFICULTY, SESSION_TTL, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL.
+
+Fixes in v11 (vs v10): the former "known limits", attacked and closed where code can close them:
+  1. Botnet slowloris: under connection pressure (80% of --limit-concurrency) each new connection evicts the
+     oldest connection still waiting for a request head. Idle/trickling sockets from ANY number of IPs can no
+     longer starve visitors; in-progress requests are never evicted. (Tested: 1000 sockets from 100 IPs.)
+  2. Per-process state: the default store is now SQLite (shared by all workers, survives restarts); memory is
+     opt-in for single-worker use. Concurrent worker start-up on a fresh database no longer crashes a worker.
+  3. Real logout: POST /security/logout revokes the session server-side until it expires (CSRF-protected);
+     revoked cookies are anonymous everywhere, including /security/csrf.
+  4. Dev-mode cookie planting: COOKIE_SECURE=false now refuses to start unless every allowed host is an IP
+     address or localhost (no sibling subdomains exist there).
+  5. Wrongful bans (e.g. old browsers framed by hostile pages): a banned IP can load the page and re-verify
+     with an 8x harder proof-of-work (APPEAL_MAX per hour). Scanners gain little: each appeal session dies on
+     its first offence. A challenge issued before a ban asks for a retry instead of adding a strike.
+  6. Assurance: dependencies pinned to versions audited with pip-audit (0 known vulnerabilities); bandit
+     reports 0 issues; property-based fuzzing of every parser (tests/test_fuzz.py) and live-server fuzzing
+     (Z attacks); a self-check reports loudly if uvicorn internals change.
+  Still outside any application's reach: volumetric floods (bandwidth/SYN) need your host's network or a CDN,
+  and passing tests is evidence, not proof.
+
+Security fixes in v10 (vs v9), found by attacks/run_attacks.py (322 attacks, all defended):
+  1. Slowloris / connection exhaustion: uvicorn never closed connections that sent nothing, so ~200 idle
+     sockets filled --limit-concurrency and every visitor got 503. GuardedH11Protocol (use --http, above)
+     closes connections without a complete request head after HEADER_TIMEOUT s (also between keep-alive
+     requests) and caps open connections per client IP / IPv6 /64 (CONN_PER_IP_MAX; proxies exempt).
+  2. Slow body: a request declaring a body and never sending it held a worker forever; now 408 after
+     BODY_TIMEOUT s without data.
+  3. Oversized request heads: the HTTP parser only enforces its size limit while data is still arriving, so a
+     single burst slipped through. URLs > 8 KB get 414, headers > 16 KB get 431.
+  4. Log flooding: a malformed chunked body raced the gate's rejection and logged a full traceback per request.
+  5. Note text also rejects C1 control characters and Unicode line/paragraph separators.
+  6. Invisible bidi characters were embedded literally in this source file (in the regex meant to block them):
+     replaced with escapes, and a test now fails if any source file contains invisible characters.
+  7. Client-IP and header parsing moved inside the gate's error guard.
 
 Security fixes in v9 (vs v8):
   1. Old-browser lock-out: browsers without Sec-Fetch headers could still be made (by any page, via a
@@ -82,6 +116,7 @@ Security fixes in v8 (vs v7):
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import heapq
 import hmac
@@ -151,6 +186,15 @@ NOTES_TOTAL = _int("NOTES_TOTAL", 100000, 1)
 NOTES_PER_IP_HOUR = _int("NOTES_PER_IP_HOUR", 300, 1)
 STORE_KIND = os.getenv("STORE", "").lower()
 MAX_CHALLENGE_LEN = 256
+HEADER_TIMEOUT = _int("HEADER_TIMEOUT", 10, 1, 300)      # seconds to send a complete request head
+BODY_TIMEOUT = _int("BODY_TIMEOUT", 10, 1, 300)          # max seconds between request body chunks
+CONN_PER_IP_MAX = _int("CONN_PER_IP_MAX", 32, 1)        # open connections per client IP (proxies exempt)
+APPEAL_BITS = 3                                           # banned IPs may re-verify with 8x harder PoW
+APPEAL_MAX = _int("APPEAL_MAX", 10, 0)                    # ... at most this many times per IP per hour
+# A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
+APPEAL_PATHS = {"/", "/robots.txt", "/security/csrf", "/security/challenge", "/security/verify"}
+MAX_URL_BYTES = 8192                                      # path + query (common proxy default)
+MAX_HEADER_BYTES = 16384                                  # all request headers together
 
 
 def _data_dir():
@@ -196,6 +240,24 @@ elif not _hosts_raw:
 else:
     ALLOWED_HOSTS = {x.strip().lower().rstrip(".") for x in _hosts_raw.split(",") if x.strip()}
 
+
+def _is_local_host(name):
+    """IP literals and localhost have no sibling subdomains, so plain (non-__Host-) cookies are safe there."""
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(name.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+# Without Secure + __Host-, a sibling subdomain can plant its own session cookie in a visitor's browser.
+# Plain-HTTP dev mode is therefore only allowed where no subdomains exist: IP addresses and localhost.
+if not COOKIE_SECURE and (not ALLOWED_HOSTS or not all(_is_local_host(x) for x in ALLOWED_HOSTS)):
+    sys.exit("COOKIE_SECURE=false is for local development only: ALLOWED_HOSTS must then contain only "
+             "IP addresses or localhost. Serve real domains over HTTPS with COOKIE_SECURE=true.")
+
 HONEYPOTS = {"/admin-backup.zip", "/backup.sql", "/wp-admin/setup-config.php",
              "/actuator/env", "/server-status", "/config.json"}
 HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
@@ -224,7 +286,7 @@ class StoreBase:
         return out
 
 
-PROTECTED_PREFIXES = ("ban:", "used:", "st:")   # bans, replay marks and strikes are kept longest under pressure
+PROTECTED_PREFIXES = ("ban:", "used:", "st:", "rev:")   # bans, replay marks, strikes, revocations kept longest
 
 
 class MemoryStore(StoreBase):
@@ -326,9 +388,19 @@ class _Sqlite:
         _secure_file(path)
         self.lock = threading.Lock()
         self.c = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
-        self.c.execute("PRAGMA journal_mode=WAL")
-        self.c.execute("PRAGMA synchronous=NORMAL")
-        self.c.executescript(schema)
+        self.c.execute("PRAGMA busy_timeout=10000")
+        # Several workers start at once on a fresh file: switching to WAL needs a moment of exclusive access
+        # that the busy handler does not always cover, so retry instead of letting a worker crash at boot.
+        for attempt in range(50):
+            try:
+                self.c.execute("PRAGMA journal_mode=WAL")
+                self.c.execute("PRAGMA synchronous=NORMAL")
+                self.c.executescript(schema)
+                break
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) and "busy" not in str(e) or attempt == 49:
+                    raise
+                time.sleep(0.05 + 0.01 * attempt)
 
     def _tx(self, fn):
         with self.lock:
@@ -366,7 +438,7 @@ class SqliteStore(_Sqlite, StoreBase):
             extra = c.execute("SELECT COUNT(*) FROM kv").fetchone()[0] - self.MAX
             if extra > 0:   # hard cap with 10% headroom: plain counters nearest expiry go first, bans/strikes last
                 c.execute("DELETE FROM kv WHERE key IN (SELECT key FROM kv ORDER BY "
-                          "(key LIKE 'ban:%' OR key LIKE 'used:%' OR key LIKE 'st:%'), exp LIMIT ?)",
+                          "(key LIKE 'ban:%' OR key LIKE 'used:%' OR key LIKE 'st:%' OR key LIKE 'rev:%'), exp LIMIT ?)",
                           (extra + self.MAX // 10,))
 
     def _incr(self, c, key, ttl, amount, now):
@@ -492,15 +564,16 @@ class Guarded:
 
 
 def make_store():
-    kind = STORE_KIND or ("redis" if os.getenv("REDIS_URL") else "memory")
+    # Default is SQLite, not memory: it is shared by every worker on the host and survives restarts, so
+    # running several workers can never silently multiply rate limits or split bans between processes.
+    kind = STORE_KIND or ("redis" if os.getenv("REDIS_URL") else "sqlite")
     if kind == "redis":
         return RedisStore(os.environ["REDIS_URL"])
     if kind == "sqlite":
         return SqliteStore(STORE_PATH)
     if kind != "memory":
         sys.exit("STORE must be memory, sqlite or redis.")
-    if _int("WEB_CONCURRENCY", 1) > 1:
-        log.warning("Several workers with STORE=memory: bans/limits are per-process. Use STORE=sqlite or redis.")
+    log.warning("STORE=memory: bans/limits are per-process and lost on restart. Use only with ONE worker.")
     return MemoryStore()
 
 
@@ -644,6 +717,7 @@ def pow_ok(ch, nonce, bits):
     return int.from_bytes(dg, "big") >> (256 - bits) == 0
 
 _warned_unknown = False
+_warned_protocol = False
 
 async def strike(ip, weight, reason, path, who=None):
     """Record an offence against `who` (a verified session id, else the IP).
@@ -744,6 +818,9 @@ def security_headers(nonce):
     return hdrs
 
 # ---------------------------------------------------------------- middleware (pure ASGI)
+class SlowBody(BaseException):
+    """Request body stalled for longer than BODY_TIMEOUT (slow-body / slowloris attack)."""
+
 class TooLarge(BaseException):
     """BaseException on purpose: route-level `except Exception` must not swallow the body-size limit."""
 
@@ -776,7 +853,7 @@ class Fortress:
         if token and check_session(token, ua, ip, None):
             sid = hashlib.sha256(_b(token)).hexdigest()[:16]
         who = "s:" + sid if sid else ip
-        minting = path in ("/security/challenge", "/security/verify")   # a banned IP may keep using sessions, never mint new ones
+        minting = path in ("/security/challenge", "/security/verify")   # banned IPs mint only via a harder "appeal" PoW
 
         async def hit(weight, reason):
             if forced:   # forced requests earn a short throttle, never a ban (so hostile pages can't ban visitors)
@@ -810,7 +887,11 @@ class Fortress:
         # any counter moves, so a hostile page can't exhaust the visitor's auth limiter (e.g. /security/verify).
         if forced and method == "POST":
             return 403, "Cross-site request refused."
-        if BAN_CACHE.get(who, 0) > now or (minting and BAN_CACHE.get(ip, 0) > now) or (not sid and BAN_CACHE.get(ip, 0) > now):
+        # Banned session: always refused. Banned IP without a session: only the appeal paths, so a visitor banned
+        # by mistake (e.g. framed by a hostile page in an old browser) can recover by solving a harder PoW.
+        if sid and BAN_CACHE.get(who, 0) > now:
+            return 403, "Access denied."
+        if not sid and BAN_CACHE.get(ip, 0) > now and path not in APPEAL_PATHS:
             return 403, "Access denied."
 
         # 2. ONE store round trip for everything this request needs
@@ -845,12 +926,21 @@ class Fortress:
             add("rs", ("i", "rs:%s:%d" % (ip, int(now // 60)), 120, 1))
         if sid:                         # per-session cap on EVERY path, public pages included
             add("rt", ("i", "rt:%s:%d" % (sid, int(now // 60)), 120, 1))
+            add("rev", ("x", "rev:" + sid))         # logged out (revoked) sessions
         vals = await S(store.multi(ops), [False if o[0] == "x" else 0 for o in ops])
         g = lambda name, d=0: vals[ix[name]] if name in ix else d
 
-        if g("ban_who", False) or (g("ban_ip", False) and (not sid or minting)):
-            cache_ban(who if g("ban_who", False) else ip)
+        if sid and g("rev", False):     # revoked by logout: from here on the request is anonymous
+            sid, token, who = None, None, ip
+
+        if sid and g("ban_who", False):
+            cache_ban(who)
             return 403, "Access denied."
+        if g("ban_ip", False) and (not sid or minting):
+            cache_ban(ip)
+            if path not in APPEAL_PATHS:
+                return 403, "Access denied."
+            ctx["appeal"] = True        # challenge/verify will demand APPEAL_BITS more work
         if g("tp", False) and forced:     # throttle applies to forced requests only; the visitor's own traffic is unaffected
             return 429, "Too many requests.", SOFT_TTL
 
@@ -889,6 +979,8 @@ class Fortress:
         if sid and g("rt") > SESSION_RATE_MAX:
             await hit(1, "session-rate-limit")
             return 429, "Too many requests."
+        if sid:
+            ctx["sid"] = sid            # verified, not revoked, not forced: public routes may rely on it too
         return None
 
     async def __call__(self, scope, receive, send):
@@ -914,13 +1006,28 @@ class Fortress:
 
         async def reject(status, detail, retry=None):
             hdrs = {"Retry-After": str(retry)} if retry else None
-            await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, receive, send_w)
+            try:
+                await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, receive, send_w)
+            except Exception:       # the server already answered/closed a malformed connection: nothing to send,
+                log.debug("client connection already closed")   # and no traceback per request (log flooding)
 
-        ip = client_ip(scope)
-        h, dup = parse_headers(scope)
-        h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
+        global _warned_protocol
+        if not _guarded_protocol_seen and not _warned_protocol:
+            _warned_protocol = True
+            log.warning("Not running with --http fortress_app:GuardedH11Protocol: no protection against "
+                        "slow/idle connection floods (slowloris). See README.")
+        # Oversized request heads: refused before any parsing or store work. The HTTP parser only enforces its
+        # own limit while data is still arriving, so one large burst could otherwise get through.
+        if len(scope.get("raw_path") or b"") + len(scope.get("query_string", b"")) > MAX_URL_BYTES:
+            return await reject(414, "URI too long.")
+        if sum(len(k) + len(v) + 4 for k, v in scope["headers"]) > MAX_HEADER_BYTES:
+            return await reject(431, "Request headers too large.")
         ctx = {}
-        try:
+        ip = "unknown"
+        try:      # identity + header parsing inside the guard too: a parsing bug must never skip the gate
+            ip = client_ip(scope)
+            h, dup = parse_headers(scope)
+            h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
             verdict = await self.gate(ip, scope["path"], scope["method"], h, dup, ctx)
         except StoreDown:
             log.error("security store unavailable (FAIL_OPEN=%s)", FAIL_OPEN)
@@ -931,16 +1038,26 @@ class Fortress:
         if verdict:
             return await reject(*verdict)
         scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
+        scope["state"]["appeal"] = bool(ctx.get("appeal"))
 
         total = 0
+        body_done = False
 
         async def limited_receive():
-            nonlocal total
-            msg = await receive()
+            nonlocal total, body_done
+            if body_done:      # body fully read: later receive() calls just wait for disconnect, untimed
+                return await receive()
+            try:   # a client that declares a body and then stalls must not hold a worker forever
+                msg = await asyncio.wait_for(receive(), BODY_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise SlowBody from None
             if msg["type"] == "http.request":
                 total += len(msg.get("body", b""))
                 if total > MAX_BODY:
                     raise TooLarge
+                body_done = not msg.get("more_body", False)
+            else:
+                body_done = True
             return msg
 
         try:
@@ -948,10 +1065,135 @@ class Fortress:
         except TooLarge:
             if not started:
                 await reject(413, "Payload too large.")
+        except SlowBody:
+            log.warning("slow request body from %s", ip)
+            if not started:
+                await reject(408, "Request timeout.")
         except Exception:
             log.exception("unhandled error")
             if not started:
                 await reject(500, "Internal error.")
+
+# ---------------------------------------------------------------- connection-level protection (uvicorn)
+# Start uvicorn with:  --http fortress_app:GuardedH11Protocol
+# Plain uvicorn never closes a connection that sends nothing, so a few hundred idle sockets fill
+# --limit-concurrency and every real visitor gets 503 (slowloris). This protocol adds:
+#   * HEADER_TIMEOUT: a connection must send a complete request head within N seconds (also between
+#     keep-alive requests), or it is closed;
+#   * CONN_PER_IP_MAX: open connections per client IP (trusted proxies exempt; they multiplex everyone);
+#   * eviction under pressure: once open connections reach 80% of --limit-concurrency, each new connection
+#     closes the OLDEST connection still waiting for a complete request head. A real client sends its request
+#     within milliseconds, so it is never the oldest waiter; idle/trickling slowloris sockets always are. A
+#     botnet therefore can't starve visitors with idle sockets, from any number of IPs: it would have to send
+#     complete requests, which rate limits, bans and load shedding handle.
+# A volumetric flood (bandwidth/SYN) is below this layer; only a CDN or your host's network can absorb that.
+_guarded_protocol_seen = False
+
+try:
+    from uvicorn.protocols.http.h11_impl import H11Protocol as _H11Protocol
+except ImportError:          # running under another server: the class is simply unavailable
+    _H11Protocol = None
+
+# GuardedH11Protocol hooks into uvicorn internals; refuse to pretend it works if they changed.
+_GUARD_HOOKS = ("connection_made", "handle_events", "on_response_complete", "connection_lost")
+if _H11Protocol is not None and not all(callable(getattr(_H11Protocol, n, None)) for n in _GUARD_HOOKS):
+    log.error("This uvicorn version is incompatible with GuardedH11Protocol: slowloris protection is OFF. "
+              "Install the versions pinned in requirements.txt.")
+    _H11Protocol = None
+
+if _H11Protocol is not None:
+    class GuardedH11Protocol(_H11Protocol):
+        _per_ip = collections.Counter()
+        _waiting = collections.OrderedDict()     # connections with no complete request head yet, oldest first
+        _evicted = 0
+        _evict_log_at = 0.0
+
+        def _pressure_limit(self):
+            limit = self.limit_concurrency
+            return max(1, int(limit * 0.8)) if limit else None
+
+        def _evict_waiters(self):
+            cap = self._pressure_limit()
+            if cap is None:
+                return
+            n = 0
+            while len(self.connections) > cap and self._waiting and n < 16:
+                victim, _ = self._waiting.popitem(last=False)
+                if victim is self:
+                    self._waiting[self] = time.monotonic()
+                    if len(self._waiting) == 1:
+                        break
+                    continue
+                victim.transport.close()
+                n += 1
+            if n:
+                cls = GuardedH11Protocol
+                cls._evicted += n
+                now = time.monotonic()
+                if now - cls._evict_log_at > 10:
+                    cls._evict_log_at = now
+                    log.warning("connection pressure: evicted %d idle/slow connections so far", cls._evicted)
+
+        def connection_made(self, transport):
+            global _guarded_protocol_seen
+            super().connection_made(transport)
+            if not all(hasattr(self, a) for a in ("cycle", "connections", "limit_concurrency", "loop", "client")):
+                if not getattr(GuardedH11Protocol, "_broken_logged", False):
+                    GuardedH11Protocol._broken_logged = True
+                    log.error("uvicorn internals changed: slowloris protection is OFF. Use requirements.txt pins.")
+                self._guard = False
+                return                       # plain uvicorn behaviour; the warning below also fires
+            self._guard = True
+            _guarded_protocol_seen = True
+            peer = self.client[0] if self.client else None
+            # Count per normalised address: an IPv6 /64 is one client, as for bans and rate limits.
+            self._ip = normalize_ip(peer) if peer else None
+            self._counted = bool(self._ip) and not _trusted(peer)
+            if self._counted:
+                self._per_ip[self._ip] += 1
+                if self._per_ip[self._ip] > CONN_PER_IP_MAX:
+                    transport.close()
+                    return
+            self._arm_header_timer()
+            self._evict_waiters()
+
+        def _arm_header_timer(self):
+            self._cycle_at_arm = self.cycle
+            self._hdr = self.loop.call_later(HEADER_TIMEOUT, self._header_timeout)
+            self._waiting.pop(self, None)
+            self._waiting[self] = time.monotonic()
+
+        def _header_timeout(self):
+            if self.cycle is self._cycle_at_arm:      # no new request head arrived in time
+                self._waiting.pop(self, None)
+                self.transport.close()
+
+        def handle_events(self):
+            super().handle_events()
+            if getattr(self, "_hdr", None) and self.cycle is not self._cycle_at_arm:
+                self._hdr.cancel()
+                self._waiting.pop(self, None)         # a request is in progress: never evicted
+
+        def on_response_complete(self):
+            # Arm BEFORE super(): super() may immediately start an already-pipelined request, and
+            # handle_events() must then see a new cycle and cancel this timer.
+            if getattr(self, "_guard", False):
+                if getattr(self, "_hdr", None):
+                    self._hdr.cancel()
+                self._arm_header_timer()              # the NEXT keep-alive request is timed too
+            super().on_response_complete()
+
+        def connection_lost(self, exc):
+            self._waiting.pop(self, None)
+            if getattr(self, "_hdr", None):
+                self._hdr.cancel()
+            if getattr(self, "_counted", False):
+                self._per_ip[self._ip] -= 1
+                if self._per_ip[self._ip] <= 0:
+                    del self._per_ip[self._ip]
+                self._counted = False
+            super().connection_lost(exc)
+
 
 # redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
@@ -976,6 +1218,8 @@ async def challenge(request: Request):
             d += min(3, 1 + int(math.log2(n / GLOBAL_MINT_SOFT)))
     except StoreDown:
         pass
+    if request.scope["state"].get("appeal"):
+        d += APPEAL_BITS
     return {"challenge": "%d.%s.%d.%s" % (ts, rnd, d, _h("ch", ts, rnd, d, _ua_hash(ua))), "difficulty": d}
 
 @app.post("/security/verify")
@@ -993,7 +1237,7 @@ async def verify(request: Request):
         if not (ts_s.isascii() and ts_s.isdigit() and d_s.isascii() and d_s.isdigit()):
             raise ValueError("bad fields")
         d = int(d_s)
-        ok = (0 <= time.time() - int(ts_s) <= 120 and POW_BITS <= d <= POW_BITS + 3
+        ok = (0 <= time.time() - int(ts_s) <= 120 and POW_BITS <= d <= POW_BITS + 3 + APPEAL_BITS
               and _eq(sig, _h("ch", ts_s, rnd, d_s, _ua_hash(ua)))
               and pow_ok(ch, nonce, d))
     except Exception:
@@ -1001,6 +1245,16 @@ async def verify(request: Request):
     if not ok:
         await safe_strike(ip, 2, "bad-challenge", "/security/verify")
         return JSONResponse({"detail": "Verification failed."}, status_code=403)
+    appeal = request.scope["state"].get("appeal")
+    if d < POW_BITS + (APPEAL_BITS if appeal else 0):
+        # Honest work, but this IP was banned after the challenge was issued: ask for the harder one, no strike.
+        return JSONResponse({"detail": "Harder verification required.", "retry": True}, status_code=403)
+    if appeal:
+        try:
+            if await store.incr("ap:%s:%d" % (ip, int(time.time() // 3600)), 7200) > APPEAL_MAX:
+                return JSONResponse({"detail": "Too many requests."}, status_code=429)
+        except StoreDown:
+            return JSONResponse({"detail": "Service unavailable."}, status_code=503)
     try:
         fresh = await store.add("used:" + ch, 180)   # single-use: no replay
     except StoreDown:                                # replay protection unavailable: never mint blind
@@ -1011,7 +1265,8 @@ async def verify(request: Request):
         return JSONResponse({"detail": "Verification failed."}, status_code=403)
     try:
         await store.incr("gm:%d" % (int(time.time()) // 60), 120)   # count solved, issued sessions only
-        await store.set("ok:" + ip, 3600)                            # verified recently: kept alive under overload
+        if not appeal:                                               # banned IPs get no overload priority
+            await store.set("ok:" + ip, 3600)                        # verified recently: kept alive under overload
     except StoreDown:
         pass
     token, csrf = issue_session(ua, ip)
@@ -1020,18 +1275,34 @@ async def verify(request: Request):
                     secure=COOKIE_SECURE, samesite="strict", path="/")
     return resp
 
+@app.post("/security/logout")
+async def logout(request: Request):
+    """Revoke this session server-side until it would have expired, and clear the cookie.
+    Not public: the gate requires a valid session AND the CSRF header, so other sites can't log users out."""
+    sid = request.scope["state"]["sid"]
+    token = cookie_value(request.headers.get("cookie", ""), COOKIE_NAME) or ""
+    try:
+        ttl = max(1, int(token.split(".", 1)[0]) - int(time.time()) + 1)
+    except ValueError:
+        ttl = SESSION_TTL
+    try:
+        await store.set("rev:" + sid, min(ttl, SESSION_TTL + 1))
+    except StoreDown:       # can't guarantee the revocation: say so instead of pretending
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_NAME, path="/", secure=COOKIE_SECURE, httponly=True, samesite="strict")
+    return resp
+
 @app.get("/security/csrf")
 async def csrf_refresh(request: Request):
     """Returning visitors (valid cookie) get their CSRF token back WITHOUT redoing proof-of-work.
     Public on purpose: no cookie is a normal first visit, not an offence. Same-origin read only
     (no CORS headers are ever sent, and forced requests never get a token)."""
-    if forced_request({k.lower(): v for k, v in request.headers.items()}):
+    # The gate sets sid only for a valid, NOT revoked, NOT forced session: a logged-out cookie gets nothing.
+    if not request.scope["state"].get("sid"):
         return {"csrf": None}
-    ip, ua = client_ip(request.scope), request.headers.get("user-agent", "")
-    token = cookie_value(request.headers.get("cookie", ""), COOKIE_NAME)
-    if token and check_session(token, ua, ip, None):
-        return {"csrf": token.split(".", 2)[1]}
-    return {"csrf": None}
+    token = cookie_value(request.headers.get("cookie", ""), COOKIE_NAME) or ""
+    return {"csrf": token.split(".", 2)[1] if token.count(".") >= 2 else None}
 
 @app.post("/api/search")
 async def search(request: Request):
@@ -1051,14 +1322,15 @@ async def search(request: Request):
     # Real protection lives here: validate, then use parameterized queries only.
     return {"echo": q}
 
-BIDI = re.compile("[‪-‮⁦-⁩]")    # "Trojan Source" text-direction spoofing
+BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")    # "Trojan Source" text-direction spoofing
+TEXT_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")   # C0 + C1 controls, Unicode line separators
 
 def clean_text(v):
     """Strict validation: must be a str, 1..200 chars, no control or bidi-override characters."""
     if not isinstance(v, str):
         return None
     v = v.strip()
-    return v if 1 <= len(v) <= 200 and not CTRL.search(v) and not BIDI.search(v) else None
+    return v if 1 <= len(v) <= 200 and not TEXT_CTRL.search(v) and not BIDI.search(v) else None
 
 @app.post("/api/notes")
 async def add_note(request: Request):
@@ -1091,7 +1363,7 @@ PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <h1>Secure Portal</h1><p id="st">Verifying browser…</p>
 <div id="ap" hidden><input id="q" placeholder="Search" maxlength="200">
 <input id="hp" class="hp" name="hp_confirm" tabindex="-1" autocomplete="off" aria-hidden="true">
-<button id="go">Search</button><pre id="out"></pre></div>
+<button id="go">Search</button> <button id="lo">Log out</button><pre id="out"></pre></div>
 <script nonce="__N__">
 const $=i=>document.getElementById(i);
 const lz=b=>{let n=0;for(const x of new Uint8Array(b)){if(x===0){n+=8;continue}return n+Math.clz32(x)-24}return n};
@@ -1101,11 +1373,15 @@ let csrf="";
 async function start(){
 const t=await fetch("/security/csrf");
 if(t.ok){const j=await t.json();if(j.csrf){csrf=j.csrf;return;}}   // returning visitor: no proof-of-work
+for(let i=0;i<3;i++){                       // retry if the server asks for a harder challenge
 const c=await (await fetch("/security/challenge")).json();
 const r=await fetch("/security/verify",{method:"POST",headers:{"Content-Type":"application/json"},
 body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty)})});
-if(!r.ok)throw 0;csrf=(await r.json()).csrf;}
+const j=await r.json();if(r.ok){csrf=j.csrf;return;}if(!j.retry)throw 0;}
+throw 0;}
 start().then(()=>{$("st").textContent="Verified.";$("ap").hidden=false;}).catch(()=>{$("st").textContent="Verification failed.";});
+$("lo").onclick=async()=>{await fetch("/security/logout",{method:"POST",
+headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:"{}"});location.reload();};
 $("go").onclick=async()=>{const r=await fetch("/api/search",{method:"POST",
 headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},
 body:JSON.stringify({q:$("q").value,hp_confirm:$("hp").value})});

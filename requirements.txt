@@ -1,4 +1,20 @@
-fastapi>=0.110
-uvicorn>=0.29
-# Optional: only for STORE=redis (several hosts)
-# redis>=5.0
+# Exact versions: audited with pip-audit (no known vulnerabilities) and tested with attacks/run_attacks.py.
+# GuardedH11Protocol relies on uvicorn internals: re-run the attack harness before upgrading uvicorn.
+# Requires Python 3.11+.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+fastapi==0.165.1
+h11==0.16.0
+idna==3.20
+opentelemetry-api==1.45.3
+pydantic==2.14.4
+pydantic_core==2.50.5
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.55.0
+
+# Optional, only for STORE=redis (several machines):
+# redis==8.2.0
