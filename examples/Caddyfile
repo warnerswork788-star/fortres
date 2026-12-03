@@ -1,0 +1,38 @@
+# Fortress in plug-in (forward-auth) mode behind Caddy. Edit:
+#   example.com -> your domain    127.0.0.1:3000 -> your app    127.0.0.1:8000 -> Fortress
+# Start Fortress with FORWARD_AUTH=caddy TRUSTED_PROXIES=127.0.0.1 (Caddy's address as Fortress sees it).
+example.com {
+	request_body {
+		max_size 10MB
+	}
+	# Fortress's browser check is served by Fortress; its decision endpoint is never reachable from outside.
+	handle /.fortress/auth {
+		respond 404
+	}
+	handle /.fortress/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+	handle {
+		# "route" keeps these steps in this exact order (Caddy would otherwise run forward_auth first, and the
+		# header removal below would then delete the headers Fortress just added)
+		route {
+			# drop client-sent copies, so your app only ever sees Fortress's values
+			request_header -X-Fortress-Verified
+			request_header -X-Fortress-Crawler
+			request_header -X-Fortress-Auth
+			request_header -X-Original-URL
+			request_header -X-Original-URI
+			request_header -X-Rewrite-URL
+			request_header -X-HTTP-Method-Override
+			request_header -X-HTTP-Method
+			request_header -X-Method-Override
+			request_header -Forwarded
+			request_header -True-Client-IP
+			forward_auth 127.0.0.1:8000 {
+				uri /.fortress/auth
+				copy_headers X-Fortress-Verified X-Fortress-Crawler X-Fortress-Auth
+			}
+			reverse_proxy 127.0.0.1:3000
+		}
+	}
+}

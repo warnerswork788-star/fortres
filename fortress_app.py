@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v14 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v15 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,22 @@ POW_DIFFICULTY, SESSION_TTL, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOC
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+Plug-in mode (v15): FORWARD_AUTH=nginx|traefik|caddy. Your existing proxy (nginx auth_request, Traefik
+  forwardAuth, Caddy forward_auth, Kubernetes ingress-nginx auth-url) keeps routing and asks Fortress about every
+  request at /.fortress/auth; Fortress serves only its browser check under /.fortress/. Ready configs: examples/.
+  - Only TRUSTED_PROXIES may ask (required setting). The named proxy's headers are the ONLY description of the
+    original request that is read; another proxy's headers or duplicate copies (a client trying to get /admin
+    judged as an open webhook path) are refused. The gate's own paths are never judged as "your app".
+  - nginx understands only 2xx/401/403 from auth: refusals become 401 (check page via error_page) or 403, with
+    the real status in X-Fortress-Status. Traefik/Caddy return the real status and the check page directly.
+  - X-Fortress-Verified/-Crawler/-Auth are always returned (crawler "none" for people): Caddy 2.6 passed a
+    literal "{http.reverse_proxy.header...}" placeholder to the app when a copied header was missing.
+  - Caddy sends WebSocket handshakes to the auth endpoint with Upgrade on: answered over HTTP (denial response).
+  - The check page's ?rd= return path (ingress auth-signin) only goes to a page on the same site.
+  Tested: 19 attacks each through a REAL nginx and a REAL Caddy running the shipped example configs.
+  Found by them: the example Caddyfile removed client headers AFTER forward_auth (Caddy's directive order), which
+  deleted Fortress's headers; fixed with a route block.
 
 Closed in v14 (the former gateway limits), each attacked by a new series in attacks/run_attacks.py:
   1. Search engines: DNS-verified crawlers (reverse + forward lookup, never User-Agent) may GET/HEAD pages, so
@@ -228,13 +244,22 @@ if GATEWAY:
 RATE_LIMIT_MAX = _int("RATE_LIMIT_MAX", 60, 1)
 RATE_LIMIT_WINDOW = _int("RATE_LIMIT_WINDOW", 10, 1, 3600)
 AUTH_RATE_MAX = _int("AUTH_RATE_MAX", 20, 1)          # per minute per IP, /security/* only
-SESSION_RATE_MAX = _int("SESSION_RATE_MAX", 1200 if GATEWAY else 120, 1)   # per session per minute, all IPs
+# Forward-auth (plug-in) mode: your existing proxy (nginx, Traefik, Caddy, Kubernetes ingress) keeps routing and
+# asks Fortress about every request at /.fortress/auth. The value names the proxy, so Fortress reads ONLY that
+# proxy's description of the original request (a client-sent copy of another proxy's headers is refused).
+FORWARD_AUTH = os.getenv("FORWARD_AUTH", "").strip().lower()
+if FORWARD_AUTH not in ("", "nginx", "traefik", "caddy"):
+    sys.exit("FORWARD_AUTH must be nginx, traefik or caddy (Kubernetes ingress-nginx: nginx).")
+if FORWARD_AUTH and GATEWAY:
+    sys.exit("Use either UPSTREAM_URL (Fortress forwards traffic) or FORWARD_AUTH (your proxy asks Fortress), not both.")
+EDGE = GATEWAY or bool(FORWARD_AUTH)          # Fortress guards another app (gateway or forward-auth)
+SESSION_RATE_MAX = _int("SESSION_RATE_MAX", 1200 if EDGE else 120, 1)   # per session per minute, all IPs
 BAN_TTL = _int("BAN_TTL", 3600, 1)
 STRIKE_LIMIT = _int("STRIKE_LIMIT", 10, 1)
 STRIKE_TTL = _int("STRIKE_TTL", 600, 1)
 MAX_BODY = _int("MAX_BODY_BYTES", 65536, 1, 64 * 1024 * 1024)
 POW_BITS = _int("POW_BITS", 4 * _int("POW_DIFFICULTY", 4, 1, 8), 1, 32)   # leading zero bits (16 = ~65k hashes)
-SESSION_TTL = _int("SESSION_TTL", 28800 if GATEWAY else 1800, 60)
+SESSION_TTL = _int("SESSION_TTL", 28800 if EDGE else 1800, 60)
 COOKIE_SECURE = _flag("COOKIE_SECURE", True)
 FAIL_OPEN = _flag("FAIL_OPEN", False)
 BIND_IP = _flag("BIND_IP", False)
@@ -306,6 +331,8 @@ try:
                   for x in os.getenv("CLOUDFLARE_IPS", _CF_DEFAULT).split(",") if x.strip()]
 except ValueError as e:
     sys.exit("Invalid CLOUDFLARE_IPS (%s)." % e)
+if FORWARD_AUTH and not TRUSTED and not _flag("TRUST_UNIX_SOCKET", False):
+    sys.exit("FORWARD_AUTH needs TRUSTED_PROXIES (your proxy's address) so only your proxy can ask Fortress.")
 _hosts_raw = os.getenv("ALLOWED_HOSTS", "").strip()
 if _hosts_raw == "*":       # explicit opt-out only; an unset variable is a deployment mistake
     ALLOWED_HOSTS = set()
@@ -338,12 +365,12 @@ HONEYPOTS = {x.strip().lower() for x in os.getenv("HONEYPOTS", "/admin-backup.zi
              "/wp-admin/setup-config.php,/actuator/env,/server-status,/config.json").split(",") if x.strip()}
 HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
 # The gate's own endpoints. In gateway mode they move under /.fortress/ so they can't clash with your app.
-SEC = "/.fortress" if GATEWAY else "/security"
-HEALTH = SEC + "/healthz" if GATEWAY else "/healthz"
-_OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"}
-PUBLIC = _OWN | {HEALTH} | (set() if GATEWAY else {"/", "/robots.txt"})
+SEC = "/.fortress" if EDGE else "/security"
+HEALTH = SEC + "/healthz" if EDGE else "/healthz"
+_OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
+PUBLIC = _OWN | {HEALTH} | (set() if EDGE else {"/", "/robots.txt"})
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
-APPEAL_PATHS = _OWN | (set() if GATEWAY else {"/", "/robots.txt"})
+APPEAL_PATHS = _OWN | (set() if EDGE else {"/", "/robots.txt"})
 ALLOWED_METHODS = {"GET", "POST", "HEAD"}
 _ALL_GW_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 GATEWAY_METHODS = {m.strip().upper() for m in os.getenv("GATEWAY_METHODS", ",".join(sorted(_ALL_GW_METHODS))).split(",")
@@ -1142,8 +1169,8 @@ def forward_headers(scope, ctx, drop=()):
     out += [(b"x-forwarded-proto", b"https" if secure else b"http"),
             (b"x-forwarded-host", host.encode("latin1")),
             (b"x-fortress-verified", b"1" if ctx.get("sid") else b"0")]
-    if ctx.get("crawler"):
-        out.append((b"x-fortress-crawler", ctx["crawler"].encode()))
+    # Always present ("none" for people): proxies that copy headers then never leave a gap a client could fill.
+    out.append((b"x-fortress-crawler", (ctx.get("crawler") or "none").encode()))
     if GATEWAY_SECRET:
         out.append((b"x-fortress-auth", GATEWAY_SECRET.encode()))
     return out
@@ -1227,6 +1254,18 @@ def _is_open(path, raw_path):
     return (bool(GATEWAY_OPEN_PATHS) and _PLAIN_PATH.fullmatch(raw_path) is not None
             and not re.search(rb"(^|/)\.{1,2}(/|$)", raw_path) and b"//" not in raw_path
             and any(path == o or path.startswith(o.rstrip("/") + "/") for o in GATEWAY_OPEN_PATHS))
+
+def foreign_ws_origin(h, ctx):
+    """Cross-site WebSocket hijacking: a browser always sends Origin; it must be one of your own names."""
+    origin = h.get("origin")
+    if origin is None or ctx.get("open"):
+        return False
+    try:
+        oh = (urlsplit(origin.strip()).hostname or "").rstrip(".")
+    except ValueError:
+        return True
+    own = ALLOWED_HOSTS or {hostname(h.get("host", "")).strip("[]")}
+    return oh not in {x.strip("[]") for x in own}
 
 _ws_open = collections.Counter()
 _WS_DROP = {"sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"}
@@ -1334,7 +1373,11 @@ throw 0;}
 start().then(()=>{
 const K="fortress-loop",now=Date.now(),v=JSON.parse(sessionStorage.getItem(K)||"[]").filter(x=>now-x<20000);
 if(v.length>=3){sessionStorage.removeItem(K);st.textContent="Please allow cookies for this site, then reload.";return;}
-v.push(now);sessionStorage.setItem(K,JSON.stringify(v));location.replace(location.href);
+v.push(now);sessionStorage.setItem(K,JSON.stringify(v));
+let to=location.href;const rd=new URLSearchParams(location.search).get("rd");       // ?rd= back to the page asked for
+if(location.pathname==="__SEC__/page"&&rd){try{const u=new URL(rd,location.origin);
+if(u.origin===location.origin&&!u.pathname.startsWith("__SEC__/"))to=u.href;else to="/";}catch(e){to="/";}}
+location.replace(to);
 }).catch(()=>{st.textContent="Verification failed. Reload the page to try again.";});
 </script></body></html>""".replace("__SEC__", SEC)
 
@@ -1542,6 +1585,115 @@ class Fortress:
             ctx["sid"] = sid            # verified, not revoked, not forced: public routes may rely on it too
         return None
 
+    async def forward_auth(self, scope, send, reject):
+        """Judge the request your proxy describes. 200 = let it through; anything else = your proxy refuses it.
+        nginx's auth_request only understands 2xx/401/403, so for nginx every refusal is 401 (show the check page)
+        or 403, and the real reason is in X-Fortress-Status."""
+        nginx = FORWARD_AUTH == "nginx"
+
+        async def answer(status, detail=None, headers=None, retry=None):
+            hdrs = dict(headers or {})
+            if retry:
+                hdrs["Retry-After"] = str(retry)
+            if status != 200:
+                hdrs["X-Fortress-Status"] = str(status)
+                if nginx and status not in (401, 403):
+                    status = 403
+            if status == 200 or (nginx and status in (401, 403)):
+                await PlainTextResponse("", status_code=status, headers=hdrs)(scope, None, send)
+            else:
+                await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, None, send)
+
+        peer = (scope.get("client") or ("",))[0]
+        if not (_trusted(peer) if peer else TRUST_UNIX):
+            log.error("forward-auth request from %r refused: not in TRUSTED_PROXIES", peer)
+            return await answer(403, "Forbidden.")
+        names = {"nginx": ("x-original-uri", "x-original-url", "x-original-method"),
+                 "traefik": ("x-forwarded-uri", "x-forwarded-method"), "caddy": ("x-forwarded-uri", "x-forwarded-method")}
+        mine = set(names[FORWARD_AUTH])
+        theirs = {"x-original-uri", "x-original-url", "x-original-method", "x-forwarded-uri", "x-forwarded-method"} - mine
+        seen = collections.Counter(k.decode("latin1").lower() for k, _ in scope["headers"])
+        hv = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope["headers"]}
+        # Another proxy's description, or two copies of one, can only come from a client trying to choose which
+        # request gets judged (e.g. claiming an open webhook path while really asking for /admin).
+        if any(seen[n] for n in theirs) or any(seen[n] > 1 for n in mine | {"x-forwarded-host"}):
+            log.warning("forward-auth: conflicting request description refused")
+            return await answer(400, "Bad request.")
+        if nginx:
+            method = hv.get("x-original-method", "GET")
+            uri, full = hv.get("x-original-uri"), hv.get("x-original-url")
+            host = hv.get("host", "")
+            if full is not None:
+                try:
+                    fu = urlsplit(full)
+                except ValueError:
+                    return await answer(400, "Bad request.")
+                furi = (fu.path or "/") + ("?" + fu.query if fu.query else "")
+                if uri is not None and uri != furi:
+                    return await answer(400, "Bad request.")
+                uri, host = furi, fu.netloc or host
+        else:
+            method, uri = hv.get("x-forwarded-method", ""), hv.get("x-forwarded-uri")
+            host = hv.get("x-forwarded-host") or hv.get("host", "")
+        if not uri or not uri.startswith("/") or not re.fullmatch(r"[A-Z]{1,16}", method or "") \
+                or CTRL.search(uri) or " " in uri or len(uri) > MAX_URL_BYTES:
+            return await answer(400, "Bad request.")
+        raw, _, qs = uri.partition("?")
+        drop = {"x-original-uri", "x-original-url", "x-original-method", "x-forwarded-uri", "x-forwarded-method",
+                "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-prefix", "host"}
+        view = dict(scope, method=method, path=unquote(raw), raw_path=raw.encode("latin1"),
+                    query_string=qs.encode("latin1"),
+                    headers=[(k, v) for k, v in scope["headers"] if k.decode("latin1").lower() not in drop]
+                    + [(b"host", host.encode("latin1"))])
+        ctx, ip = {"upstream": True}, "unknown"
+        try:
+            ctx["addr"] = client_addr(view)
+            ip = client_ip(view)
+            h, dup = parse_headers(view)
+            h["x-query"] = qs
+            ctx["open"] = _is_open(view["path"], view["raw_path"])
+            if view["path"].startswith(SEC + "/"):
+                verdict = (400, "Bad request.")        # the gate's own paths are never "your app"
+            else:
+                verdict = await self.gate(ip, view["path"], method, h, dup, ctx)
+            if not verdict and h.get("upgrade", "").lower() == "websocket" and foreign_ws_origin(h, ctx):
+                verdict = (403, "Cross-site WebSocket refused.")
+        except StoreDown:
+            verdict = (503, "Service unavailable.")
+        except Exception:
+            log.exception("gate error (forward-auth)")
+            verdict = (400, "Bad request.")
+        if verdict and verdict[0] == "challenge":
+            if nginx:
+                return await answer(401)
+            body = GATE_PAGE.replace("__N__", scope["state"]["nonce"])
+            return await HTMLResponse(body, status_code=401)(scope, None, send)
+        if verdict:
+            return await answer(*verdict)
+        out = {"X-Fortress-Verified": "1" if ctx.get("sid") else "0"}
+        out["X-Fortress-Crawler"] = ctx.get("crawler") or "none"   # always set: no gap for the proxy to fill
+        if GATEWAY_SECRET:
+            out["X-Fortress-Auth"] = GATEWAY_SECRET
+        return await answer(200, headers=out)
+
+    async def forward_auth_ws(self, scope, receive, send):
+        if (await receive())["type"] != "websocket.connect":
+            return
+        if "websocket.http.response" not in scope.get("extensions", {}):
+            return await send({"type": "websocket.close", "code": 1008})     # refusal: the proxy denies
+        scope = dict(scope, type="http", method="GET")
+        scope.setdefault("state", {})["nonce"] = secrets.token_urlsafe(16)
+
+        async def as_denial(msg):           # an HTTP answer instead of accepting the WebSocket
+            if msg["type"] == "http.response.start":
+                await send(dict(msg, type="websocket.http.response.start"))
+            elif msg["type"] == "http.response.body":
+                await send(dict(msg, type="websocket.http.response.body"))
+
+        async def reject(status, detail, retry=None):
+            await JSONResponse({"detail": detail}, status_code=status)(scope, None, as_denial)
+        await self.forward_auth(scope, as_denial, reject)
+
     async def websocket(self, scope, receive, send):
         async def deny(code=1008):
             try:
@@ -1568,17 +1720,9 @@ class Fortress:
             verdict = (400, "Bad request.")
         if verdict or ctx.get("crawler"):
             return await deny()
-        # Cross-site WebSocket hijacking: a browser always sends Origin; it must be one of your own names.
-        origin = h.get("origin")
-        if origin is not None and not ctx.get("open"):
-            try:
-                oh = (urlsplit(origin.strip()).hostname or "").rstrip(".")
-            except ValueError:
-                oh = ""
-            own = ALLOWED_HOSTS or {hostname(h.get("host", "")).strip("[]")}
-            if oh not in {x.strip("[]") for x in own}:
-                log.info("websocket from foreign origin refused ip=%s", ip)
-                return await deny()
+        if foreign_ws_origin(h, ctx):
+            log.info("websocket from foreign origin refused ip=%s", ip)
+            return await deny()
         sid = ctx.get("sid")
         keys = ["ip:" + ip] + (["s:" + sid] if sid else [])
         if _ws_open["ip:" + ip] >= WS_PER_IP or (sid and _ws_open["s:" + sid] >= WS_PER_SESSION):
@@ -1604,6 +1748,9 @@ class Fortress:
         if kind == "websocket":
             if GATEWAY:                     # forwarded to your app through the same gate as pages
                 return await self.websocket(scope, receive, send)
+            if FORWARD_AUTH and scope["path"] == SEC + "/auth":
+                # Some proxies (Caddy) ask about a WebSocket with the Upgrade headers still on: answer over HTTP.
+                return await self.forward_auth_ws(scope, receive, send)
             await send({"type": "websocket.close", "code": 1008})   # the built-in app has none: never bypass
             return
         if kind != "http":                  # lifespan
@@ -1644,6 +1791,11 @@ class Fortress:
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
         if not raw_path.startswith(b"/"):       # absolute-form or '*' targets: never routed or forwarded
             return await reject(400, "Bad request.")
+        if FORWARD_AUTH:
+            if scope["path"] == SEC + "/auth":
+                return await self.forward_auth(scope, send_w, reject)
+            if not scope["path"].startswith(SEC + "/"):
+                return await reject(404, "Not found.")     # your proxy serves your app; Fortress only judges
         ctx = {}
         if GATEWAY:
             p = scope["path"]
@@ -1853,6 +2005,13 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=
 app.add_middleware(Fortress)
 
 # ---------------------------------------------------------------- routes
+@app.get(SEC + "/page", response_class=HTMLResponse, include_in_schema=False)
+async def check_page(request: Request):
+    """The browser-check page, for proxies that show it via an internal redirect (nginx error_page 401)."""
+    if not EDGE:
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    return HTMLResponse(GATE_PAGE.replace("__N__", request.scope["state"]["nonce"]), status_code=401)
+
 @app.get(HEALTH)
 async def healthz():
     return {"ok": True}

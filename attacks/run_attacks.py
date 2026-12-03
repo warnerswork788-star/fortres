@@ -18,6 +18,7 @@ import json
 import random
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -77,13 +78,21 @@ S = None                                   # current server
 _ipc = itertools.count(1)
 
 
+SOURCE_FROM_IP = False   # Caddy phase: each simulated attacker really connects from its own 127.x address
+
+
 def new_ip():
     n = next(_ipc)
+    if SOURCE_FROM_IP:
+        return "127.%d.%d.%d" % (10 + n // 62500, n // 250 % 250, n % 250 + 1)
     return "198.18.%d.%d" % (n // 250, n % 250 + 1)
 
 
 def client(ip=None, modern=True, ua=UA, source=None, **kw):
-    headers = {"user-agent": ua, "x-forwarded-for": ip or new_ip()}
+    ip = ip or new_ip()
+    if SOURCE_FROM_IP and source is None and ip.startswith("127."):
+        source = ip
+    headers = {"user-agent": ua, "x-forwarded-for": ip}
     if modern:
         headers["sec-fetch-site"] = "same-origin"
     transport = httpx.HTTPTransport(local_address=source) if source else None
@@ -152,6 +161,9 @@ def cookie_name():
 
 def raw(data, timeout=5.0, source=None, read_until_close=False):
     """Send raw bytes, return the decoded response ('' if the server closed without answering)."""
+    if SOURCE_FROM_IP and source is None:
+        m = re.search(rb"X-Forwarded-For: ([0-9.]+)\r\n", data)
+        source = m.group(1).decode() if m and m.group(1).startswith(b"127.") else None
     s = socket.create_connection(("127.0.0.1", S.port), timeout, source_address=(source, 0) if source else None)
     try:
         s.sendall(data)
@@ -1804,6 +1816,7 @@ def _():
     hit = reached(m)[0]
     expect(hdrs(hit, "x-fortress-auth") == [GW_SECRET], "forged x-fortress-auth: %s" % hdrs(hit, "x-fortress-auth"))
     expect(hdrs(hit, "x-fortress-verified") == ["1"] and not hdrs(hit, "x-fortress-extra"), hit["headers"])
+    expect(hdrs(hit, "x-fortress-crawler") == ["none"], "crawler flag: %s" % hdrs(hit, "x-fortress-crawler"))
 
 @gw_attack("W07 path / method override headers stripped (gate checks one thing, app does another)")
 def _():
@@ -2137,6 +2150,8 @@ def ws_open(path, ip=None, tok=None, origin="http://127.0.0.1", extra=None, **kw
     if tok:
         h["cookie"] = "zt_clearance=" + tok
     h.update(extra or {})
+    if SOURCE_FROM_IP and h["x-forwarded-for"].startswith("127."):
+        kw.setdefault("source_address", (h["x-forwarded-for"], 0))
     return ws_connect("ws://127.0.0.1:%d%s" % (S.port, path), additional_headers=h, origin=origin,
                       open_timeout=5, close_timeout=2, proxy=None, **kw)
 
@@ -2416,32 +2431,290 @@ def _():
         up.shutdown()
 
 
+
+# ------------------------------------------------------------------ N / K: plug-in (forward-auth) mode
+# A REAL nginx (N) or Caddy (K) runs the shipped examples/ config in front of the recording app; Fortress only
+# answers the proxy's questions. Attacks go to the proxy, as they would in production.
+FS = None                                   # the Fortress server behind the proxy (for direct-access attacks)
+
+
+class Proxy:
+    """nginx or Caddy loaded with the shipped example config (only addresses and ports substituted)."""
+    def __init__(self, kind, fortress_port, app_port):
+        self.kind, self.port, self.dir = kind, free_port(), tempfile.mkdtemp()
+        src = open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
+        src = src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
+            "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
+        if kind == "nginx":
+            # test-only: the harness plays a CDN at 127.0.0.1 that tells nginx each attacker's address
+            src = src.replace("listen 80;", "listen 127.0.0.1:%d;" % self.port).replace(
+                "server_name example.com;", "server_name _;\n    set_real_ip_from 127.0.0.1;\n"
+                "    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;")
+            open(os.path.join(self.dir, "site.conf"), "w").write(src)
+            open(os.path.join(self.dir, "nginx.conf"), "w").write(
+                "daemon off; pid %s/nginx.pid; error_log %s/error.log warn; worker_processes 1;\n"
+                "events { worker_connections 1024; }\nhttp { access_log off;\n"
+                "client_body_temp_path %s/b; proxy_temp_path %s/p; fastcgi_temp_path %s/f; uwsgi_temp_path %s/u;"
+                " scgi_temp_path %s/s;\ninclude %s/site.conf; }\n" % ((self.dir,) * 8))
+            cmd = ["nginx", "-c", os.path.join(self.dir, "nginx.conf"), "-p", self.dir]
+        else:
+            src = src.replace("example.com {", "http://127.0.0.1:%d {" % self.port, 1)
+            src = "{\n\tadmin off\n\tauto_https off\n}\n" + src
+            open(os.path.join(self.dir, "Caddyfile"), "w").write(src)
+            cmd = ["caddy", "run", "--config", os.path.join(self.dir, "Caddyfile"), "--adapter", "caddyfile"]
+        self.log = open(os.path.join(self.dir, "proxy.log"), "w")
+        self.p = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=dict(os.environ, HOME=self.dir))
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
+
+
+class FAStack:
+    """What the attacks see as S: the proxy's port; stop() stops proxy and Fortress."""
+    def __init__(self, store, kind, app_port):
+        global FS
+        FS = Server(store, extra={"FORWARD_AUTH": kind, "GATEWAY_SECRET": GW_SECRET,
+                                  "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"})
+        self.proxy = Proxy(kind, FS.port, app_port)
+        self.port = self.proxy.port
+
+    def stop(self):
+        self.proxy.p.terminate()
+        self.proxy.p.wait(10)
+        FS.stop()
+
+    def logtext(self):
+        return FS.logtext()
+
+
+FORWARD = []
+
+def fa_attack(name):
+    def deco(fn):
+        FORWARD.append((name, fn))
+        return fn
+    return deco
+
+def blocked(r):
+    return r.status_code in (401, 403, 429)
+
+@fa_attack("FA01 first visit without session gets the browser check, app never reached")
+def _():
+    m = tag()
+    r = client().get("/page/" + m, headers=NAV)
+    expect(r.status_code == 401 and "Checking your browser" in r.text, "no check page: %s %r" % (r.status_code, r.text[:80]))
+    expect(not reached(m), "unverified navigation reached the app")
+
+@fa_attack("FA02 API call without session refused, app never reached")
+def _():
+    m = tag()
+    expect(blocked(client().get("/api/" + m)) and not reached(m), "unverified API call reached the app")
+
+@fa_attack("FA03 verified visitor reaches the app with the verified flag and shared secret")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    m = tag()
+    r = c.get("/page/%s?x=1" % m)
+    expect(r.status_code == 200 and r.json()["target"] == "/page/%s?x=1" % m, "verified visitor blocked: %s" % r.status_code)
+    hit = reached(m)[0]
+    expect(hdrs(hit, "x-fortress-verified") == ["1"] and hdrs(hit, "x-fortress-auth") == [GW_SECRET], hit["headers"])
+    expect(any(ip in v for v in hdrs(hit, "x-forwarded-for")), "client address lost: %s" % hdrs(hit, "x-forwarded-for"))
+
+@fa_attack("FA04 client-forged X-Fortress-* headers never reach the app as sent")
+def _():
+    c = client()
+    gw_login(c)
+    m = tag()
+    c.get("/p/" + m, headers={"x-fortress-verified": "1", "x-fortress-auth": "forged", "x-fortress-crawler": "googlebot"})
+    hit = reached(m)[0]
+    expect(hdrs(hit, "x-fortress-auth") == [GW_SECRET], "forged secret: %s" % hdrs(hit, "x-fortress-auth"))
+    expect(hdrs(hit, "x-fortress-crawler") == ["none"], "crawler flag wrong: %s" % hdrs(hit, "x-fortress-crawler"))
+    u = client()
+    m2 = tag()
+    u.get("/p/" + m2, headers={"x-fortress-verified": "1"})
+    expect(not reached(m2), "forged verified flag let an unverified visitor in")
+
+@fa_attack("FA05 client describes a different request (open path) to the decision endpoint")
+def _():
+    m = tag()
+    c = client()
+    for hh in ({"x-original-uri": "/webhooks/stripe"}, {"x-forwarded-uri": "/webhooks/stripe"},
+               {"x-original-url": "http://127.0.0.1/webhooks/stripe"},
+               {"x-forwarded-uri": "/webhooks/stripe", "x-forwarded-method": "GET", "x-original-uri": "/webhooks/stripe"}):
+        c.get("/admin/" + m, headers=hh)
+        c.post("/admin/" + m, content=b"{}", headers=dict(hh, **{"content-type": "application/json"}))
+    expect(not reached(m), "spoofed request description let /admin through")
+
+@fa_attack("FA06 decision endpoint can't be called from outside")
+def _():
+    r = client().get("/.fortress/auth", headers={"x-original-uri": "/x", "x-forwarded-uri": "/x"})
+    expect(r.status_code != 200, "/.fortress/auth answered an outside client with 200")
+
+@fa_attack("FA07 Fortress reached directly by a stranger can't use the decision endpoint")
+def _():
+    with httpx.Client(timeout=5, transport=httpx.HTTPTransport(local_address="127.0.0.2")) as d:
+        r = d.get("http://127.0.0.1:%d/.fortress/auth" % FS.port,
+                  headers={"x-original-uri": "/x", "x-forwarded-uri": "/x", "x-forwarded-method": "GET",
+                           "host": "127.0.0.1"})
+    expect(r.status_code == 403, "untrusted peer got a decision: %s" % r.status_code)
+
+@fa_attack("FA08 scanner hitting a honeypot through the proxy is banned before reaching the app")
+def _():
+    c = client()
+    m = tag()
+    c.get("/.env")
+    expect(blocked(c.get("/p/" + m)) and not reached(m), "banned scanner reached the app")
+
+@fa_attack("FA09 cross-site POST with a valid session refused (CSRF)")
+def _():
+    c = client()
+    gw_login(c)
+    m = tag()
+    r = c.post("/account/" + m, content=b"a=1", headers={"sec-fetch-site": "cross-site",
+                                                         "content-type": "application/x-www-form-urlencoded"})
+    expect(blocked(r) and not reached(m), "cross-site POST reached the app: %s" % r.status_code)
+
+@fa_attack("FA10 webhook (open path) works without session; path tricks don't")
+def _():
+    m = tag()
+    r = httpx.post("http://127.0.0.1:%d/webhooks/stripe?id=%s" % (S.port, m), content=b"{}",
+                   headers={"x-forwarded-for": new_ip(), "content-type": "application/json"})
+    expect(r.status_code == 200 and reached(m), "webhook blocked: %s" % r.status_code)
+    m2 = tag()
+    for t in ("/webhooks/stripe/..;/admin/%s", "/webhooks/stripe/%%2e%%2e/admin/%s", "/public-api/../admin/%s",
+              "/webhooks/stripe/../../admin/%s", "/webhooks/stripeX/%s", "/WEBHOOKS/stripe/%s"):
+        raw(req("POST", t % m2, {"Content-Type": "application/json", "Content-Length": "2"}, b"{}"))
+    got = reached(m2)
+    expect(not got, "trick reached the app: %s" % [g["target"] for g in got])
+
+@fa_attack("FA11 unauthenticated flood through the proxy is rate limited")
+def _():
+    c = client()
+    codes = [code(c.get("/p", headers=NAV)) for _ in range(90)]
+    expect(429 in codes or 403 in codes, "no rate limit through the proxy")
+
+@fa_attack("FA12 WebSockets: refused without session or from a foreign origin, work when verified")
+def _():
+    m = tag()
+    expect(ws_refused("/ws/" + m), "websocket without session accepted")
+    ip, tok = ws_session()
+    expect(ws_refused("/ws/" + m, ip=ip, tok=tok, origin="https://evil.example"), "foreign origin accepted")
+    expect(not reached(m), "refused websocket reached the app")
+    with ws_open("/ws/ok", ip=ip, tok=tok) as w:
+        w.send("hi")
+        expect(w.recv(timeout=5) == "hi", "verified websocket broken")
+
+@fa_attack("FA13 request smuggling through the proxy never reaches the app")
+def _():
+    c = client()
+    tok = gw_login(c)
+    m = tag()
+    raw(req("POST", "/sm/" + m, {"Cookie": "zt_clearance=" + tok, "Content-Length": "4", "Transfer-Encoding": "chunked"},
+            b"0\r\n\r\nGET /smug%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" % m.encode(), ip=c.headers["x-forwarded-for"]))
+    expect(not [g for g in reached(m) if "smug" in g["target"]], "smuggled request reached the app")
+
+@fa_attack("FA14 Host header spoofing refused")
+def _():
+    c = client()
+    gw_login(c)
+    m = tag()
+    c.get("/p/" + m, headers={"host": "evil.example"})
+    expect(not reached(m), "spoofed host reached the app")
+
+@fa_attack("FA15 rapid page loads on one session are paced")
+def _():
+    c = client()
+    gw_login(c)
+    codes = [code(c.get("/page/%d" % i, headers=NAV)) for i in range(60)]
+    expect(any(x in (403, 429) for x in codes), "60 page loads in seconds all served")
+
+@fa_attack("FA16 banned visitor still gets the check page (appeal), with a harder challenge")
+def _():
+    c = client()
+    c.get("/.git/config")
+    r = c.get("/home", headers=NAV)
+    expect(r.status_code == 401 and "Checking your browser" in r.text, "no appeal page: %s" % r.status_code)
+    expect(c.get("/.fortress/challenge").json()["difficulty"] > 8, "appeal challenge not harder")
+
+@fa_attack("FA17 visitors behind the same proxy are told apart (one's ban doesn't hit another)")
+def _():
+    bad, good = client(), client()
+    gw_login(good)
+    bad.get("/.env")
+    m = tag()
+    expect(good.get("/p/" + m).status_code == 200, "innocent visitor banned with the attacker")
+
+@fa_attack("FA18 oversized upload stopped before the app")
+def _():
+    c = client()
+    gw_login(c)
+    m = tag()
+    try:
+        st = code(c.post("/up/" + m, content=b"x" * (11 * 1024 * 1024), headers={"content-type": "text/plain"}))
+    except httpx.HTTPError:
+        st = None
+    big = [g for g in reached(m) if g["body_len"] > 10 * 1024 * 1024]
+    expect(st != 200 and not big, "11 MB upload reached the app: %s" % st)
+
+@fa_attack("FA19 verified search-engine flag can't be faked through the proxy")
+def _():
+    m = tag()
+    client(ua="Googlebot/2.1 (+http://www.google.com/bot.html)").get("/p/" + m, headers=NAV)
+    expect(not reached(m), "fake Googlebot reached the app")
+
+
 # ------------------------------------------------------------------ runner
+def _run_list(label, attacks):
+    results = []
+    try:
+        for name, fn in attacks:
+            t0 = time.time()
+            try:
+                fn()
+                results.append((label, name, True, ""))
+            except Exception as e:                       # noqa: BLE001
+                results.append((label, name, False, "%s: %s" % (type(e).__name__, e)))
+            print("%s [%s] %s (%.1fs)%s" % ("PASS" if results[-1][2] else "FAIL", label, name,
+                                            time.time() - t0, "" if results[-1][2] else "  <-- " + results[-1][3]),
+                  flush=True)
+    finally:
+        S.stop()
+    return results
+
+
 def run(store):
-    global S
+    global S, UP
     results = []
     for label, secure, attacks, extra in ((store, False, ATTACKS, None), (store + "+secure", True, SECURE, None),
                                           (store + "+overload", False, OVERLOAD,
                                            {"GLOBAL_RATE_MAX": "20", "OVERLOAD_IP_MAX": "2"}),
-                                          (store + "+gateway", False, GATEWAY, "gateway")):
+                                          (store + "+gateway", False, GATEWAY, "gateway"),
+                                          (store + "+nginx", False, FORWARD, "nginx"),
+                                          (store + "+caddy", False, FORWARD, "caddy")):
+        if not attacks:
+            continue
+        if extra in ("nginx", "caddy"):
+            global SOURCE_FROM_IP
+            SOURCE_FROM_IP = extra == "caddy"
+            if not shutil.which(extra):
+                print("SKIP [%s] %s not installed" % (label, extra))
+                continue
+            UP = UP or echo_upstream.start()
+            S = FAStack(store, extra, UP.server_address[1])
+            results += _run_list(label, attacks)
+            SOURCE_FROM_IP = False
+            continue
         if extra == "gateway":
-            global UP
             UP = UP or echo_upstream.start()
             extra = gw_extra(UP.server_address[1])
         S = Server(store, secure=secure, extra=extra)
-        try:
-            for name, fn in attacks:
-                t0 = time.time()
-                try:
-                    fn()
-                    results.append((label, name, True, ""))
-                except Exception as e:                       # noqa: BLE001
-                    results.append((label, name, False, "%s: %s" % (type(e).__name__, e)))
-                print("%s [%s] %s (%.1fs)%s" % ("PASS" if results[-1][2] else "FAIL", label, name,
-                                                time.time() - t0, "" if results[-1][2] else "  <-- " + results[-1][3]),
-                      flush=True)
-        finally:
-            S.stop()
+        results += _run_list(label, attacks)
     return results
 
 

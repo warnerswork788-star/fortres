@@ -86,7 +86,7 @@ rate and idle time, and closed when its session expires or is banned.
 **Search engines** (Google, Bing, Apple, Yandex, Baidu, DuckDuckGo) can read your pages without the check, so
 your site still appears in search results. They are verified by reverse and forward DNS, never by
 User-Agent, so a bot that only *claims* to be Googlebot gets the normal check. Verified crawlers may only
-`GET`/`HEAD`; your app sees `X-Fortress-Crawler: googlebot`. Set `VERIFIED_CRAWLERS=false` to turn this off.
+`GET`/`HEAD`; your app sees `X-Fortress-Crawler: googlebot` (`none` for people). Set `VERIFIED_CRAWLERS=false` to turn this off.
 
 **Browser-driving bots and AI agents:** browsers that announce automation (WebDriver, headless) are refused a
 session; page loads per session are paced (`SESSION_NAV_MAX`, a person rarely opens more than a page a second);
@@ -122,6 +122,35 @@ if (!hash_equals(getenv('GATEWAY_SECRET'), $_SERVER['HTTP_X_FORTRESS_AUTH'] ?? '
 # nginx in front of your app
 if ($http_x_fortress_auth != "your-gateway-secret") { return 403; }
 ```
+
+## Plug into the proxy you already have (nginx, Traefik, Caddy, Kubernetes)
+
+If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it asks Fortress about every request
+("forward auth") and only passes the ones Fortress allows. Your routing, TLS and app stay as they are.
+
+1. Run Fortress next to your proxy (not reachable from the internet):
+   ```bash
+   FORWARD_AUTH=nginx            # or traefik / caddy (Kubernetes ingress-nginx: nginx)
+   TRUSTED_PROXIES=127.0.0.1     # the address your proxy connects from (required)
+   ALLOWED_HOSTS=example.com SERVER_SECRET=... GATEWAY_SECRET=...   # as usual
+   uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 127.0.0.1 --port 8000 --no-proxy-headers --no-server-header
+   ```
+2. Use the matching ready-made config and change the names and addresses in it:
+
+| Your proxy | Config | Tested here |
+|---|---|---|
+| nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (19 attacks + browser test) |
+| Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
+| Traefik | `examples/traefik.yml` | no (not available here); same protocol as Caddy |
+| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | no (no cluster here); uses nginx's protocol |
+
+The configs also remove headers a client could use to fool your app, pass WebSockets, and show the
+"Checking your browser" page to new visitors. Your app receives `X-Fortress-Verified`, `X-Fortress-Crawler`
+(`none` for people) and, with `GATEWAY_SECRET`, `X-Fortress-Auth`.
+
+In this mode your proxy carries the traffic, so its own limits apply to upload size and slow clients (the
+example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
+CSRF, page pacing, search engines, automation, Host checks and attack patterns.
 
 ## Docker
 

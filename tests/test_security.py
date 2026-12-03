@@ -368,3 +368,16 @@ def test_verified_crawler_reads_pages_but_cannot_write(monkeypatch):
     assert v is None and ctx["crawler"] == "googlebot"
     if F.GATEWAY:
         assert asyncio.run(gate("POST"))[0] is not None
+
+
+@pytest.mark.parametrize("extra,ok", [
+    ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": "127.0.0.1"}, True),
+    ({"FORWARD_AUTH": "caddy", "TRUSTED_PROXIES": "10.0.0.0/8"}, True),
+    ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": ""}, False),                       # anyone could ask
+    ({"FORWARD_AUTH": "apache", "TRUSTED_PROXIES": "127.0.0.1"}, False),
+    ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": "127.0.0.1", "UPSTREAM_URL": "http://app"}, False),
+])
+def test_forward_auth_settings_validated(extra, ok):
+    env = dict(os.environ, **extra)
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) == ok, p.stderr[-300:]
