@@ -767,14 +767,14 @@ def _():
     c.headers.update({"x-forwarded-for": "%s, %s" % (cf_edge(), ip), "cf-connecting-ip": new_ip()})
     expect(code(c.get("/healthz")) == 403, "fake Cloudflare hop before the real one dodged the ban")
 
-@attack("I06 CF-Connecting-IP naming another Cloudflare edge is ignored")
+@attack("I06 attacker routed through a Cloudflare Worker can still be banned")
 def _():
-    edge, visitor = cf_edge(), new_ip()
-    c = client(ip="%s, %s" % (visitor, edge))
-    c.headers["cf-connecting-ip"] = cf_edge()
-    c.get("/.env")
-    c.headers["cf-connecting-ip"] = cf_edge()
-    expect(code(c.get("/healthz")) == 403, "rotating Cloudflare-range CF-Connecting-IP dodged the ban")
+    edge = cf_edge()
+    worker = via_cf("2a06:98c0:3600::103", edge)       # Cloudflare's own address for Worker requests
+    worker.get("/.env")
+    worker = via_cf("2a06:98c0:3600::103", cf_edge())   # even arriving at another edge
+    expect(code(worker.get("/healthz")) == 403, "Worker-routed attacker dodged the ban")
+    expect(code(via_cf(new_ip(), edge).get("/healthz")) == 200, "Worker ban hit a normal visitor on the edge")
 
 @attack("I07 duplicate CF-Connecting-IP headers can't pick an identity")
 def _():

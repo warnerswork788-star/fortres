@@ -264,14 +264,14 @@ def _scope(peer, xff, cf=()):
     ("127.0.0.1", "5.5.5.5", ["1.1.1.1"], "5.5.5.5"),                          # no Cloudflare hop: header ignored
     ("127.0.0.1", "104.16.0.9, 5.5.5.5", ["1.1.1.1"], "5.5.5.5"),              # fake edge before the real hop
     ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["9.9.9.9", "7.7.7.7"], "104.16.0.5"),  # duplicates: no choice given
-    ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["104.16.0.7"], "104.16.0.5"),        # edge naming another edge
+    ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["104.16.0.7"], "104.16.0.7"),        # Worker traffic: own identity
     ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["junk"], "104.16.0.5"),
 ])
 def test_cloudflare_client_ip(peer, xff, cf, want):
     assert F.client_ip(_scope(peer, xff, cf)) == want
 
 
-def test_cloudflare_edge_never_banned():
-    for who in ("104.16.0.5", F.normalize_ip("2606:4700::1")):
-        asyncio.run(F.strike(who, 100, "test", "/"))
-        assert not asyncio.run(F.store.get("ban:" + who))
+def test_cloudflare_worker_address_can_be_banned():
+    who = F.normalize_ip("2a06:98c0:3600::103")
+    asyncio.run(F.strike(who, 100, "test", "/"))
+    assert asyncio.run(F.store.get("ban:" + who))

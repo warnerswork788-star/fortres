@@ -24,8 +24,9 @@ Fixes in v12 (vs v11), found by the I-series attacks (proxies that put Cloudflar
      that edge was taken as the visitor. One attacker could get every visitor on the same edge banned or
      rate limited. Now, only when the hop our proxy saw is inside Cloudflare's ranges, the app uses the
      single CF-Connecting-IP header Cloudflare sets. A direct client can't fake a Cloudflare source address,
-     so spoofed CF-Connecting-IP / XFF values are ignored; duplicates or edge addresses there are refused.
-  2. Cloudflare edge addresses are never banned (like trusted proxies), even if one is ever chosen.
+     so spoofed CF-Connecting-IP / XFF values are ignored; duplicate headers are refused.
+  2. Requests sent through Cloudflare Workers carry a Cloudflare address in CF-Connecting-IP; it is used
+     as their identity and banned like any other (exempting it let Worker-routed attackers dodge bans).
   3. The first proxied request logs one "client-ip check" line (hop types only), so a deployment can
      confirm in its logs that visitors are told apart.
 
@@ -667,8 +668,8 @@ def client_ip(scope):
         # any XFF it likes. A direct client can't fake a Cloudflare TCP source, so it can't reach this path.
         if TRUST_CLOUDFLARE and chosen != peer and _in(chosen, CLOUDFLARE):
             cf = [v.decode("latin1").strip() for k, v in scope["headers"] if k == b"cf-connecting-ip"]
-            if len(cf) == 1 and normalize_ip(cf[0]) and not _in(cf[0], CLOUDFLARE):
-                chosen = cf[0]
+            if len(cf) == 1 and normalize_ip(cf[0]):
+                chosen = cf[0]      # may itself be a Cloudflare address: Worker traffic, bannable like any other
         _diag(peer, hops, chosen, scope)
     return normalize_ip(chosen) or "unknown"
 
@@ -788,8 +789,7 @@ async def strike(ip, weight, reason, path, who=None):
     global _warned_unknown
     who = who or ip
     # No client address, or the address of our own proxy (misconfigured XFF): one ban would hit every visitor.
-    # A Cloudflare edge address is shared by thousands of visitors: never ban it as if it were one.
-    if who == "unknown" or _trusted(who) or (TRUST_CLOUDFLARE and _in(who, CLOUDFLARE)):
+    if who == "unknown" or _trusted(who):
         if not _warned_unknown:
             _warned_unknown = True
             log.error("offence from %r not counted: no real client address. Check TRUST_UNIX_SOCKET, "
