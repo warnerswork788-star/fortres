@@ -711,6 +711,89 @@ for i, p in enumerate(["/.env", "/.ENV", "/%2eenv", "/%252eenv", "//.env", "/./.
         return f
     attack("D%02d honeypot variant %s" % (i + 1, p))(_mk(p))
 
+# ---- I: hosts that put Cloudflare in front (Render): the proxy appends a SHARED Cloudflare edge address
+_cfc = itertools.count(1)
+
+
+def cf_edge():
+    n = next(_cfc)
+    return "104.16.%d.%d" % (n // 250, n % 250 + 1)
+
+
+def via_cf(visitor, edge, **kw):
+    c = client(ip="%s, %s" % (visitor, edge), **kw)
+    c.headers["cf-connecting-ip"] = visitor
+    return c
+
+@attack("I01 one visitor's ban behind a Cloudflare edge doesn't lock out the others on it")
+def _():
+    edge = cf_edge()
+    bad, good = via_cf(new_ip(), edge), via_cf(new_ip(), edge)
+    bad.get("/.env")
+    expect(code(bad.get("/healthz")) == 403, "offender behind Cloudflare not banned")
+    expect(code(good.get("/healthz")) == 200, "innocent visitor on the same Cloudflare edge was banned")
+
+@attack("I02 rate limit behind a Cloudflare edge is per visitor")
+def _():
+    edge = cf_edge()
+    flood, other = via_cf(new_ip(), edge), via_cf(new_ip(), edge)
+    codes = [code(flood.get("/robots.txt")) for _ in range(90)]
+    expect(429 in codes or 403 in codes, "no rate limit behind Cloudflare")
+    expect(code(other.get("/robots.txt")) == 200, "flooder's limit hit another visitor on the same edge")
+
+@attack("I03 direct client fakes CF-Connecting-IP and a Cloudflare XFF to dodge a ban")
+def _():
+    c = client(source="127.0.0.2")
+    c.headers.update({"x-forwarded-for": cf_edge(), "cf-connecting-ip": new_ip()})
+    c.get("/.env")
+    c.headers.update({"x-forwarded-for": cf_edge(), "cf-connecting-ip": new_ip()})
+    expect(code(c.get("/healthz")) == 403, "fake Cloudflare headers from a direct peer were honoured")
+
+@attack("I04 client not via Cloudflare rotates CF-Connecting-IP through the proxy")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    c.headers["cf-connecting-ip"] = new_ip()
+    c.get("/.env")
+    c.headers["cf-connecting-ip"] = new_ip()
+    expect(code(c.get("/healthz")) == 403, "CF-Connecting-IP honoured without a Cloudflare hop")
+
+@attack("I05 prepend a fake Cloudflare hop in XFF, then rotate CF-Connecting-IP")
+def _():
+    ip = new_ip()
+    c = client(ip="%s, %s" % (cf_edge(), ip))
+    c.headers["cf-connecting-ip"] = new_ip()
+    c.get("/.env")
+    c.headers.update({"x-forwarded-for": "%s, %s" % (cf_edge(), ip), "cf-connecting-ip": new_ip()})
+    expect(code(c.get("/healthz")) == 403, "fake Cloudflare hop before the real one dodged the ban")
+
+@attack("I06 CF-Connecting-IP naming another Cloudflare edge is ignored")
+def _():
+    edge, visitor = cf_edge(), new_ip()
+    c = client(ip="%s, %s" % (visitor, edge))
+    c.headers["cf-connecting-ip"] = cf_edge()
+    c.get("/.env")
+    c.headers["cf-connecting-ip"] = cf_edge()
+    expect(code(c.get("/healthz")) == 403, "rotating Cloudflare-range CF-Connecting-IP dodged the ban")
+
+@attack("I07 duplicate CF-Connecting-IP headers can't pick an identity")
+def _():
+    edge = cf_edge()
+    bad = new_ip()
+    r = raw(req("GET", "/.env", {"CF-Connecting-IP": new_ip() + "\r\nCF-Connecting-IP: " + new_ip()},
+                ip="%s, %s" % (bad, edge)))
+    expect(status(r) in (403, 404), "unexpected answer %r" % r[:40])
+    expect(code(via_cf(bad, edge).get("/healthz")) == 200, "duplicate CF-Connecting-IP let an attacker choose who gets banned")
+    expect(code(via_cf(new_ip(), edge).get("/healthz")) == 200, "the shared Cloudflare edge itself was banned")
+
+@attack("I08 IPv4-mapped Cloudflare hop is recognised")
+def _():
+    edge = cf_edge()
+    bad = client(ip="%s, ::ffff:%s" % (new_ip(), edge))
+    bad.headers["cf-connecting-ip"] = new_ip()
+    bad.get("/.env")
+    expect(code(via_cf(new_ip(), edge).get("/healthz")) == 200, "mapped Cloudflare edge was banned as one client")
+
 @attack("D13 null byte in path")
 def _():
     expect(status(raw(req("GET", "/api%00/notes"))) == 400, "null byte not rejected")

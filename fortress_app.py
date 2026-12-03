@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app, v11 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app, v12 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -16,7 +16,18 @@ RATE_LIMIT_MAX, RATE_LIMIT_WINDOW,
 AUTH_RATE_MAX, SESSION_RATE_MAX, BAN_TTL, STRIKE_LIMIT, STRIKE_TTL, MAX_BODY_BYTES,
 POW_DIFFICULTY, SESSION_TTL, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
-FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL.
+FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
+CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+Fixes in v12 (vs v11), found by the I-series attacks (proxies that put Cloudflare in front, e.g. Render):
+  1. Shared-identity lock-out: when the host's proxy appends a Cloudflare edge address to X-Forwarded-For,
+     that edge was taken as the visitor. One attacker could get every visitor on the same edge banned or
+     rate limited. Now, only when the hop our proxy saw is inside Cloudflare's ranges, the app uses the
+     single CF-Connecting-IP header Cloudflare sets. A direct client can't fake a Cloudflare source address,
+     so spoofed CF-Connecting-IP / XFF values are ignored; duplicates or edge addresses there are refused.
+  2. Cloudflare edge addresses are never banned (like trusted proxies), even if one is ever chosen.
+  3. The first proxied request logs one "client-ip check" line (hop types only), so a deployment can
+     confirm in its logs that visitors are told apart.
 
 Fixes in v11 (vs v10): the former "known limits", attacked and closed where code can close them:
   1. Botnet slowloris: under connection pressure (80% of --limit-concurrency) each new connection evicts the
@@ -231,6 +242,17 @@ try:
                for x in os.getenv("TRUSTED_PROXIES", "").split(",") if x.strip()]
 except ValueError as e:
     sys.exit("Invalid TRUSTED_PROXIES (%s)." % e)
+# Cloudflare's published edge ranges (cloudflare.com/ips). Override with CLOUDFLARE_IPS if they change.
+_CF_DEFAULT = ("173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,"
+               "190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,"
+               "104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,"
+               "2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32")
+TRUST_CLOUDFLARE = _flag("TRUST_CLOUDFLARE", True)    # only acts when the proxy saw a Cloudflare edge
+try:
+    CLOUDFLARE = [ipaddress.ip_network(x.strip(), strict=False)
+                  for x in os.getenv("CLOUDFLARE_IPS", _CF_DEFAULT).split(",") if x.strip()]
+except ValueError as e:
+    sys.exit("Invalid CLOUDFLARE_IPS (%s)." % e)
 _hosts_raw = os.getenv("ALLOWED_HOSTS", "").strip()
 if _hosts_raw == "*":       # explicit opt-out only; an unset variable is a deployment mistake
     ALLOWED_HOSTS = set()
@@ -638,7 +660,48 @@ def client_ip(scope):
                 if normalize_ip(hop):
                     chosen = hop
                 break
+        # A host that puts Cloudflare in front (Render does) appends Cloudflare's edge address, shared by
+        # thousands of visitors: banning it would lock them all out. When - and only when - the hop our
+        # proxy saw IS a Cloudflare edge, use the one address Cloudflare itself sets (CF-Connecting-IP;
+        # Cloudflare overwrites any client-sent copy). Never read from XFF: a Cloudflare Worker can forward
+        # any XFF it likes. A direct client can't fake a Cloudflare TCP source, so it can't reach this path.
+        if TRUST_CLOUDFLARE and chosen != peer and _in(chosen, CLOUDFLARE):
+            cf = [v.decode("latin1").strip() for k, v in scope["headers"] if k == b"cf-connecting-ip"]
+            if len(cf) == 1 and normalize_ip(cf[0]) and not _in(cf[0], CLOUDFLARE):
+                chosen = cf[0]
+        _diag(peer, hops, chosen, scope)
     return normalize_ip(chosen) or "unknown"
+
+def _in(ip, nets):
+    """Is this address (or normalised IPv6 /64) inside one of `nets`?"""
+    try:
+        if "/" in ip:
+            net = ipaddress.ip_network(ip, strict=False)
+            return any(net.version == n.version and net.subnet_of(n) for n in nets)
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return any(a in n for n in nets)
+
+_diag_done = False
+
+def _diag(peer, hops, chosen, scope):
+    """Log once how client addresses arrive, so a deployment can confirm its proxy settings."""
+    global _diag_done
+    if _diag_done:
+        return
+    _diag_done = True
+    kinds = ["trusted" if _trusted(x) else "cloudflare" if _in(x, CLOUDFLARE) else "other" for x in hops[-4:]]
+    has_cf = any(k == b"cf-connecting-ip" for k, _ in scope["headers"])
+    log.warning("client-ip check: last X-Forwarded-For hops=%s cf-connecting-ip=%s chosen=%s",
+                kinds, "present" if has_cf else "absent",
+                "cloudflare-edge" if _in(chosen, CLOUDFLARE) else "visitor")
+    if _in(chosen, CLOUDFLARE):
+        log.error("client IP resolves to a Cloudflare edge: visitors share bans and limits. "
+                  "Set TRUST_CLOUDFLARE=true." if not TRUST_CLOUDFLARE else
+                  "Cloudflare hop without a usable CF-Connecting-IP header: visitors share bans and limits.")
 
 def parse_headers(scope):
     h, dup = {}, set()
@@ -725,7 +788,8 @@ async def strike(ip, weight, reason, path, who=None):
     global _warned_unknown
     who = who or ip
     # No client address, or the address of our own proxy (misconfigured XFF): one ban would hit every visitor.
-    if who == "unknown" or _trusted(who):
+    # A Cloudflare edge address is shared by thousands of visitors: never ban it as if it were one.
+    if who == "unknown" or _trusted(who) or (TRUST_CLOUDFLARE and _in(who, CLOUDFLARE)):
         if not _warned_unknown:
             _warned_unknown = True
             log.error("offence from %r not counted: no real client address. Check TRUST_UNIX_SOCKET, "

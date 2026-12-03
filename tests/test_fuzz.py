@@ -117,3 +117,14 @@ def test_suspicious_never_crashes(t):
 def test_normalize_ip_never_crashes(v):
     out = F.normalize_ip(v)
     assert out is None or _valid_identity(out)
+
+
+@given(st.lists(ip_like, max_size=6), st.lists(ip_like, max_size=3), st.sampled_from(["127.0.0.1", "8.8.8.8"]))
+def test_client_ip_with_cloudflare_headers(hops, cf, peer):
+    hops = hops + ["104.16.0.5"]
+    headers = [(b"x-forwarded-for", ", ".join(hops).encode("latin1", "replace"))]
+    headers += [(b"cf-connecting-ip", v.encode("latin1", "replace")) for v in cf]
+    out = F.client_ip({"client": (peer, 1), "headers": headers})
+    assert _valid_identity(out)
+    if peer == "8.8.8.8":
+        assert out == "8.8.8.8"          # an untrusted peer can never choose its identity

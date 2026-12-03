@@ -49,6 +49,9 @@ Notes: the free plan sleeps when idle (first visit takes ~30–60 s) and its dis
 notes are lost on restart or redeploy. For permanent notes, use a paid plan with a persistent disk and
 set `FORTRESS_DATA_DIR` to its mount path. Every push to `main` redeploys automatically.
 
+After a deploy, open **Logs** and look for the line `client-ip check: ... chosen=visitor`. That confirms each
+visitor gets their own bans and limits. If it says `chosen=cloudflare-edge`, tell whoever maintains this app.
+
 ## Accounts, logout and bans
 
 - **Logout:** `POST /security/logout` (with the `X-CSRF-Token` header) revokes the session on the server
@@ -79,6 +82,7 @@ set `FORTRESS_DATA_DIR` to its mount path. Every push to `main` redeploys automa
 | `HEADER_TIMEOUT` / `BODY_TIMEOUT` | `10` / `10` | Seconds allowed for request headers / between body chunks |
 | `CONN_PER_IP_MAX` | `32` | Open connections per client IP (trusted proxies exempt) |
 | `APPEAL_MAX` | `10` | Re-verifications per banned IP per hour |
+| `TRUST_CLOUDFLARE` | `true` | Tell visitors apart when Cloudflare sits in front of your proxy (Render does); safe to leave on |
 | `STORE` | `sqlite` | `sqlite` (default, any number of workers on one machine), `redis`, or `memory` (one worker) |
 
 The full list is in the docstring at the top of `fortress_app.py`.
@@ -106,9 +110,9 @@ if the internals it needs are missing).
 
 ### Attack harness
 
-`attacks/run_attacks.py` starts the real server and runs 175+ attacks against it over HTTP and raw
+`attacks/run_attacks.py` starts the real server and runs 350+ attacks against it over HTTP and raw
 sockets (session forgery, CSRF, proof-of-work bypass, replay races, ban evasion, request smuggling,
-slowloris, injection, header policy, overload). Each attack passes when the app defends correctly.
+slowloris, injection, header policy, overload, proxy/Cloudflare address spoofing). Each attack passes when the app defends correctly.
 
 ```bash
 python attacks/run_attacks.py            # memory + sqlite stores (~10 minutes)

@@ -249,3 +249,29 @@ def test_insecure_cookies_only_on_local_hosts(hosts, ok):
     env = dict(os.environ, ALLOWED_HOSTS=hosts, COOKIE_SECURE="false")
     p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
     assert (p.returncode == 0) == ok, p.stderr[-300:]
+
+
+# ---------------------------------------------------------------- Cloudflare in front of the proxy (Render)
+def _scope(peer, xff, cf=()):
+    hs = [(b"x-forwarded-for", xff.encode())] + [(b"cf-connecting-ip", v.encode()) for v in cf]
+    return {"client": (peer, 1), "headers": hs}
+
+
+@pytest.mark.parametrize("peer,xff,cf,want", [
+    ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["9.9.9.9"], "9.9.9.9"),             # real visitor behind Cloudflare
+    ("127.0.0.1", "6.6.6.6, ::ffff:104.16.0.5", ["9.9.9.9"], "9.9.9.9"),      # IPv4-mapped edge
+    ("8.8.8.8", "104.16.0.5", ["1.1.1.1"], "8.8.8.8"),                         # direct client faking it all
+    ("127.0.0.1", "5.5.5.5", ["1.1.1.1"], "5.5.5.5"),                          # no Cloudflare hop: header ignored
+    ("127.0.0.1", "104.16.0.9, 5.5.5.5", ["1.1.1.1"], "5.5.5.5"),              # fake edge before the real hop
+    ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["9.9.9.9", "7.7.7.7"], "104.16.0.5"),  # duplicates: no choice given
+    ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["104.16.0.7"], "104.16.0.5"),        # edge naming another edge
+    ("127.0.0.1", "6.6.6.6, 104.16.0.5", ["junk"], "104.16.0.5"),
+])
+def test_cloudflare_client_ip(peer, xff, cf, want):
+    assert F.client_ip(_scope(peer, xff, cf)) == want
+
+
+def test_cloudflare_edge_never_banned():
+    for who in ("104.16.0.5", F.normalize_ip("2606:4700::1")):
+        asyncio.run(F.strike(who, 100, "test", "/"))
+        assert not asyncio.run(F.store.get("ban:" + who))
