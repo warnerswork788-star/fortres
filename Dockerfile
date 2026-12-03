@@ -30,4 +30,4 @@ VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
     CMD ["python", "-c", "import os,socket; socket.create_connection(('127.0.0.1', int(os.environ['PORT'])), 2)"]
 
-CMD ["sh", "-c", "exec uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port \"$PORT\" --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency \"$LIMIT_CONCURRENCY\""]
+CMD ["sh", "-c", "exec uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port \"$PORT\" --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency \"$LIMIT_CONCURRENCY\" --ws-max-size 1048576"]

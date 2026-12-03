@@ -19,7 +19,7 @@ export ALLOWED_HOSTS=example.com          # your real hostname(s), comma-separat
 export TRUSTED_PROXIES=10.0.0.0/8        # only if behind a reverse proxy / CDN
 
 uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port 8000 \
-    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200
+    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200 --ws-max-size 1048576
 ```
 
 `--http fortress_app:GuardedH11Protocol` matters: it closes connections that don't send a complete request
@@ -46,7 +46,7 @@ export ALLOWED_HOSTS=example.com,www.example.com
 export UPSTREAM_URL=http://127.0.0.1:3000          # where your app listens (Node, PHP, Java, Go, WordPress...)
 export GATEWAY_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")   # optional, recommended
 uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port 8000 \
-    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200
+    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200 --ws-max-size 1048576
 ```
 
 What happens:
@@ -70,9 +70,58 @@ network, or firewall it; then optionally reject requests whose `X-Fortress-Auth`
 | `GATEWAY_MAX_BODY_BYTES` | `10485760` | Largest upload (10 MB) |
 | `GATEWAY_TIMEOUT` | `60` | Seconds to wait for your app |
 | `HONEYPOTS` | built-in list | Trap paths that ban on sight; override if one is a real page of yours |
+| `UPSTREAM_UNIX_SOCKET` | none | Reach your app through a socket file instead of the network (cannot be bypassed) |
+| `VERIFIED_CRAWLERS` | `true` | Let DNS-verified search engines read pages without the check |
+| `SESSION_NAV_MAX` / `SESSION_NAV_BUDGET` | `60` / `500` | Page loads per session per minute / before re-checking |
+| `ALLOW_AUTOMATION` | `false` | `true` lets WebDriver/headless browsers get sessions (e.g. for your own tests) |
+| `WS_MAX_MESSAGE_BYTES` / `WS_RATE_MAX` / `WS_IDLE_TIMEOUT` | `1048576` / `100` / `300` | WebSocket message size, messages per 10 s, idle seconds |
+| `WS_PER_SESSION` / `WS_PER_IP` | `8` / `32` | Open WebSockets per session / per address (per worker) |
 
 The gate's own endpoints live under `/.fortress/` (health check: `/.fortress/healthz`).
-Not supported yet: WebSockets.
+
+**WebSockets** work like pages: they need a verified session (or an open path), the page's Origin must be one
+of your names (stops cross-site WebSocket hijacking), and each connection is limited in message size, message
+rate and idle time, and closed when its session expires or is banned.
+
+**Search engines** (Google, Bing, Apple, Yandex, Baidu, DuckDuckGo) can read your pages without the check, so
+your site still appears in search results. They are verified by reverse and forward DNS, never by
+User-Agent, so a bot that only *claims* to be Googlebot gets the normal check. Verified crawlers may only
+`GET`/`HEAD`; your app sees `X-Fortress-Crawler: googlebot`. Set `VERIFIED_CRAWLERS=false` to turn this off.
+
+**Browser-driving bots and AI agents:** browsers that announce automation (WebDriver, headless) are refused a
+session; page loads per session are paced (`SESSION_NAV_MAX`, a person rarely opens more than a page a second);
+and every `SESSION_NAV_BUDGET` pages the visitor must pass the check again. Agents that hide their automation
+still pay the proof-of-work, are slowed to human speed, and are banned the moment they trip a trap.
+
+### Make sure nobody can go around Fortress
+
+Anyone who can reach your app directly skips every check. Use one of these, strongest first:
+
+1. **Unix socket (best):** run your app on a socket file and set `UPSTREAM_UNIX_SOCKET=/run/app.sock` (keep
+   `UPSTREAM_URL=http://your-host-name` for the Host header). No network can reach a socket file.
+2. **Private network:** no published port for your app (see `docker-compose.example.yml`), or bind it to
+   `127.0.0.1`. Fortress warns at startup if `UPSTREAM_URL` resolves to a public address.
+3. **Shared secret:** set `GATEWAY_SECRET` and make your app refuse requests without it:
+
+```js
+// Node / Express
+app.use((req, res, next) => req.get("x-fortress-auth") === process.env.GATEWAY_SECRET ? next() : res.sendStatus(403));
+```
+```python
+# Flask
+@app.before_request
+def only_through_fortress():
+    if not hmac.compare_digest(request.headers.get("X-Fortress-Auth", ""), os.environ["GATEWAY_SECRET"]):
+        abort(403)
+```
+```php
+// PHP (top of index.php)
+if (!hash_equals(getenv('GATEWAY_SECRET'), $_SERVER['HTTP_X_FORTRESS_AUTH'] ?? '')) { http_response_code(403); exit; }
+```
+```nginx
+# nginx in front of your app
+if ($http_x_fortress_auth != "your-gateway-secret") { return 403; }
+```
 
 ## Docker
 

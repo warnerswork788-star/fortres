@@ -1,6 +1,6 @@
 # Exact versions: audited with pip-audit (no known vulnerabilities) and tested with attacks/run_attacks.py.
 # GuardedH11Protocol relies on uvicorn internals: re-run the attack harness before upgrading uvicorn.
-# Requires Python 3.11+. httpx/httpcore/certifi are used by gateway mode (UPSTREAM_URL).
+# Requires Python 3.11+. httpx/httpcore/certifi/websockets are used by gateway mode (UPSTREAM_URL).
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
@@ -18,6 +18,7 @@ starlette==1.10.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 uvicorn==0.55.0
+websockets==17.4
 
 # Optional, only for STORE=redis (several machines):
 # redis==8.2.0

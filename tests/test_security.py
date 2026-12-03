@@ -305,3 +305,66 @@ def test_gateway_never_forwards_gate_cookie():
 def test_gateway_makes_caching_private():
     assert F._private_cache("public, max-age=60, s-maxage=600") == "private, max-age=60"
     assert F._private_cache("no-store") == "private, no-store"
+
+
+# ---------------------------------------------------------------- verified search engines (simulated DNS)
+def _fake_dns(monkeypatch, ptr, fwd):
+    calls = []
+
+    def p(addr):
+        calls.append(addr)
+        if addr not in ptr:
+            raise OSError("no ptr")
+        return ptr[addr]
+    monkeypatch.setattr(F, "_resolve_ptr", p)
+    monkeypatch.setattr(F, "_resolve_fwd", lambda name: set(fwd.get(name, ())))
+    monkeypatch.setattr(F, "_crawl_cache", {})
+    monkeypatch.setattr(F, "_crawl_budget", [0, 0])
+    return calls
+
+
+GBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+
+
+@pytest.mark.parametrize("ptr,fwd,ok", [
+    ("crawl-66-249-66-1.googlebot.com", {"66.249.66.1"}, True),           # real Googlebot
+    ("crawl-66-249-66-1.googlebot.com.", {"66.249.66.1"}, True),          # trailing dot
+    ("crawl-66-249-66-1.googlebot.com", {"1.2.3.4"}, False),              # PTR set by attacker, forward differs
+    ("66.249.66.1.bc.googleusercontent.com", {"66.249.66.1"}, False),     # any Google Cloud VM
+    ("googlebot.com.evil.example", {"66.249.66.1"}, False),               # suffix trick
+    ("evilgooglebot.com", {"66.249.66.1"}, False),                        # not a subdomain
+])
+def test_crawler_verification(monkeypatch, ptr, fwd, ok):
+    _fake_dns(monkeypatch, {"66.249.66.1": ptr}, {ptr.rstrip(".").lower(): fwd})
+    assert bool(asyncio.run(F.verified_crawler("66.249.66.1", GBOT))) == ok
+
+
+def test_crawler_requires_matching_user_agent_and_public_ip(monkeypatch):
+    calls = _fake_dns(monkeypatch, {"66.249.66.1": "crawl.googlebot.com", "10.0.0.1": "crawl.googlebot.com"},
+                      {"crawl.googlebot.com": {"66.249.66.1", "10.0.0.1"}})
+    assert asyncio.run(F.verified_crawler("66.249.66.1", "Mozilla/5.0 Firefox")) is None   # no claim, no lookup
+    assert asyncio.run(F.verified_crawler("10.0.0.1", GBOT)) is None                       # private address
+    assert asyncio.run(F.verified_crawler("66.249.66.1", "bingbot/2.0")) is None           # wrong engine's domain
+    assert calls == ["66.249.66.1"]
+
+
+def test_crawler_lookups_cached_and_capped(monkeypatch):
+    calls = _fake_dns(monkeypatch, {}, {})
+    for i in range(500):
+        asyncio.run(F.verified_crawler("8.8.%d.%d" % (i // 250, i % 250 + 1), GBOT))
+    for _ in range(50):
+        asyncio.run(F.verified_crawler("8.8.0.1", GBOT))
+    assert len(calls) == F.CRAWLER_DNS_MAX, len(calls)     # a fake-Googlebot flood can't become a DNS flood
+
+
+def test_verified_crawler_reads_pages_but_cannot_write(monkeypatch):
+    monkeypatch.setattr(F, "verified_crawler", lambda addr, ua: asyncio.sleep(0, "googlebot"))
+    h = {"host": "127.0.0.1", "user-agent": GBOT, "accept": "text/html"}
+
+    async def gate(method):
+        ctx = {"upstream": True, "open": False, "addr": "66.249.66.9"}
+        return await F.Fortress(None).gate("66.249.66.9", "/page", method, dict(h), set(), ctx), ctx
+    (v, ctx) = asyncio.run(gate("GET"))
+    assert v is None and ctx["crawler"] == "googlebot"
+    if F.GATEWAY:
+        assert asyncio.run(gate("POST"))[0] is not None

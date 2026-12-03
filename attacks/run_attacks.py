@@ -53,7 +53,8 @@ class Server:
         self.log = open(os.path.join(self.dir, "server.log"), "w")
         self.p = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "fortress_app:app", "--host", "127.0.0.1", "--port", str(self.port),
-             "--http", "fortress_app:GuardedH11Protocol", "--no-proxy-headers", "--no-server-header", "--timeout-keep-alive", "5", "--limit-concurrency", "200"],
+             "--http", "fortress_app:GuardedH11Protocol", "--no-proxy-headers", "--no-server-header", "--timeout-keep-alive", "5", "--limit-concurrency", "200",
+             "--ws-max-size", "1048576"],
             cwd=ROOT, env=env, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(100):
             try:
@@ -1721,7 +1722,8 @@ def gw_attack(name):
 def gw_extra(up_port):
     return {"UPSTREAM_URL": "http://127.0.0.1:%d" % up_port, "GATEWAY_SECRET": GW_SECRET,
             "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "GATEWAY_MAX_BODY_BYTES": "100000",
-            "GATEWAY_TIMEOUT": "2", "BODY_TIMEOUT": "3", "SESSION_RATE_MAX": "300"}
+            "GATEWAY_TIMEOUT": "2", "BODY_TIMEOUT": "3", "SESSION_RATE_MAX": "300", "WS_IDLE_TIMEOUT": "4", "SESSION_NAV_MAX": "40",
+            "HEADER_TIMEOUT": "5"}
 
 
 def tag():
@@ -2000,7 +2002,7 @@ def _():
             pass
     expect(not reached(m), "dangerous method reached the app")
 
-@gw_attack("W24 WebSocket upgrade refused, nothing reaches the app")
+@gw_attack("W24 WebSocket upgrade without a session refused, nothing reaches the app")
 def _():
     m = tag()
     s = raw(req("GET", "/ws/" + m, {"Upgrade": "websocket", "Connection": "Upgrade",
@@ -2122,6 +2124,296 @@ def _():
     codes = [code(httpx.post("http://127.0.0.1:%d/webhooks/stripe" % S.port, content=b"{}",
                              headers={"x-forwarded-for": ip, "content-type": "application/json"})) for _ in range(90)]
     expect(429 in codes or 403 in codes, "open path not rate limited")
+
+
+
+# ---- X: WebSockets through the gateway
+from websockets.sync.client import connect as ws_connect          # noqa: E402
+from websockets.exceptions import InvalidStatus, ConnectionClosed  # noqa: E402
+
+
+def ws_open(path, ip=None, tok=None, origin="http://127.0.0.1", extra=None, **kw):
+    h = {"x-forwarded-for": ip or new_ip(), "user-agent": UA}
+    if tok:
+        h["cookie"] = "zt_clearance=" + tok
+    h.update(extra or {})
+    return ws_connect("ws://127.0.0.1:%d%s" % (S.port, path), additional_headers=h, origin=origin,
+                      open_timeout=5, close_timeout=2, proxy=None, **kw)
+
+
+def ws_refused(path, **kw):
+    try:
+        c = ws_open(path, **kw)
+    except (InvalidStatus, ConnectionClosed, OSError, TimeoutError):
+        return True
+    c.close()
+    return False
+
+
+def ws_session():
+    ip = new_ip()
+    c = client(ip=ip)
+    return ip, gw_login(c)
+
+@gw_attack("X01 WebSocket without a session refused, app never reached")
+def _():
+    m = tag()
+    expect(ws_refused("/ws/" + m), "websocket without session accepted")
+    expect(not reached(m), "unverified websocket reached the app")
+
+@gw_attack("X02 cross-site WebSocket hijacking (foreign Origin + valid session) refused")
+def _():
+    ip, tok = ws_session()
+    m = tag()
+    expect(ws_refused("/ws/" + m, ip=ip, tok=tok, origin="https://evil.example"), "foreign origin accepted")
+    expect(ws_refused("/ws/" + m, ip=ip, tok=tok, origin="null"), "null origin accepted")
+    expect(not reached(m), "hijacked websocket reached the app")
+
+@gw_attack("X03 verified WebSocket works; app sees real IP, no gate cookie, the shared secret")
+def _():
+    ip, tok = ws_session()
+    m = tag()
+    with ws_open("/ws/%s?room=1" % m, ip=ip, tok=tok,
+                 extra={"x-forwarded-for": ip, "x-fortress-auth": "forged", "x-real-ip": "1.2.3.4"}) as c:
+        c.send("hello")
+        expect(c.recv(timeout=5) == "hello", "echo failed")
+        c.send(b"\x00\x01")
+        expect(c.recv(timeout=5) == b"\x00\x01", "binary echo failed")
+        c.send("headers?")
+        rec = json.loads(c.recv(timeout=5))
+    expect(rec["target"] == "/ws/%s?room=1" % m, rec["target"])
+    expect(hdrs(rec, "x-forwarded-for") == [ip] and hdrs(rec, "x-real-ip") == [ip], rec["headers"])
+    expect(hdrs(rec, "x-fortress-auth") == [GW_SECRET], "secret wrong/forged")
+    expect(tok not in json.dumps(rec), "gate cookie forwarded")
+
+@gw_attack("X04 oversized WebSocket message closes the connection, never delivered")
+def _():
+    ip, tok = ws_session()
+    with ws_open("/ws/big", ip=ip, tok=tok, max_size=None) as c:
+        try:
+            c.send(b"x" * (1024 * 1024 + 10))
+            got = c.recv(timeout=5)
+            expect(len(got) < 1024 * 1024, "oversized message echoed back")
+        except ConnectionClosed:
+            pass
+
+@gw_attack("X05 oversized message from the app is not relayed")
+def _():
+    ip, tok = ws_session()
+    with ws_open("/ws/pushbig", ip=ip, tok=tok, max_size=None) as c:
+        c.send("push-big")
+        try:
+            got = c.recv(timeout=5)
+            expect(len(got) <= 1024 * 1024, "3 MB message relayed")
+        except (ConnectionClosed, TimeoutError):
+            pass
+
+@gw_attack("X06 WebSocket message flood closes the connection")
+def _():
+    ip, tok = ws_session()
+    closed = False
+    with ws_open("/ws/flood", ip=ip, tok=tok) as c:
+        try:
+            for i in range(400):
+                c.send("m%d" % i)
+            for _ in range(400):
+                c.recv(timeout=3)
+        except (ConnectionClosed, TimeoutError):
+            closed = True
+    expect(closed, "400 messages in a burst were all relayed")
+
+@gw_attack("X07 open WebSockets per session are capped")
+def _():
+    ip, tok = ws_session()
+    socks, refused = [], False
+    try:
+        for _ in range(12):
+            try:
+                socks.append(ws_open("/ws/cap", ip=ip, tok=tok))
+            except (InvalidStatus, ConnectionClosed):
+                refused = True
+                break
+    finally:
+        for c in socks:
+            c.close()
+    expect(refused, "12 WebSockets on one session all accepted")
+
+@gw_attack("X08 idle WebSocket is closed")
+def _():
+    ip, tok = ws_session()
+    with ws_open("/ws/idle", ip=ip, tok=tok) as c:
+        try:
+            c.recv(timeout=8)
+            closed = False
+        except ConnectionClosed:
+            closed = True
+        except TimeoutError:
+            closed = False
+    expect(closed, "idle websocket stayed open")
+
+@gw_attack("X09 WebSockets don't leak per-IP connection slots (40 opened and closed from one address)")
+def _():
+    ip, tok = ws_session()
+    for _ in range(40):            # from an UNTRUSTED peer: the per-IP cap (32) applies to it
+        with ws_connect("ws://127.0.0.1:%d/ws/slot" % S.port, origin="http://127.0.0.1", proxy=None,
+                        additional_headers={"user-agent": UA, "cookie": "zt_clearance=" + tok},
+                        source_address=("127.0.0.4", 0), open_timeout=5) as c:
+            c.send("x")
+            c.recv(timeout=5)
+    ok = 0
+    for _ in range(5):
+        try:
+            with httpx.Client(timeout=5, transport=httpx.HTTPTransport(local_address="127.0.0.4")) as cl:
+                cl.get("http://127.0.0.1:%d/.fortress/healthz" % S.port)
+                ok += 1
+        except httpx.HTTPError:
+            pass
+    expect(ok == 5, "address locked out after closing its websockets: %d/5" % ok)
+
+@gw_attack("X10 active WebSocket outlives the header timeout")
+def _():
+    ip, tok = ws_session()
+    with ws_open("/ws/long", ip=ip, tok=tok) as c:
+        for _ in range(6):
+            time.sleep(2)
+            c.send("ping")
+            expect(c.recv(timeout=5) == "ping", "websocket died while active")
+
+@gw_attack("X11 banned while connected: the WebSocket is cut")
+def _():
+    ip, tok = ws_session()
+    with ws_open("/ws/ban", ip=ip, tok=tok) as c:
+        c.send("a")
+        c.recv(timeout=5)
+        cl = client(ip=ip)
+        cl.cookies.set("zt_clearance", tok)
+        cl.get("/.env")
+        try:
+            c.send("b")
+            c.recv(timeout=5)
+            cut = False
+        except ConnectionClosed:
+            cut = True
+    expect(cut, "banned session's websocket kept working")
+
+@gw_attack("X12 WebSocket to the gate's own paths or traversal is refused")
+def _():
+    ip, tok = ws_session()
+    expect(ws_refused("/.fortress/verify", ip=ip, tok=tok), "websocket on gate endpoint")
+    m = tag()
+    ws_refused("/.env", ip=ip, tok=tok)
+    expect(ws_refused("/ws/" + m, ip=ip, tok=tok), "banned (honeypot) session still opened a websocket")
+
+@gw_attack("X13 open-path WebSocket works without a session, other paths still don't")
+def _():
+    m = tag()
+    with ws_open("/public-api/ws/" + m, origin="https://partner.example") as c:
+        c.send("hi")
+        expect(c.recv(timeout=5) == "hi", "open-path websocket broken")
+    expect(ws_refused("/public-api/..;/ws/" + m), "open-path trick opened a websocket")
+
+
+
+# ---- Y: browser-driving bots and fake search engines
+def gw_login_env(c, env=None):
+    ch = c.get("/.fortress/challenge").json()
+    n = 0
+    while not pow_ok(ch["challenge"], str(n), ch["difficulty"]):
+        n += 1
+    body = {"challenge": ch["challenge"], "nonce": str(n)}
+    if env is not None:
+        body["env"] = env
+    return c.post("/.fortress/verify", json=body)
+
+@gw_attack("Y01 browser reporting WebDriver automation is refused a session")
+def _():
+    r = gw_login_env(client(), {"wd": True, "hl": False})
+    expect(r.status_code == 403 and "zt_clearance" not in r.headers.get("set-cookie", ""), "automation got a session")
+
+@gw_attack("Y02 headless browser (User-Agent) is refused a session")
+def _():
+    r = gw_login_env(client(ua="Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/140.0.0.0 Safari/537.36"),
+                     {"wd": False, "hl": False})
+    expect(r.status_code == 403, "headless browser got a session: %s" % r.status_code)
+
+@gw_attack("Y03 headless flag from the page itself is refused")
+def _():
+    expect(gw_login_env(client(), {"wd": False, "hl": True}).status_code == 403, "hl flag ignored")
+
+@gw_attack("Y04 rapid page loads on one session are paced (bot browsing)")
+def _():
+    c = client()
+    gw_login(c)
+    codes = [code(c.get("/page/%d" % i, headers=NAV)) for i in range(60)]
+    expect(429 in codes, "60 page loads in seconds were all served")
+
+@gw_attack("Y05 normal page assets / API calls are not paced like page loads")
+def _():
+    c = client()
+    gw_login(c)
+    codes = [code(c.get("/asset/%d.js" % i)) for i in range(60)]
+    expect(codes.count(200) == 60, "asset requests throttled like pages: %s" % codes.count(200))
+
+@gw_attack("Y06 long scraping session must re-verify (page budget)")
+def _():
+    global S
+    old = S
+    S = Server("memory", extra=dict(gw_extra(UP.server_address[1]), SESSION_NAV_MAX="1000", SESSION_NAV_BUDGET="30"))
+    try:
+        c = client()
+        gw_login(c)
+        codes = [code(c.get("/page/%d" % i, headers=NAV)) for i in range(40)]
+        expect(codes[:30].count(200) == 30, "budget hit too early: %s" % codes[:30])
+        expect(401 in codes[30:], "no re-verification after the page budget: %s" % codes[30:])
+        expect(code(c.get("/api/x")) == 401, "old session still usable after the budget")
+        gw_login(c)
+        expect(code(c.get("/page/again", headers=NAV)) == 200, "re-verified visitor still blocked")
+    finally:
+        S.stop()
+        S = old
+
+@gw_attack("Y07 fake Googlebot (User-Agent only) gets no bypass")
+def _():
+    m = tag()
+    c = client(ua="Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")
+    r = c.get("/page/" + m, headers=NAV)
+    r2 = c.get("/api/" + m)
+    expect(r.status_code == 401 and r2.status_code == 401 and not reached(m), "fake Googlebot reached the app")
+
+@gw_attack("Y08 fake Googlebot flood from many IPs stays cheap (no DNS flood, no bypass)")
+def _():
+    m = tag()
+    t0 = time.time()
+    for _ in range(80):
+        client(ua="Googlebot/2.1").get("/p/" + m)
+    expect(not reached(m) and time.time() - t0 < 30, "fake crawler flood: reached=%s %.1fs" % (bool(reached(m)), time.time() - t0))
+
+
+
+# ---- U: going around the gateway
+@gw_attack("U01 app on a unix socket (unreachable from any network) works through the gate, HTTP + WebSocket")
+def _():
+    global S
+    old = S
+    sock = os.path.join(tempfile.mkdtemp(), "app.sock")
+    up = echo_upstream.start(uds=sock)
+    S = Server("memory", extra=dict(gw_extra(1), UPSTREAM_URL="http://app.internal", UPSTREAM_UNIX_SOCKET=sock))
+    try:
+        ip = new_ip()
+        c = client(ip=ip)
+        tok = gw_login(c)
+        m = tag()
+        r = c.get("/p/" + m)
+        expect(r.status_code == 200 and r.json()["target"] == "/p/" + m, "unix-socket app not reached: %s" % r.status_code)
+        expect(hdrs(r.json(), "x-forwarded-for") == [ip], "client address not passed")
+        expect(code(client().get("/p/" + m, headers=NAV)) == 401, "unverified visitor passed")
+        with ws_open("/ws/" + m, ip=ip, tok=tok) as w:
+            w.send("hi")
+            expect(w.recv(timeout=5) == "hi", "websocket over unix socket broken")
+    finally:
+        S.stop()
+        S = old
+        up.shutdown()
 
 
 # ------------------------------------------------------------------ runner
