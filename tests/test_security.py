@@ -18,7 +18,7 @@ os.environ.update(
     NOTES_TOTAL="3",
     NOTES_PER_OWNER="2",
     TRUSTED_PROXIES="127.0.0.1",
-    ALLOWED_HOSTS="testserver",
+    ALLOWED_HOSTS="127.0.0.1",
     STORE=os.environ.get("TEST_STORE", "memory"),
 )
 sys.path.insert(0, ROOT)
@@ -33,7 +33,7 @@ _ip = [0]
 
 def client(modern=True, ip=None):
     _ip[0] += 1
-    c = TestClient(F.app, base_url="http://testserver", client=(ip or "10.9.%d.%d" % divmod(_ip[0], 250), 1234))
+    c = TestClient(F.app, base_url="http://127.0.0.1", client=(ip or "10.9.%d.%d" % divmod(_ip[0], 250), 1234))
     c.headers["user-agent"] = "pytest"
     if modern:
         c.headers["sec-fetch-site"] = "same-origin"
@@ -89,7 +89,7 @@ def test_wrong_host_rejected():
 def test_honeypot_bans_direct_scanner():
     c = client()
     c.get("/.env")
-    assert c.get("/").status_code == 403
+    assert c.get("/healthz").status_code == 403
 
 
 # ---------------------------------------------------------------- hostile pages can't lock visitors out
@@ -125,8 +125,8 @@ def test_same_site_request_not_authenticated():
 
 
 def test_referer_heuristic():
-    assert not F.forced_request({"host": "backend:8000", "referer": "http://testserver/"})
-    assert F.forced_request({"host": "testserver", "referer": "https://evil.com/"})
+    assert not F.forced_request({"host": "backend:8000", "referer": "http://127.0.0.1/"})
+    assert F.forced_request({"host": "127.0.0.1", "referer": "https://evil.com/"})
 
 
 # ---------------------------------------------------------------- input handling
@@ -215,3 +215,37 @@ def test_requires_allowed_hosts():
     p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env,
                        capture_output=True, text=True)
     assert p.returncode != 0 and "ALLOWED_HOSTS" in p.stderr
+
+
+def test_connection_cap_groups_ipv6_by_64():
+    """One IPv6 /64 is one client for the per-IP connection cap (as for bans)."""
+    assert F.normalize_ip("2001:db8::1") == F.normalize_ip("2001:db8::ffff:1")
+    assert F.normalize_ip("2001:db8::1") != F.normalize_ip("2001:db8:0:1::1")
+
+
+def test_guarded_protocol_available():
+    assert F.GuardedH11Protocol.__mro__[1].__name__ == "H11Protocol"
+
+
+@pytest.mark.parametrize("bad", ["a\x85b", "a\x9bb", "a\u2028b", "a\u2029b", "a\x00b", "a\u202eb"])
+def test_clean_text_rejects_controls(bad):
+    assert F.clean_text(bad) is None
+
+
+def test_clean_text_keeps_real_text():
+    assert F.clean_text("Café \U0001F44D\u200d 你好") is not None
+
+
+def test_source_has_no_invisible_characters():
+    import re
+    for name in ("fortress_app.py", "tests/test_security.py", "attacks/run_attacks.py"):
+        text = open(os.path.join(ROOT, name), encoding="utf-8").read()
+        assert not re.search("[\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff\u2028\u2029]", text), name
+
+
+@pytest.mark.parametrize("hosts,ok", [("example.com", False), ("*", False), ("127.0.0.1", True),
+                                      ("localhost,10.0.0.5", True), ("[::1]", True), ("app.example.com,127.0.0.1", False)])
+def test_insecure_cookies_only_on_local_hosts(hosts, ok):
+    env = dict(os.environ, ALLOWED_HOSTS=hosts, COOKIE_SECURE="false")
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) == ok, p.stderr[-300:]
