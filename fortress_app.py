@@ -1,0 +1,1117 @@
+"""
+Hardened FastAPI app, v9 (defense in depth, not a guarantee). Python 3.9+.
+
+Run:
+    pip install fastapi uvicorn            # optional: redis
+    export SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
+    export ALLOWED_HOSTS=example.com       # your real hostnames, comma-separated
+    export TRUSTED_PROXIES=10.0.0.0/8      # only if behind a reverse proxy/CDN
+    uvicorn fortress_app:app --no-proxy-headers --no-server-header \
+        --timeout-keep-alive 5 --limit-concurrency 200 --port 8000
+
+Optional env: FORCED_RATE_MAX, FORTRESS_DATA_DIR (default ~/.local/share/fortress, mode 0700), POW_BITS, OVERLOAD_IP_MAX,
+STORE=memory|sqlite|redis (sqlite: several workers on ONE host; redis: several
+hosts), REDIS_URL, STORE_PATH, APP_DB, GLOBAL_RATE_MAX, GLOBAL_MINT_SOFT, SOFT_LIMIT,
+RATE_LIMIT_MAX, RATE_LIMIT_WINDOW,
+AUTH_RATE_MAX, SESSION_RATE_MAX, BAN_TTL, STRIKE_LIMIT, STRIKE_TTL, MAX_BODY_BYTES,
+POW_DIFFICULTY, SESSION_TTL, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
+(proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
+FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL.
+
+Security fixes in v9 (vs v8):
+  1. Old-browser lock-out: browsers without Sec-Fetch headers could still be made (by any page, via a
+     text/plain POST or a <script src=/security/challenge>) to burn the visitor's auth limiter. Method,
+     length and content-type are now checked before ANY counter moves, and only real verify POSTs (JSON,
+     impossible cross-site without CORS) count toward the auth limit.
+  2. Old-browser bans: such pages could also trigger honeypot/no-clearance strikes. When Sec-Fetch is
+     missing, an Origin/Referer naming a foreign host now marks the request as forced (never banned).
+  3. Proxy-wide bans: if a trusted proxy forgets X-Forwarded-For, every visitor shares the proxy's IP, and
+     one offence banned them all. Offences are never counted against a trusted proxy address (logged instead).
+  4. Notes CPU DoS: every insert into a full table ran COUNT(*) + GROUP BY over all notes under a global
+     lock. Per-owner counts and a running total make quota checks and eviction index lookups.
+  5. Counter reset by flooding: the memory store's eviction wiped ALL rate/strike counters whenever it got
+     full, so fresh keys (e.g. rotating IPv6 /64s) reset everyone's limits. Eviction now removes only what
+     it must, nearest-expiry counters first; strikes join bans/replay marks as protected.
+  6. SQLite store crash: purging inside incr could delete the row just written, raising on read (-> 503s).
+  7. Strict JSON: bodies must be objects; integers are length-capped (quadratic int parsing on Python
+     < 3.11) and NaN/Infinity rejected; field types are checked instead of str()-coerced.
+  8. Host-header redirects: automatic trailing-slash redirects (built from Host) are disabled.
+  9. ALLOWED_HOSTS is now required (set '*' to opt out explicitly); invalid TRUSTED_PROXIES exit cleanly.
+ 10. The body-size limit can no longer be swallowed by a route's `except Exception` (now always 413).
+
+SECURITY NOTES (known limits, by design):
+  - Browsers with no Sec-Fetch headers AND no Referer (page set referrerpolicy=no-referrer) can't be told
+    apart from direct visits; a hostile page can still earn such visitors' IP strikes. Users WITH a valid
+    session keep working even if their IP is banned. All browsers since ~2023 send Sec-Fetch.
+  - STORE=memory is per-process: with --workers > 1 use STORE=sqlite (one host) or redis (many hosts).
+  - COOKIE_SECURE=false is for local HTTP dev only: without the __Host- prefix a sibling subdomain can
+    plant its own session cookie in a visitor's browser.
+  - Sessions are stateless signed tokens (no server-side logout); keep SESSION_TTL short. Rotate
+    SERVER_SECRET to invalidate every session at once.
+  - Proof-of-work raises the cost of automation; it does not stop a determined, well-funded bot farm.
+
+Security fixes in v8 (vs v7):
+  1. Victim lock-out via hostile pages: a cross-site POST to /security/verify (text/plain, no CORS
+     needed) incremented the visitor's auth-rate counter before being refused with 415, so any web
+     page could stop its visitors from ever verifying. Cross-site/same-site POSTs are now refused
+     before any counter is touched, and forced requests never count against the auth limiter.
+  2. Same-site session abuse: SameSite=Strict cookies are still sent by sibling-subdomain pages, so
+     such a page could burn a visitor's per-session rate limit. Requests a hostile page could have
+     forced are now never authenticated by the session cookie, and never count against it.
+  3. Note deletion by other users: when the notes table was full, a user already AT their own quota
+     still triggered eviction of someone else's oldest note, and the insert then failed. The owner's
+     quota is now checked first; ties evict the NEWEST owner (cheap throwaway sessions), not
+     established users.
+  4. CPU exhaustion (MemoryStore): once bans/replay marks alone exceeded MAX, every request rescanned
+     the entire store (O(n) per request). Eviction is now bounded (hysteresis + capped retention),
+     and also runs on set(), not just incr(). SqliteStore gets the same hard cap.
+  5. HMAC/compare encoding used errors="ignore", silently dropping lone surrogates (possible from
+     JSON "\\udcXX" escapes). That can shift the length-prefixed field boundaries and make two
+     different inputs share one MAC. Encoding is now lossless (surrogatepass).
+  6. X-Forwarded-For: only the LAST header line was read; multiple lines are now joined per RFC 9110
+     before taking the rightmost untrusted hop.
+  7. Fail-closed on store outage in /security/verify (replay protection) and the honey field: a
+     backend failure there produced an unhandled 500; it is now a clean 503 / ignored strike.
+  8. Config validation: RATE_LIMIT_WINDOW=0, POW bits outside a sane range, etc. crashed every
+     request or disabled proof-of-work; values are now range-checked at startup.
+  9. SQLite files: permissions are forced to 0600 even if the file already existed, symlinks are
+     refused, and a FORTRESS_DATA_DIR owned by someone else is rejected instead of chmod'ed.
+ 10. HSTS is only sent when COOKIE_SECURE is on (it could pin a dev host to HTTPS); challenge input
+     length is capped before any hashing.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import heapq
+import hmac
+import ipaddress
+import logging
+import math
+import os
+import posixpath
+import re
+import secrets
+import sqlite3
+import stat
+import sys
+import threading
+import time
+import json
+from urllib.parse import unquote, unquote_plus, urlsplit
+
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from starlette.datastructures import MutableHeaders
+
+log = logging.getLogger("fortress")
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+
+# ---------------------------------------------------------------- config
+def _int(name, default, lo=None, hi=None):
+    try:
+        v = int(os.getenv(name, default))
+    except ValueError:
+        sys.exit("Invalid integer for " + name)
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        sys.exit("%s must be between %s and %s" % (name, lo, hi))
+    return v
+
+def _flag(name, default):
+    return os.getenv(name, str(default)).lower() in ("1", "true", "yes")
+
+_secret = os.getenv("SERVER_SECRET", "")
+if len(_secret) < 32:
+    sys.exit("SERVER_SECRET must be set (32+ chars). Refusing to start.")
+SECRET = _secret.encode("utf-8", "surrogatepass")
+
+RATE_LIMIT_MAX = _int("RATE_LIMIT_MAX", 60, 1)
+RATE_LIMIT_WINDOW = _int("RATE_LIMIT_WINDOW", 10, 1, 3600)
+AUTH_RATE_MAX = _int("AUTH_RATE_MAX", 20, 1)          # per minute per IP, /security/* only
+SESSION_RATE_MAX = _int("SESSION_RATE_MAX", 120, 1)   # per minute per session, across all IPs
+BAN_TTL = _int("BAN_TTL", 3600, 1)
+STRIKE_LIMIT = _int("STRIKE_LIMIT", 10, 1)
+STRIKE_TTL = _int("STRIKE_TTL", 600, 1)
+MAX_BODY = _int("MAX_BODY_BYTES", 65536, 1, 64 * 1024 * 1024)
+POW_BITS = _int("POW_BITS", 4 * _int("POW_DIFFICULTY", 4, 1, 8), 1, 32)   # leading zero bits (16 = ~65k hashes)
+SESSION_TTL = _int("SESSION_TTL", 1800, 60)
+COOKIE_SECURE = _flag("COOKIE_SECURE", True)
+FAIL_OPEN = _flag("FAIL_OPEN", False)
+BIND_IP = _flag("BIND_IP", False)
+TRUST_UNIX = _flag("TRUST_UNIX_SOCKET", False)
+GLOBAL_RATE_MAX = _int("GLOBAL_RATE_MAX", 500, 1)     # unauthenticated requests/sec, all IPs combined
+GLOBAL_MINT_SOFT = _int("GLOBAL_MINT_SOFT", 300, 1)   # sessions minted/min before PoW gets harder
+SOFT_LIMIT = _int("SOFT_LIMIT", 30, 1)                # browser-forced hits/min before a short throttle
+SOFT_TTL = 60
+FORCED_RATE_MAX = _int("FORCED_RATE_MAX", 20, 1)      # per window, browser-forced requests only (own bucket)
+OVERLOAD_IP_MAX = _int("OVERLOAD_IP_MAX", 6, 1)       # per-IP cap on unauthenticated requests while overloaded
+OVERLOAD_CEILING = 5                                  # x GLOBAL_RATE_MAX: hard stop for unknown IPs
+NOTES_PER_OWNER = _int("NOTES_PER_OWNER", 100, 1)
+NOTES_TOTAL = _int("NOTES_TOTAL", 100000, 1)
+NOTES_PER_IP_HOUR = _int("NOTES_PER_IP_HOUR", 300, 1)
+STORE_KIND = os.getenv("STORE", "").lower()
+MAX_CHALLENGE_LEN = 256
+
+
+def _data_dir():
+    """State lives OUTSIDE the working directory/webroot, in an owner-only folder."""
+    d = os.getenv("FORTRESS_DATA_DIR")
+    if not d:
+        base = (os.getenv("XDG_DATA_HOME") or (os.getenv("LOCALAPPDATA") if os.name == "nt" else None)
+                or os.path.join(os.path.expanduser("~"), ".local", "share"))
+        d = os.path.join(base, "fortress")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.exit("Data dir %s is not a real directory (symlink?). Set FORTRESS_DATA_DIR." % d)
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            sys.exit("Data dir %s is owned by another user. Set FORTRESS_DATA_DIR." % d)
+        if st.st_mode & 0o077:
+            os.chmod(d, 0o700)
+    except OSError as e:
+        sys.exit("Cannot use data dir %s (%s). Set FORTRESS_DATA_DIR." % (d, e))
+    return d
+
+
+DATA_DIR = _data_dir()
+STORE_PATH = os.getenv("STORE_PATH", os.path.join(DATA_DIR, "state.db"))
+APP_DB = os.getenv("APP_DB", os.path.join(DATA_DIR, "notes.db"))
+# __Host- prefix pins the cookie to this exact host over HTTPS (blocks subdomain overwrite)
+COOKIE_NAME = "__Host-zt_clearance" if COOKIE_SECURE else "zt_clearance"
+if not COOKIE_SECURE:
+    log.warning("COOKIE_SECURE=false: plain-HTTP dev mode only (no __Host- cookie, no HSTS).")
+
+try:
+    TRUSTED = [ipaddress.ip_network(x.strip(), strict=False)
+               for x in os.getenv("TRUSTED_PROXIES", "").split(",") if x.strip()]
+except ValueError as e:
+    sys.exit("Invalid TRUSTED_PROXIES (%s)." % e)
+_hosts_raw = os.getenv("ALLOWED_HOSTS", "").strip()
+if _hosts_raw == "*":       # explicit opt-out only; an unset variable is a deployment mistake
+    ALLOWED_HOSTS = set()
+    log.warning("ALLOWED_HOSTS='*': Host header is NOT validated (DNS-rebinding exposure).")
+elif not _hosts_raw:
+    sys.exit("ALLOWED_HOSTS must be set (comma-separated hostnames), or '*' to disable Host validation.")
+else:
+    ALLOWED_HOSTS = {x.strip().lower().rstrip(".") for x in _hosts_raw.split(",") if x.strip()}
+
+HONEYPOTS = {"/admin-backup.zip", "/backup.sql", "/wp-admin/setup-config.php",
+             "/actuator/env", "/server-status", "/config.json"}
+HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
+PUBLIC = {"/", "/robots.txt", "/healthz", "/security/challenge", "/security/verify", "/security/csrf"}
+ALLOWED_METHODS = {"GET", "POST", "HEAD"}
+NO_DUPLICATES = {"host", "content-length", "content-type", "x-csrf-token", "transfer-encoding"}
+CTRL = re.compile(r"[\x00-\x1f\x7f]")
+CL_RE = re.compile(r"[0-9]{1,12}")          # ASCII digits only (str.isdigit() accepts '²' etc.)
+
+# ---------------------------------------------------------------- stores
+class StoreDown(Exception):
+    """Raised for any backend failure, so 'fail open' can never cover logic bugs."""
+
+class StoreBase:
+    async def multi(self, ops):
+        """ops: ("x", key) exists->bool | ("g", key) value->int | ("i", key, ttl, amount) incr->int.
+        Fast stores override this to answer everything in ONE transaction / round trip."""
+        out = []
+        for op in ops:
+            if op[0] == "x":
+                out.append(await self.exists(op[1]))
+            elif op[0] == "g":
+                out.append(await self.get(op[1]))
+            else:
+                out.append(await self.incr(op[1], op[2], op[3]))
+        return out
+
+
+PROTECTED_PREFIXES = ("ban:", "used:", "st:")   # bans, replay marks and strikes are kept longest under pressure
+
+
+class MemoryStore(StoreBase):
+    """Bounded in-process TTL store. Single worker only; use SqliteStore/RedisStore otherwise."""
+    MAX = 200000
+    LOW = 180000          # purge down to here, so a purge happens at most once per 20k new keys
+
+    def __init__(self):
+        self.d = {}
+
+    def _room(self):
+        if len(self.d) <= self.MAX:
+            return
+        now = time.time()
+        self.d = {k: v for k, v in self.d.items() if v[1] > now}
+        if len(self.d) > self.LOW:
+            # Evict only what is needed: plain counters closest to expiry go first; bans, replay marks and
+            # strikes go last. (v8 wiped ALL counters, letting a flood of fresh keys reset everyone's limits.)
+            self.d = dict(heapq.nlargest(self.LOW, self.d.items(),
+                                         key=lambda kv: (kv[0].startswith(PROTECTED_PREFIXES), kv[1][1])))
+
+    async def incr(self, key, ttl, amount=1):
+        now = time.time()
+        self._room()
+        cur = self.d.get(key)
+        if not cur or cur[1] <= now:
+            cur = (0, now + ttl)
+        self.d[key] = (cur[0] + amount, cur[1])
+        return cur[0] + amount
+
+    async def get(self, key):
+        v = self.d.get(key)
+        return v[0] if v and v[1] > time.time() else 0
+
+    async def set(self, key, ttl):
+        self._room()
+        self.d[key] = (1, time.time() + ttl)
+
+    async def exists(self, key):
+        v = self.d.get(key)
+        return bool(v and v[1] > time.time())
+
+    async def add(self, key, ttl):
+        """Set if absent; True if newly set (replay protection). No await between check and set."""
+        v = self.d.get(key)
+        if v and v[1] > time.time():
+            return False
+        self._room()
+        self.d[key] = (1, time.time() + ttl)
+        return True
+
+
+class RedisStore(StoreBase):
+    def __init__(self, url):
+        import redis.asyncio as redis  # optional dependency
+        self.r = redis.from_url(url, decode_responses=True)
+
+    async def incr(self, key, ttl, amount=1):
+        async with self.r.pipeline(transaction=True) as p:
+            p.incrby(key, amount)
+            p.ttl(key)
+            n, t = await p.execute()
+        if t < 0:  # no TTL yet (or lost): always (re)apply, so counters can never be immortal
+            await self.r.expire(key, ttl)
+        return n
+
+    async def get(self, key):
+        v = await self.r.get(key)
+        return int(v) if v else 0
+
+    async def set(self, key, ttl):
+        await self.r.set(key, 1, ex=ttl)
+
+    async def exists(self, key):
+        return bool(await self.r.exists(key))
+
+    async def add(self, key, ttl):
+        return bool(await self.r.set(key, 1, ex=ttl, nx=True))
+
+
+def _secure_file(path):
+    """Create/open `path` owner-only (0600), refusing symlinks. SQLite gives its -wal/-shm files
+    the same mode as the main database file, so this protects those too."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        sys.exit("Cannot open %s safely (%s)." % (path, e))
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)      # also fixes a pre-existing file with wider permissions
+    finally:
+        os.close(fd)
+
+
+class _Sqlite:
+    """Tiny stdlib SQLite helper: one connection, a lock, BEGIN IMMEDIATE for cross-process safety."""
+    def __init__(self, path, schema):
+        _secure_file(path)
+        self.lock = threading.Lock()
+        self.c = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+        self.c.execute("PRAGMA journal_mode=WAL")
+        self.c.execute("PRAGMA synchronous=NORMAL")
+        self.c.executescript(schema)
+
+    def _tx(self, fn):
+        with self.lock:
+            self.c.execute("BEGIN IMMEDIATE")
+            try:
+                r = fn(self.c)
+                self.c.execute("COMMIT")
+                return r
+            except BaseException:
+                self.c.execute("ROLLBACK")
+                raise
+
+    def _rd(self, fn):
+        with self.lock:
+            return fn(self.c)
+
+    async def _run(self, fn, write=True):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._tx if write else self._rd, fn)
+
+
+class SqliteStore(_Sqlite, StoreBase):
+    """Shared state for several workers on ONE host (stdlib only). Multi-host: use Redis."""
+    MAX = 500000
+
+    def __init__(self, path):
+        _Sqlite.__init__(self, path, "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, val INTEGER NOT NULL, exp REAL NOT NULL);"
+                                     "CREATE INDEX IF NOT EXISTS kv_exp ON kv(exp);")
+        self.n = 0
+
+    def _purge(self, c, now):
+        self.n += 1
+        if self.n % 500 == 0:
+            c.execute("DELETE FROM kv WHERE exp<=?", (now,))
+            extra = c.execute("SELECT COUNT(*) FROM kv").fetchone()[0] - self.MAX
+            if extra > 0:   # hard cap with 10% headroom: plain counters nearest expiry go first, bans/strikes last
+                c.execute("DELETE FROM kv WHERE key IN (SELECT key FROM kv ORDER BY "
+                          "(key LIKE 'ban:%' OR key LIKE 'used:%' OR key LIKE 'st:%'), exp LIMIT ?)",
+                          (extra + self.MAX // 10,))
+
+    def _incr(self, c, key, ttl, amount, now):
+        c.execute("DELETE FROM kv WHERE key=? AND exp<=?", (key, now))
+        c.execute("INSERT INTO kv VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET val=val+excluded.val",
+                  (key, amount, now + ttl))
+        val = c.execute("SELECT val FROM kv WHERE key=?", (key,)).fetchone()[0]
+        self._purge(c, now)     # after reading: the purge may evict this very row
+        return val
+
+    async def incr(self, key, ttl, amount=1):
+        now = time.time()
+        return await self._run(lambda c: self._incr(c, key, ttl, amount, now))
+
+    async def get(self, key):
+        now = time.time()
+
+        def f(c):
+            r = c.execute("SELECT val FROM kv WHERE key=? AND exp>?", (key, now)).fetchone()
+            return r[0] if r else 0
+        return await self._run(f, write=False)
+
+    async def multi(self, ops):
+        now = time.time()
+
+        def f(c):          # every check for one request in a single transaction
+            out = []
+            for op in ops:
+                if op[0] == "x":
+                    out.append(c.execute("SELECT 1 FROM kv WHERE key=? AND exp>?", (op[1], now)).fetchone() is not None)
+                elif op[0] == "g":
+                    r = c.execute("SELECT val FROM kv WHERE key=? AND exp>?", (op[1], now)).fetchone()
+                    out.append(r[0] if r else 0)
+                else:
+                    out.append(self._incr(c, op[1], op[2], op[3], now))
+            return out
+        return await self._run(f)
+
+    async def set(self, key, ttl):
+        await self._run(lambda c: c.execute("INSERT OR REPLACE INTO kv VALUES(?,1,?)", (key, time.time() + ttl)))
+
+    async def exists(self, key):
+        now = time.time()
+        return await self._run(lambda c: c.execute("SELECT 1 FROM kv WHERE key=? AND exp>?", (key, now)).fetchone() is not None, write=False)
+
+    async def add(self, key, ttl):
+        now = time.time()
+
+        def f(c):
+            c.execute("DELETE FROM kv WHERE key=? AND exp<=?", (key, now))
+            return c.execute("INSERT OR IGNORE INTO kv VALUES(?,1,?)", (key, now + ttl)).rowcount == 1
+        return await self._run(f)
+
+
+class NotesDB(_Sqlite):
+    """Example of a safe data layer: parameterized SQL only, per-owner scoping, quotas."""
+    def __init__(self, path):
+        super().__init__(path, "CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                               "owner TEXT NOT NULL, text TEXT NOT NULL, created INTEGER NOT NULL);"
+                               "CREATE INDEX IF NOT EXISTS notes_owner ON notes(owner, id);"
+                               # Per-owner counts + a running total, so quota checks and eviction are index
+                               # lookups instead of full-table COUNT/GROUP BY on every insert (CPU DoS).
+                               "CREATE TABLE IF NOT EXISTS owners(owner TEXT PRIMARY KEY, n INTEGER NOT NULL, "
+                               "first INTEGER NOT NULL);"
+                               "CREATE INDEX IF NOT EXISTS owners_rank ON owners(n, first);"
+                               "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);")
+        self._tx(self._rebuild)     # self-healing: recompute counters from the notes table once at startup
+
+    @staticmethod
+    def _rebuild(c):
+        c.execute("DELETE FROM owners")
+        c.execute("INSERT INTO owners SELECT owner, COUNT(*), MIN(id) FROM notes GROUP BY owner")
+        c.execute("INSERT OR REPLACE INTO meta VALUES('total', (SELECT COUNT(*) FROM notes))")
+
+    async def add(self, owner, text):
+        def f(c):     # runs inside BEGIN IMMEDIATE: check + evict + insert are atomic
+            # Own quota FIRST: a caller who cannot insert must never cause anyone else's note to be deleted.
+            r = c.execute("SELECT n FROM owners WHERE owner=?", (owner,)).fetchone()
+            if r and r[0] >= NOTES_PER_OWNER:
+                return "limit"
+            total = c.execute("SELECT v FROM meta WHERE k='total'").fetchone()[0]
+            # Full table: never lock everyone out. The owner holding the MOST notes pays one oldest note.
+            # Ties go to the NEWEST owner, so freshly minted throwaway sessions pay before established users.
+            # (A few extra evictions per insert also drain the table if NOTES_TOTAL was lowered.)
+            for _ in range(5):
+                if total < NOTES_TOTAL:
+                    break
+                heavy = c.execute("SELECT owner FROM owners ORDER BY n DESC, first DESC LIMIT 1").fetchone()
+                if not heavy:
+                    break
+                c.execute("DELETE FROM notes WHERE id=(SELECT MIN(id) FROM notes WHERE owner=?)", (heavy[0],))
+                c.execute("UPDATE owners SET n=n-1 WHERE owner=?", (heavy[0],))
+                c.execute("DELETE FROM owners WHERE owner=? AND n<=0", (heavy[0],))
+                total -= 1
+            if total >= NOTES_TOTAL:
+                return "full"
+            nid = c.execute("INSERT INTO notes(owner,text,created) VALUES(?,?,?)",
+                            (owner, text, int(time.time()))).lastrowid
+            c.execute("INSERT INTO owners VALUES(?,1,?) ON CONFLICT(owner) DO UPDATE SET n=n+1", (owner, nid))
+            c.execute("UPDATE meta SET v=? WHERE k='total'", (total + 1,))
+            return "ok"
+        return await self._run(f)
+
+    async def recent(self, owner):
+        return await self._run(lambda c: [{"id": r[0], "text": r[1], "created": r[2]} for r in c.execute(
+            "SELECT id,text,created FROM notes WHERE owner=? ORDER BY id DESC LIMIT 20", (owner,))], write=False)
+
+
+class Guarded:
+    """Wrap a store so every backend error becomes StoreDown."""
+    def __init__(self, inner):
+        self.i = inner
+
+    def __getattr__(self, name):
+        fn = getattr(self.i, name)
+
+        async def call(*a, **k):
+            try:
+                return await fn(*a, **k)
+            except Exception as e:
+                raise StoreDown(str(e)) from e
+        return call
+
+
+def make_store():
+    kind = STORE_KIND or ("redis" if os.getenv("REDIS_URL") else "memory")
+    if kind == "redis":
+        return RedisStore(os.environ["REDIS_URL"])
+    if kind == "sqlite":
+        return SqliteStore(STORE_PATH)
+    if kind != "memory":
+        sys.exit("STORE must be memory, sqlite or redis.")
+    if _int("WEB_CONCURRENCY", 1) > 1:
+        log.warning("Several workers with STORE=memory: bans/limits are per-process. Use STORE=sqlite or redis.")
+    return MemoryStore()
+
+
+store = Guarded(make_store())
+notes = NotesDB(APP_DB)
+
+# ---------------------------------------------------------------- helpers
+def _b(x):
+    """Lossless text->bytes. 'ignore' would silently drop lone surrogates and let two different
+    inputs produce the same bytes (and so the same MAC)."""
+    return str(x).encode("utf-8", "surrogatepass")
+
+def _h(*parts):
+    """HMAC over a length-prefixed encoding (length in BYTES), so field boundaries can never be shifted."""
+    msg = b"".join(b"%d:%s" % (len(_b(x)), _b(x)) for x in parts)
+    return hmac.new(SECRET, msg, hashlib.sha256).hexdigest()
+
+def _eq(a, b):
+    """Constant-time compare that never raises on non-ASCII input."""
+    return hmac.compare_digest(_b(a), _b(b))
+
+def _ua_hash(ua):
+    return hashlib.sha256(_b(ua)).hexdigest()[:16]
+
+def _trusted(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in TRUSTED)
+
+def normalize_ip(raw):
+    """Validate; map IPv4-in-IPv6 to IPv4; collapse IPv6 to its /64 so one host
+    can't dodge bans and rate limits by rotating addresses inside its prefix."""
+    try:
+        a = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if a.version == 6:
+        if a.ipv4_mapped:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network("%s/64" % a, strict=False))
+    return str(a)
+
+_warned_noxff = False
+
+def client_ip(scope):
+    c = scope.get("client")
+    peer = c[0] if c else ""
+    peer_trusted = _trusted(peer) if peer else TRUST_UNIX   # unix-socket peers have no address
+    chosen = peer
+    if peer_trusted:
+        global _warned_noxff
+        if not _warned_noxff and not any(k == b"x-forwarded-for" for k, _ in scope["headers"]):
+            _warned_noxff = True
+            log.error("trusted proxy %r sent no X-Forwarded-For: clients can't be told apart. Fix the proxy.", peer)
+        # Several X-Forwarded-For lines are one comma-separated list (RFC 9110 5.3), in order.
+        xff = ",".join(v.decode("latin1") for k, v in scope["headers"] if k == b"x-forwarded-for")
+        hops = [x.strip() for x in xff.split(",") if x.strip()]
+        for hop in reversed(hops):          # rightmost entry not added by our proxies
+            if not _trusted(hop):
+                if normalize_ip(hop):
+                    chosen = hop
+                break
+    return normalize_ip(chosen) or "unknown"
+
+def parse_headers(scope):
+    h, dup = {}, set()
+    for k, v in scope["headers"]:
+        k, v = k.decode("latin1").lower(), v.decode("latin1")
+        if k == "cookie" and k in h:
+            h[k] += "; " + v
+        elif k in h:
+            dup.add(k)
+        else:
+            h[k] = v
+    return h, dup
+
+def hostname(value):
+    value = value.lower()
+    if value.startswith("[") and "]" in value:
+        return value[:value.index("]") + 1]
+    return value.split(":")[0].rstrip(".")       # "example.com." is the same host
+
+def canon(path):
+    """Canonical form for trap matching: decode twice, collapse // . .. and case."""
+    for _ in range(2):
+        path = unquote(path)
+    path = posixpath.normpath("/" + path.lstrip("/"))
+    return path.lower().rstrip("/") or "/"
+
+SUBRESOURCE = {"image", "script", "style", "iframe", "frame", "embed", "object", "audio", "video",
+               "track", "font", "manifest", "worker", "sharedworker", "serviceworker", "report", "xslt"}
+
+def forced_request(h):
+    """True when a hostile page could have made the visitor's browser send this request.
+    Origin decides, never the 'user activation' flag: a cross-site link the visitor was tricked into
+    clicking carries Sec-Fetch-User: ?1 yet is still attacker-chosen. Only same-origin requests and
+    direct visits (typed URL, bookmark: Sec-Fetch-Site 'none') count as the visitor's own.
+    Forced requests are never authenticated, never banned, and never touch the visitor's own
+    counters, so a hostile page can neither act as the visitor nor lock them out.
+    A scanner that fakes 'forced' just gets a small, unauthenticated, throttled bucket."""
+    site = h.get("sec-fetch-site", "")
+    if site in ("cross-site", "same-site"):
+        return True
+    if site in ("same-origin", "none"):
+        return False
+    if h.get("sec-fetch-dest", "") in SUBRESOURCE:
+        return True
+    # Older browsers send no Sec-Fetch headers: an Origin/Referer naming another host is just as telling.
+    # (A page can suppress Referer, so this narrows the gap rather than closing it; see SECURITY NOTES.)
+    own = {hostname(h.get("host", "")).strip("[]")} | {x.strip("[]") for x in ALLOWED_HOSTS}
+    for name in ("origin", "referer"):
+        v = h.get(name)
+        if v is None:
+            continue
+        if v.strip().lower() == "null":           # sandboxed iframe / opaque origin
+            return True
+        try:
+            other = (urlsplit(v.strip()).hostname or "").rstrip(".")
+        except ValueError:
+            return True
+        if other not in own:      # also accepts your public names when a proxy rewrites Host
+            return True
+    return h.get("accept", "").startswith("image/")
+
+BAN_CACHE = {}   # ip -> expiry; lets banned IPs be rejected with zero store work
+
+def cache_ban(ip):
+    now = time.time()
+    if len(BAN_CACHE) > 100000:
+        for k in [k for k, v in BAN_CACHE.items() if v <= now]:
+            del BAN_CACHE[k]
+        if len(BAN_CACHE) > 100000:      # still full of live entries: drop the cache (the store keeps the bans)
+            BAN_CACHE.clear()
+    BAN_CACHE[ip] = now + 30
+
+def pow_ok(ch, nonce, bits):
+    """SHA-256(challenge:nonce) must start with `bits` zero bits."""
+    dg = hashlib.sha256(("%s:%s" % (ch, nonce)).encode()).digest()
+    return int.from_bytes(dg, "big") >> (256 - bits) == 0
+
+_warned_unknown = False
+
+async def strike(ip, weight, reason, path, who=None):
+    """Record an offence against `who` (a verified session id, else the IP).
+    A banned session also costs its IP 5 strikes, so re-minting sessions can't dodge an IP ban."""
+    global _warned_unknown
+    who = who or ip
+    # No client address, or the address of our own proxy (misconfigured XFF): one ban would hit every visitor.
+    if who == "unknown" or _trusted(who):
+        if not _warned_unknown:
+            _warned_unknown = True
+            log.error("offence from %r not counted: no real client address. Check TRUST_UNIX_SOCKET, "
+                      "TRUSTED_PROXIES and that the proxy sets X-Forwarded-For.", who)
+        return
+    n = await store.incr("st:" + who, STRIKE_TTL, weight)
+    log.warning("strike who=%s weight=%s total=%s reason=%s path=%.80r", who, weight, n, reason, path)
+    if n >= STRIKE_LIMIT:
+        await store.set("ban:" + who, BAN_TTL)
+        cache_ban(who)
+        log.error("temporary ban who=%s ttl=%ss", who, BAN_TTL)
+        if who != ip:
+            await strike(ip, 5, "session-banned", path)
+
+async def safe_strike(*a, **k):
+    """Strike from a route handler: a store outage must not turn into an unhandled 500."""
+    try:
+        await strike(*a, **k)
+    except StoreDown:
+        log.error("strike not recorded: security store unavailable")
+
+class BadJSON(ValueError):
+    pass
+
+def _json_int(s):
+    # Old Pythons (< 3.11 without the int-digits limit) parse huge integers in quadratic time.
+    if len(s) > 20:
+        raise BadJSON("integer too long")
+    return int(s)
+
+def _json_const(s):
+    raise BadJSON("NaN/Infinity not allowed")
+
+async def read_json(request):
+    """Strict JSON body: must be an object; bounded integers; no NaN/Infinity."""
+    data = json.loads(await request.body(), parse_int=_json_int, parse_constant=_json_const)
+    if not isinstance(data, dict):
+        raise BadJSON("object expected")
+    return data
+
+SUSPICIOUS = ("../", "..\\", "%2e%2e", "<script", "javascript:", "union select",
+              "' or 1=1", "; cat ", "| sh", "${jndi")
+
+def suspicious(text):
+    t = unquote_plus(unquote_plus(text)).lower()
+    return any(s in t for s in SUSPICIOUS)
+
+def _sess_sig(ua, ip, body):
+    return _h("sess", _ua_hash(ua), ip if BIND_IP else "-", body)
+
+def issue_session(ua, ip):
+    csrf = secrets.token_urlsafe(24)
+    body = "%d.%s" % (int(time.time()) + SESSION_TTL, csrf)
+    return "%s.%s" % (body, _sess_sig(ua, ip, body)), csrf
+
+def check_session(token, ua, ip, csrf_header):
+    try:
+        exp_s, csrf, sig = (token or "").split(".", 2)
+        if not exp_s.isascii() or not exp_s.isdigit() or int(exp_s) < time.time():
+            return False
+        if not _eq(sig, _sess_sig(ua, ip, "%s.%s" % (exp_s, csrf))):
+            return False
+        return csrf_header is None or (bool(csrf) and _eq(csrf, csrf_header))
+    except Exception:
+        return False
+
+def cookie_value(cookie_header, name):
+    for part in cookie_header.split(";"):
+        part = part.strip()
+        if part.startswith(name + "="):
+            return part[len(name) + 1:]
+    return None
+
+def security_headers(nonce):
+    hdrs = {
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+            "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" % (nonce, nonce)
+        ),
+    }
+    if COOKIE_SECURE:
+        hdrs["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
+    return hdrs
+
+# ---------------------------------------------------------------- middleware (pure ASGI)
+class TooLarge(BaseException):
+    """BaseException on purpose: route-level `except Exception` must not swallow the body-size limit."""
+
+class Fortress:
+    def __init__(self, app):
+        self.app = app
+
+    async def gate(self, ip, path, method, h, dup, ctx):
+        """Return (status, detail[, retry_after]) to reject, or None to allow."""
+        forced = forced_request(h)
+        now = time.time()
+        ua = h.get("user-agent", "")
+
+        async def S(aw, default):
+            """Store call. With FAIL_OPEN only counters/bans are skipped on an outage;
+            stateless checks (Host, honeypot, auth, CSRF) are ALWAYS enforced."""
+            try:
+                return await aw
+            except StoreDown:
+                if FAIL_OPEN:
+                    return default
+                raise
+
+        # 0. identity. A valid session cookie is its own identity: its offences, bans and rate limits
+        #    belong to it, so people sharing an office/carrier IP can't ban or throttle each other.
+        #    A request a hostile page could have forced is NEVER authenticated by the cookie (SameSite=Strict
+        #    still sends it from sibling subdomains), so it can't act as the visitor or spend their limits.
+        token = None if forced else cookie_value(h.get("cookie", ""), COOKIE_NAME)
+        sid = None
+        if token and check_session(token, ua, ip, None):
+            sid = hashlib.sha256(_b(token)).hexdigest()[:16]
+        who = "s:" + sid if sid else ip
+        minting = path in ("/security/challenge", "/security/verify")   # a banned IP may keep using sessions, never mint new ones
+
+        async def hit(weight, reason):
+            if forced:   # forced requests earn a short throttle, never a ban (so hostile pages can't ban visitors)
+                n = await S(store.incr("soft:" + ip, SOFT_TTL), 0)
+                if n >= SOFT_LIMIT:
+                    await S(store.set("tp:" + ip, SOFT_TTL), None)
+                log.info("soft hit ip=%s n=%s reason=%s", ip, n, reason)
+            else:
+                await S(strike(ip, weight, reason, path, who), None)
+
+        # 1. stateless checks (no store access)
+        if ALLOWED_HOSTS and hostname(h.get("host", "")) not in ALLOWED_HOSTS:
+            return 400, "Bad request."
+        if dup & NO_DUPLICATES or CTRL.search(path):
+            return 400, "Bad request."
+        te = h.get("transfer-encoding")
+        if te is not None and (te.strip().lower() != "chunked" or "content-length" in h):
+            return 400, "Bad request."          # CL+TE together is the classic request-smuggling signal
+        # Request shape is checked BEFORE any counter moves: a form/text-plain POST that a hostile page can send
+        # without CORS (even from browsers with no Sec-Fetch headers) is refused here at zero cost to the visitor.
+        if method not in ALLOWED_METHODS:
+            return 405, "Method not allowed."
+        cl = h.get("content-length", "0")
+        if not CL_RE.fullmatch(cl):
+            return 400, "Bad request."
+        if int(cl) > MAX_BODY:
+            return 413, "Payload too large."
+        if method == "POST" and h.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            return 415, "JSON only."
+        # Every legitimate POST here is a same-origin fetch(). A cross-site/same-site POST is refused BEFORE
+        # any counter moves, so a hostile page can't exhaust the visitor's auth limiter (e.g. /security/verify).
+        if forced and method == "POST":
+            return 403, "Cross-site request refused."
+        if BAN_CACHE.get(who, 0) > now or (minting and BAN_CACHE.get(ip, 0) > now) or (not sid and BAN_CACHE.get(ip, 0) > now):
+            return 403, "Access denied."
+
+        # 2. ONE store round trip for everything this request needs
+        public = path in PUBLIC and path != "/healthz"
+        W = RATE_LIMIT_WINDOW
+        b = int(now // W)
+        if forced:                      # hostile pages burn only their own small bucket, never the visitor's
+            rkey, rmax = "rf", FORCED_RATE_MAX
+        elif sid:                       # per-session limits do the real work; this per-IP cap only stops session farms
+            rkey, rmax = "ra", RATE_LIMIT_MAX * 10
+        else:
+            rkey, rmax = "rl", RATE_LIMIT_MAX
+        ops, ix = [], {}
+
+        def add(name, op):
+            ix[name] = len(ops)
+            ops.append(op)
+
+        add("ban_who", ("x", "ban:" + who))
+        add("ban_ip", ("x", "ban:" + ip))
+        add("tp", ("x", "tp:" + ip))
+        add("rl_cur", ("i", "%s:%s:%d" % (rkey, ip, b), 2 * W, 1))
+        add("rl_prev", ("g", "%s:%s:%d" % (rkey, ip, b - 1)))
+        if public:
+            add("gl", ("i", "gl:%d" % int(now), 3, 1))
+            add("ok", ("x", "ok:" + ip))
+            if not forced:              # forced traffic can't use up the visitor's overload share
+                add("ov", ("i", "ov:%s:%d" % (ip, b), 2 * W, 1))
+        # Only real verification attempts (same-origin JSON POSTs, which no other site can send) count here.
+        # Challenge GETs are free to serve and can be embedded by any page, so they never touch this counter.
+        if path == "/security/verify" and method == "POST" and not forced:
+            add("rs", ("i", "rs:%s:%d" % (ip, int(now // 60)), 120, 1))
+        if sid:                         # per-session cap on EVERY path, public pages included
+            add("rt", ("i", "rt:%s:%d" % (sid, int(now // 60)), 120, 1))
+        vals = await S(store.multi(ops), [False if o[0] == "x" else 0 for o in ops])
+        g = lambda name, d=0: vals[ix[name]] if name in ix else d
+
+        if g("ban_who", False) or (g("ban_ip", False) and (not sid or minting)):
+            cache_ban(who if g("ban_who", False) else ip)
+            return 403, "Access denied."
+        if g("tp", False) and forced:     # throttle applies to forced requests only; the visitor's own traffic is unaffected
+            return 429, "Too many requests.", SOFT_TTL
+
+        p = canon(path)
+        if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
+            await hit(STRIKE_LIMIT, "honeypot")
+            return 404, "Not found."
+
+        # sliding-window estimate: no 2x burst at window boundaries
+        if g("rl_prev") * (1 - (now % W) / W) + g("rl_cur") > rmax:
+            await hit(1, "rate-limit")
+            return 429, "Too many requests."
+
+        # fair load shedding: when overloaded, every unknown IP gets a small fixed share instead of
+        # everyone being locked out. IPs that completed verification recently keep full service.
+        if public and g("gl") > GLOBAL_RATE_MAX and not g("ok", False):
+            if forced or g("gl") > OVERLOAD_CEILING * GLOBAL_RATE_MAX or g("ov") > OVERLOAD_IP_MAX:
+                return 503, "Busy, retry shortly.", 5
+
+        if g("rs") > AUTH_RATE_MAX:
+            await hit(1, "auth-rate-limit")
+            return 429, "Too many requests."
+
+        # Defense in depth only. Real protection = validation + parameterized queries.
+        if suspicious(path) or suspicious(h.get("x-query", "")):
+            await hit(3, "suspicious-pattern")
+            return 400, "Bad request."
+
+        if path not in PUBLIC:
+            csrf = h.get("x-csrf-token", "") if method == "POST" else None
+            if not sid or not check_session(token, ua, ip, csrf):
+                await hit(1, "no-clearance")
+                return 401, "Clearance required."
+            ctx["sid"] = sid
+        # One solved challenge must not be shareable across a botnet: cap per session, on every path.
+        if sid and g("rt") > SESSION_RATE_MAX:
+            await hit(1, "session-rate-limit")
+            return 429, "Too many requests."
+        return None
+
+    async def __call__(self, scope, receive, send):
+        kind = scope["type"]
+        if kind == "websocket":             # nothing here uses websockets: never bypass the gate
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if kind != "http":                  # lifespan
+            return await self.app(scope, receive, send)
+
+        nonce = secrets.token_urlsafe(16)
+        scope.setdefault("state", {})["nonce"] = nonce
+        started = False
+
+        async def send_w(msg):
+            nonlocal started
+            if msg["type"] == "http.response.start":
+                started = True
+                headers = MutableHeaders(scope=msg)
+                for k, v in security_headers(nonce).items():
+                    headers[k] = v
+            await send(msg)
+
+        async def reject(status, detail, retry=None):
+            hdrs = {"Retry-After": str(retry)} if retry else None
+            await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, receive, send_w)
+
+        ip = client_ip(scope)
+        h, dup = parse_headers(scope)
+        h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
+        ctx = {}
+        try:
+            verdict = await self.gate(ip, scope["path"], scope["method"], h, dup, ctx)
+        except StoreDown:
+            log.error("security store unavailable (FAIL_OPEN=%s)", FAIL_OPEN)
+            verdict = (503, "Service unavailable.")  # reached only when FAIL_OPEN is off
+        except Exception:                   # a bug or malformed input must NEVER skip the gate
+            log.exception("gate error")
+            verdict = (400, "Bad request.")
+        if verdict:
+            return await reject(*verdict)
+        scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
+
+        total = 0
+
+        async def limited_receive():
+            nonlocal total
+            msg = await receive()
+            if msg["type"] == "http.request":
+                total += len(msg.get("body", b""))
+                if total > MAX_BODY:
+                    raise TooLarge
+            return msg
+
+        try:
+            await self.app(scope, limited_receive, send_w)
+        except TooLarge:
+            if not started:
+                await reject(413, "Payload too large.")
+        except Exception:
+            log.exception("unhandled error")
+            if not started:
+                await reject(500, "Internal error.")
+
+# redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+app.add_middleware(Fortress)
+
+# ---------------------------------------------------------------- routes
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True}
+
+@app.get("/robots.txt", response_class=PlainTextResponse)
+async def robots():
+    return "User-agent: *\nDisallow: /\n"
+
+@app.get("/security/challenge")
+async def challenge(request: Request):
+    ua = request.headers.get("user-agent", "")
+    ts, rnd, d = int(time.time()), secrets.token_hex(8), POW_BITS
+    try:   # harder only when many SOLVED sessions were issued (never from challenge spam), max +3 bits (8x)
+        n = await store.incr("gm:%d" % (ts // 60), 120, 0)
+        if n > GLOBAL_MINT_SOFT:
+            d += min(3, 1 + int(math.log2(n / GLOBAL_MINT_SOFT)))
+    except StoreDown:
+        pass
+    return {"challenge": "%d.%s.%d.%s" % (ts, rnd, d, _h("ch", ts, rnd, d, _ua_hash(ua))), "difficulty": d}
+
+@app.post("/security/verify")
+async def verify(request: Request):
+    ip, ua = client_ip(request.scope), request.headers.get("user-agent", "")
+    ch, ok = "", False
+    try:
+        data = await read_json(request)
+        ch, nonce = data["challenge"], data["nonce"]
+        if (not isinstance(ch, str) or isinstance(nonce, bool) or not isinstance(nonce, (str, int))
+                or len(ch) > MAX_CHALLENGE_LEN):
+            raise ValueError("bad types")
+        nonce = str(nonce)[:32]
+        ts_s, rnd, d_s, sig = ch.split(".", 3)
+        if not (ts_s.isascii() and ts_s.isdigit() and d_s.isascii() and d_s.isdigit()):
+            raise ValueError("bad fields")
+        d = int(d_s)
+        ok = (0 <= time.time() - int(ts_s) <= 120 and POW_BITS <= d <= POW_BITS + 3
+              and _eq(sig, _h("ch", ts_s, rnd, d_s, _ua_hash(ua)))
+              and pow_ok(ch, nonce, d))
+    except Exception:
+        ok = False
+    if not ok:
+        await safe_strike(ip, 2, "bad-challenge", "/security/verify")
+        return JSONResponse({"detail": "Verification failed."}, status_code=403)
+    try:
+        fresh = await store.add("used:" + ch, 180)   # single-use: no replay
+    except StoreDown:                                # replay protection unavailable: never mint blind
+        log.error("verify refused: security store unavailable")
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    if not fresh:
+        await safe_strike(ip, 2, "replayed-challenge", "/security/verify")
+        return JSONResponse({"detail": "Verification failed."}, status_code=403)
+    try:
+        await store.incr("gm:%d" % (int(time.time()) // 60), 120)   # count solved, issued sessions only
+        await store.set("ok:" + ip, 3600)                            # verified recently: kept alive under overload
+    except StoreDown:
+        pass
+    token, csrf = issue_session(ua, ip)
+    resp = JSONResponse({"csrf": csrf})
+    resp.set_cookie(COOKIE_NAME, token, max_age=SESSION_TTL, httponly=True,
+                    secure=COOKIE_SECURE, samesite="strict", path="/")
+    return resp
+
+@app.get("/security/csrf")
+async def csrf_refresh(request: Request):
+    """Returning visitors (valid cookie) get their CSRF token back WITHOUT redoing proof-of-work.
+    Public on purpose: no cookie is a normal first visit, not an offence. Same-origin read only
+    (no CORS headers are ever sent, and forced requests never get a token)."""
+    if forced_request({k.lower(): v for k, v in request.headers.items()}):
+        return {"csrf": None}
+    ip, ua = client_ip(request.scope), request.headers.get("user-agent", "")
+    token = cookie_value(request.headers.get("cookie", ""), COOKIE_NAME)
+    if token and check_session(token, ua, ip, None):
+        return {"csrf": token.split(".", 2)[1]}
+    return {"csrf": None}
+
+@app.post("/api/search")
+async def search(request: Request):
+    ip = client_ip(request.scope)
+    try:
+        data = await read_json(request)
+        q, trap = data.get("q", ""), data.get("hp_confirm")
+        if not isinstance(q, str) or (trap is not None and not isinstance(trap, str)):
+            raise BadJSON("bad types")
+        q = q[:200]
+    except Exception:
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    if trap:  # hidden honey field: humans never fill it
+        sid = request.scope["state"].get("sid")
+        await safe_strike(ip, STRIKE_LIMIT, "honey-field", "/api/search", "s:" + sid if sid else None)
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    # Real protection lives here: validate, then use parameterized queries only.
+    return {"echo": q}
+
+BIDI = re.compile("[‪-‮⁦-⁩]")    # "Trojan Source" text-direction spoofing
+
+def clean_text(v):
+    """Strict validation: must be a str, 1..200 chars, no control or bidi-override characters."""
+    if not isinstance(v, str):
+        return None
+    v = v.strip()
+    return v if 1 <= len(v) <= 200 and not CTRL.search(v) and not BIDI.search(v) else None
+
+@app.post("/api/notes")
+async def add_note(request: Request):
+    try:
+        data = await read_json(request)
+        text = clean_text(data.get("text"))
+    except Exception:
+        text = None
+    if text is None:
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    try:   # per-IP hourly cap: minting many sessions from one address can't multiply the quota
+        if await store.incr("nq:%s:%d" % (client_ip(request.scope), int(time.time() // 3600)), 7200) > NOTES_PER_IP_HOUR:
+            return JSONResponse({"detail": "Quota reached."}, status_code=429)
+    except StoreDown:
+        if not FAIL_OPEN:
+            return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    result = await notes.add(request.scope["state"]["sid"], text)   # owner comes from the verified session
+    if result != "ok":
+        return JSONResponse({"detail": "Quota reached."}, status_code=429)
+    return {"ok": True}
+
+@app.get("/api/notes")
+async def list_notes(request: Request):
+    return {"notes": await notes.recent(request.scope["state"]["sid"])}
+
+PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Secure Portal</title>
+<style nonce="__N__">body{font-family:system-ui,sans-serif;max-width:32rem;margin:2rem auto;padding:0 1rem}
+.hp{position:absolute;left:-9999px}</style></head><body>
+<h1>Secure Portal</h1><p id="st">Verifying browser…</p>
+<div id="ap" hidden><input id="q" placeholder="Search" maxlength="200">
+<input id="hp" class="hp" name="hp_confirm" tabindex="-1" autocomplete="off" aria-hidden="true">
+<button id="go">Search</button><pre id="out"></pre></div>
+<script nonce="__N__">
+const $=i=>document.getElementById(i);
+const lz=b=>{let n=0;for(const x of new Uint8Array(b)){if(x===0){n+=8;continue}return n+Math.clz32(x)-24}return n};
+async function solve(c,d){const e=new TextEncoder();
+for(let n=0;;n++){if(lz(await crypto.subtle.digest("SHA-256",e.encode(c+":"+n)))>=d)return String(n);}}
+let csrf="";
+async function start(){
+const t=await fetch("/security/csrf");
+if(t.ok){const j=await t.json();if(j.csrf){csrf=j.csrf;return;}}   // returning visitor: no proof-of-work
+const c=await (await fetch("/security/challenge")).json();
+const r=await fetch("/security/verify",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty)})});
+if(!r.ok)throw 0;csrf=(await r.json()).csrf;}
+start().then(()=>{$("st").textContent="Verified.";$("ap").hidden=false;}).catch(()=>{$("st").textContent="Verification failed.";});
+$("go").onclick=async()=>{const r=await fetch("/api/search",{method:"POST",
+headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},
+body:JSON.stringify({q:$("q").value,hp_confirm:$("hp").value})});
+$("out").textContent=r.ok?(await r.json()).echo:"Error "+r.status;};
+</script></body></html>"""
+
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
+    return HTMLResponse(PAGE.replace("__N__", request.scope["state"]["nonce"]))
