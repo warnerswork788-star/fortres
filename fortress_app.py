@@ -1307,8 +1307,8 @@ async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
             await up.close()
-        except Exception:
-            pass
+        except Exception as e:      # the app's side is already gone: nothing left to close
+            log.debug("upstream websocket close: %s", type(e).__name__)
         await deny(reason[0])
 
 GATE_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
@@ -1546,8 +1546,8 @@ class Fortress:
         async def deny(code=1008):
             try:
                 await send({"type": "websocket.close", "code": code})
-            except Exception:
-                pass
+            except Exception as e:  # the client already disconnected
+                log.debug("websocket close: %s", type(e).__name__)
         if (await receive())["type"] != "websocket.connect":
             return
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
