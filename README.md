@@ -29,6 +29,20 @@ COOKIE_SECURE=false ALLOWED_HOSTS=127.0.0.1 SERVER_SECRET=$(python -c "import se
     uvicorn fortress_app:app --port 8000
 ```
 
+## Deploy on Render
+
+This repository includes a `render.yaml` Blueprint.
+
+1. On render.com: **New** → **Blueprint** → pick this repository → **Apply**.
+2. Render generates `SERVER_SECRET` and sets up the proxy settings for you. When it asks for
+   `ALLOWED_HOSTS`, leave it empty (your `*.onrender.com` address is always allowed automatically),
+   or enter extra names such as your custom domain, comma-separated.
+3. Open the address Render shows. "Verifying browser…" should change to "Verified."
+
+Notes: the free plan sleeps when idle (first visit takes ~30–60 s) and its disk is temporary, so saved
+notes are lost on restart or redeploy. For permanent notes, use a paid plan with a persistent disk and
+set `FORTRESS_DATA_DIR` to its mount path. Every push to `main` redeploys automatically.
+
 ## Several workers or servers
 
 | Setup | Setting |
