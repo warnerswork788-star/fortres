@@ -275,3 +275,33 @@ def test_cloudflare_worker_address_can_be_banned():
     who = F.normalize_ip("2a06:98c0:3600::103")
     asyncio.run(F.strike(who, 100, "test", "/"))
     assert asyncio.run(F.store.get("ban:" + who))
+
+
+# ---------------------------------------------------------------- gateway mode settings
+@pytest.mark.parametrize("extra,ok", [
+    ({"UPSTREAM_URL": "http://app:3000"}, True),
+    ({"UPSTREAM_URL": "https://internal.example/base"}, True),
+    ({"UPSTREAM_URL": "ftp://app"}, False),
+    ({"UPSTREAM_URL": "http://user:pw@app:3000"}, False),
+    ({"UPSTREAM_URL": "http://app:99999"}, False),
+    ({"UPSTREAM_URL": "http://app:3000/?x=1"}, False),
+    ({"UPSTREAM_URL": "http://app:3000", "GATEWAY_SECRET": "short"}, False),
+    ({"UPSTREAM_URL": "http://app:3000", "GATEWAY_OPEN_PATHS": "/webhooks/../admin"}, False),
+    ({"UPSTREAM_URL": "http://app:3000", "GATEWAY_OPEN_PATHS": "/hooks%2f"}, False),
+    ({"UPSTREAM_URL": "http://app:3000", "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/api/public/"}, True),
+    ({"UPSTREAM_URL": "http://app:3000", "GATEWAY_METHODS": "GET,TRACE"}, False),
+])
+def test_gateway_settings_validated(extra, ok):
+    env = dict(os.environ, **extra)
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) == ok, p.stderr[-300:]
+
+
+def test_gateway_never_forwards_gate_cookie():
+    assert F._strip_own_cookie("a=1; zt_clearance=x; __Host-zt_clearance=y; b=2") == "a=1; b=2"
+    assert F._strip_own_cookie("zt_clearance=x") == ""
+
+
+def test_gateway_makes_caching_private():
+    assert F._private_cache("public, max-age=60, s-maxage=600") == "private, max-age=60"
+    assert F._private_cache("no-store") == "private, no-store"
