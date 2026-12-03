@@ -215,3 +215,29 @@ def test_requires_allowed_hosts():
     p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env,
                        capture_output=True, text=True)
     assert p.returncode != 0 and "ALLOWED_HOSTS" in p.stderr
+
+
+def test_connection_cap_groups_ipv6_by_64():
+    """One IPv6 /64 is one client for the per-IP connection cap (as for bans)."""
+    assert F.normalize_ip("2001:db8::1") == F.normalize_ip("2001:db8::ffff:1")
+    assert F.normalize_ip("2001:db8::1") != F.normalize_ip("2001:db8:0:1::1")
+
+
+def test_guarded_protocol_available():
+    assert F.GuardedH11Protocol.__mro__[1].__name__ == "H11Protocol"
+
+
+@pytest.mark.parametrize("bad", ["a\x85b", "a\x9bb", "a\u2028b", "a\u2029b", "a\x00b", "a\u202eb"])
+def test_clean_text_rejects_controls(bad):
+    assert F.clean_text(bad) is None
+
+
+def test_clean_text_keeps_real_text():
+    assert F.clean_text("Café \U0001F44D\u200d 你好") is not None
+
+
+def test_source_has_no_invisible_characters():
+    import re
+    for name in ("fortress_app.py", "tests/test_security.py", "attacks/run_attacks.py"):
+        text = open(os.path.join(ROOT, name), encoding="utf-8").read()
+        assert not re.search("[\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff\u2028\u2029]", text), name

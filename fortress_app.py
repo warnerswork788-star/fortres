@@ -1,13 +1,13 @@
 """
-Hardened FastAPI app, v9 (defense in depth, not a guarantee). Python 3.9+.
+Hardened FastAPI app, v10 (defense in depth, not a guarantee). Python 3.9+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
     export SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
     export ALLOWED_HOSTS=example.com       # your real hostnames, comma-separated
     export TRUSTED_PROXIES=10.0.0.0/8      # only if behind a reverse proxy/CDN
-    uvicorn fortress_app:app --no-proxy-headers --no-server-header \
-        --timeout-keep-alive 5 --limit-concurrency 200 --port 8000
+    uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port 8000 \
+        --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200
 
 Optional env: FORCED_RATE_MAX, FORTRESS_DATA_DIR (default ~/.local/share/fortress, mode 0700), POW_BITS, OVERLOAD_IP_MAX,
 STORE=memory|sqlite|redis (sqlite: several workers on ONE host; redis: several
@@ -17,6 +17,21 @@ AUTH_RATE_MAX, SESSION_RATE_MAX, BAN_TTL, STRIKE_LIMIT, STRIKE_TTL, MAX_BODY_BYT
 POW_DIFFICULTY, SESSION_TTL, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL.
+
+Security fixes in v10 (vs v9), found by attacks/run_attacks.py (322 attacks, all defended):
+  1. Slowloris / connection exhaustion: uvicorn never closed connections that sent nothing, so ~200 idle
+     sockets filled --limit-concurrency and every visitor got 503. GuardedH11Protocol (use --http, above)
+     closes connections without a complete request head after HEADER_TIMEOUT s (also between keep-alive
+     requests) and caps open connections per client IP / IPv6 /64 (CONN_PER_IP_MAX; proxies exempt).
+  2. Slow body: a request declaring a body and never sending it held a worker forever; now 408 after
+     BODY_TIMEOUT s without data.
+  3. Oversized request heads: the HTTP parser only enforces its size limit while data is still arriving, so a
+     single burst slipped through. URLs > 8 KB get 414, headers > 16 KB get 431.
+  4. Log flooding: a malformed chunked body raced the gate's rejection and logged a full traceback per request.
+  5. Note text also rejects C1 control characters and Unicode line/paragraph separators.
+  6. Invisible bidi characters were embedded literally in this source file (in the regex meant to block them):
+     replaced with escapes, and a test now fails if any source file contains invisible characters.
+  7. Client-IP and header parsing moved inside the gate's error guard.
 
 Security fixes in v9 (vs v8):
   1. Old-browser lock-out: browsers without Sec-Fetch headers could still be made (by any page, via a
@@ -82,6 +97,7 @@ Security fixes in v8 (vs v7):
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import heapq
 import hmac
@@ -151,6 +167,11 @@ NOTES_TOTAL = _int("NOTES_TOTAL", 100000, 1)
 NOTES_PER_IP_HOUR = _int("NOTES_PER_IP_HOUR", 300, 1)
 STORE_KIND = os.getenv("STORE", "").lower()
 MAX_CHALLENGE_LEN = 256
+HEADER_TIMEOUT = _int("HEADER_TIMEOUT", 10, 1, 300)      # seconds to send a complete request head
+BODY_TIMEOUT = _int("BODY_TIMEOUT", 10, 1, 300)          # max seconds between request body chunks
+CONN_PER_IP_MAX = _int("CONN_PER_IP_MAX", 32, 1)        # open connections per client IP (proxies exempt)
+MAX_URL_BYTES = 8192                                      # path + query (common proxy default)
+MAX_HEADER_BYTES = 16384                                  # all request headers together
 
 
 def _data_dir():
@@ -644,6 +665,7 @@ def pow_ok(ch, nonce, bits):
     return int.from_bytes(dg, "big") >> (256 - bits) == 0
 
 _warned_unknown = False
+_warned_protocol = False
 
 async def strike(ip, weight, reason, path, who=None):
     """Record an offence against `who` (a verified session id, else the IP).
@@ -744,6 +766,9 @@ def security_headers(nonce):
     return hdrs
 
 # ---------------------------------------------------------------- middleware (pure ASGI)
+class SlowBody(BaseException):
+    """Request body stalled for longer than BODY_TIMEOUT (slow-body / slowloris attack)."""
+
 class TooLarge(BaseException):
     """BaseException on purpose: route-level `except Exception` must not swallow the body-size limit."""
 
@@ -914,13 +939,28 @@ class Fortress:
 
         async def reject(status, detail, retry=None):
             hdrs = {"Retry-After": str(retry)} if retry else None
-            await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, receive, send_w)
+            try:
+                await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, receive, send_w)
+            except Exception:       # the server already answered/closed a malformed connection: nothing to send,
+                log.debug("client connection already closed")   # and no traceback per request (log flooding)
 
-        ip = client_ip(scope)
-        h, dup = parse_headers(scope)
-        h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
+        global _warned_protocol
+        if not _guarded_protocol_seen and not _warned_protocol:
+            _warned_protocol = True
+            log.warning("Not running with --http fortress_app:GuardedH11Protocol: no protection against "
+                        "slow/idle connection floods (slowloris). See README.")
+        # Oversized request heads: refused before any parsing or store work. The HTTP parser only enforces its
+        # own limit while data is still arriving, so one large burst could otherwise get through.
+        if len(scope.get("raw_path") or b"") + len(scope.get("query_string", b"")) > MAX_URL_BYTES:
+            return await reject(414, "URI too long.")
+        if sum(len(k) + len(v) + 4 for k, v in scope["headers"]) > MAX_HEADER_BYTES:
+            return await reject(431, "Request headers too large.")
         ctx = {}
-        try:
+        ip = "unknown"
+        try:      # identity + header parsing inside the guard too: a parsing bug must never skip the gate
+            ip = client_ip(scope)
+            h, dup = parse_headers(scope)
+            h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
             verdict = await self.gate(ip, scope["path"], scope["method"], h, dup, ctx)
         except StoreDown:
             log.error("security store unavailable (FAIL_OPEN=%s)", FAIL_OPEN)
@@ -933,14 +973,23 @@ class Fortress:
         scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
 
         total = 0
+        body_done = False
 
         async def limited_receive():
-            nonlocal total
-            msg = await receive()
+            nonlocal total, body_done
+            if body_done:      # body fully read: later receive() calls just wait for disconnect, untimed
+                return await receive()
+            try:   # a client that declares a body and then stalls must not hold a worker forever
+                msg = await asyncio.wait_for(receive(), BODY_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise SlowBody from None
             if msg["type"] == "http.request":
                 total += len(msg.get("body", b""))
                 if total > MAX_BODY:
                     raise TooLarge
+                body_done = not msg.get("more_body", False)
+            else:
+                body_done = True
             return msg
 
         try:
@@ -948,10 +997,80 @@ class Fortress:
         except TooLarge:
             if not started:
                 await reject(413, "Payload too large.")
+        except SlowBody:
+            log.warning("slow request body from %s", ip)
+            if not started:
+                await reject(408, "Request timeout.")
         except Exception:
             log.exception("unhandled error")
             if not started:
                 await reject(500, "Internal error.")
+
+# ---------------------------------------------------------------- connection-level protection (uvicorn)
+# Start uvicorn with:  --http fortress_app:GuardedH11Protocol
+# Plain uvicorn never closes a connection that sends nothing, so a few hundred idle sockets fill
+# --limit-concurrency and every real visitor gets 503 (slowloris). This protocol adds:
+#   * HEADER_TIMEOUT: a connection must send a complete request head within N seconds (also between
+#     keep-alive requests), or it is closed;
+#   * CONN_PER_IP_MAX: open connections per client IP (trusted proxies exempt; they multiplex everyone).
+# A botnet with many IPs can still exhaust connections: put a reverse proxy/CDN in front for that.
+_guarded_protocol_seen = False
+
+try:
+    from uvicorn.protocols.http.h11_impl import H11Protocol as _H11Protocol
+except ImportError:          # running under another server: the class is simply unavailable
+    _H11Protocol = None
+
+if _H11Protocol is not None:
+    class GuardedH11Protocol(_H11Protocol):
+        _per_ip = collections.Counter()
+
+        def connection_made(self, transport):
+            global _guarded_protocol_seen
+            _guarded_protocol_seen = True
+            super().connection_made(transport)
+            peer = self.client[0] if self.client else None
+            # Count per normalised address: an IPv6 /64 is one client, as for bans and rate limits.
+            self._ip = normalize_ip(peer) if peer else None
+            self._counted = bool(self._ip) and not _trusted(peer)
+            if self._counted:
+                self._per_ip[self._ip] += 1
+                if self._per_ip[self._ip] > CONN_PER_IP_MAX:
+                    transport.close()
+                    return
+            self._arm_header_timer()
+
+        def _arm_header_timer(self):
+            self._cycle_at_arm = self.cycle
+            self._hdr = self.loop.call_later(HEADER_TIMEOUT, self._header_timeout)
+
+        def _header_timeout(self):
+            if self.cycle is self._cycle_at_arm:      # no new request head arrived in time
+                self.transport.close()
+
+        def handle_events(self):
+            super().handle_events()
+            if getattr(self, "_hdr", None) and self.cycle is not self._cycle_at_arm:
+                self._hdr.cancel()
+
+        def on_response_complete(self):
+            # Arm BEFORE super(): super() may immediately start an already-pipelined request, and
+            # handle_events() must then see a new cycle and cancel this timer.
+            if getattr(self, "_hdr", None):
+                self._hdr.cancel()
+            self._arm_header_timer()                  # the NEXT keep-alive request is timed too
+            super().on_response_complete()
+
+        def connection_lost(self, exc):
+            if getattr(self, "_hdr", None):
+                self._hdr.cancel()
+            if getattr(self, "_counted", False):
+                self._per_ip[self._ip] -= 1
+                if self._per_ip[self._ip] <= 0:
+                    del self._per_ip[self._ip]
+                self._counted = False
+            super().connection_lost(exc)
+
 
 # redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
@@ -1051,14 +1170,15 @@ async def search(request: Request):
     # Real protection lives here: validate, then use parameterized queries only.
     return {"echo": q}
 
-BIDI = re.compile("[‪-‮⁦-⁩]")    # "Trojan Source" text-direction spoofing
+BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")    # "Trojan Source" text-direction spoofing
+TEXT_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")   # C0 + C1 controls, Unicode line separators
 
 def clean_text(v):
     """Strict validation: must be a str, 1..200 chars, no control or bidi-override characters."""
     if not isinstance(v, str):
         return None
     v = v.strip()
-    return v if 1 <= len(v) <= 200 and not CTRL.search(v) and not BIDI.search(v) else None
+    return v if 1 <= len(v) <= 200 and not TEXT_CTRL.search(v) and not BIDI.search(v) else None
 
 @app.post("/api/notes")
 async def add_note(request: Request):
