@@ -141,8 +141,8 @@ If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it as
 |---|---|---|
 | nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (19 attacks + browser test) |
 | Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
-| Traefik | `examples/traefik.yml` | no (not available here); same protocol as Caddy |
-| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | no (no cluster here); uses nginx's protocol |
+| Traefik | `examples/traefik.yml` | partly: 6 attacks send Fortress exactly what Traefik v3.6's forward-auth code sends (built from its source), including behind a load balancer; Traefik itself not run here |
+| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster here |
 
 The configs also remove headers a client could use to fool your app, pass WebSockets, and show the
 "Checking your browser" page to new visitors. Your app receives `X-Fortress-Verified`, `X-Fortress-Crawler`
@@ -215,6 +215,7 @@ visitor gets their own bans and limits. If it says `chosen=cloudflare-edge`, tel
 | `TRUST_CLOUDFLARE` | `true` | Tell visitors apart when Cloudflare sits in front of your proxy (Render does); safe to leave on |
 | `SESSION_TTL` / `SESSION_RATE_MAX` | `1800` / `120` (gateway: `28800` / `1200`) | Session lifetime (s) / requests per session per minute |
 | `STORE` | `sqlite` | `sqlite` (default, any number of workers on one machine), `redis`, or `memory` (one worker) |
+| `STORE_TIMEOUT` | `2` | Seconds a store call (e.g. Redis) may take; a hung store answers 503 instead of holding requests |
 
 The full list is in the docstring at the top of `fortress_app.py`.
 
@@ -243,11 +244,16 @@ if the internals it needs are missing).
 
 `attacks/run_attacks.py` starts the real server and runs 400+ attacks against it over HTTP and raw
 sockets (session forgery, CSRF, proof-of-work bypass, replay races, ban evasion, request smuggling,
-slowloris, injection, header policy, overload, proxy/Cloudflare address spoofing, and 36 attacks on gateway mode). Each attack passes when the app defends correctly.
+slowloris, injection, header policy, overload, proxy/Cloudflare address spoofing, gateway mode, WebSockets, bots,
+and plug-in mode through nginx, Caddy, an ingress-nginx emulation and Traefik-shaped requests). Each attack passes
+when the app defends correctly.
 
 ```bash
-python attacks/run_attacks.py            # memory + sqlite stores (~10 minutes)
+python attacks/run_attacks.py            # memory + sqlite stores
+REDIS_URL=redis://127.0.0.1:6379/15 python attacks/run_attacks.py redis   # also: several copies sharing Redis
+PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # only some phases
 ```
+The Redis run empties the given Redis database before each test server: use a spare one.
 
 ## Disclaimer
 

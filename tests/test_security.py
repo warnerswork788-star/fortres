@@ -5,6 +5,8 @@ Each test sends requests from its own client IP so bans/limits in one test never
 """
 import asyncio
 import os
+import stat
+import time
 import subprocess
 import sys
 import tempfile
@@ -348,6 +350,15 @@ def test_crawler_requires_matching_user_agent_and_public_ip(monkeypatch):
     assert calls == ["66.249.66.1"]
 
 
+def test_crawler_cache_is_per_claim(monkeypatch):
+    """A wrong claim from a real crawler's address must neither lock the real crawler out nor relabel it."""
+    _fake_dns(monkeypatch, {"157.55.39.1": "msnbot-157-55-39-1.search.msn.com"},
+              {"msnbot-157-55-39-1.search.msn.com": {"157.55.39.1"}})
+    assert asyncio.run(F.verified_crawler("157.55.39.1", GBOT)) is None                    # Bing's machine is not Google
+    assert asyncio.run(F.verified_crawler("157.55.39.1", "bingbot/2.0")) == "bingbot"      # real Bing still verified
+    assert asyncio.run(F.verified_crawler("157.55.39.1", GBOT)) is None
+
+
 def test_crawler_lookups_cached_and_capped(monkeypatch):
     calls = _fake_dns(monkeypatch, {}, {})
     for i in range(500):
@@ -381,3 +392,44 @@ def test_forward_auth_settings_validated(extra, ok):
     env = dict(os.environ, **extra)
     p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
     assert (p.returncode == 0) == ok, p.stderr[-300:]
+
+
+def test_data_dir_owned_by_someone_else_uses_private_subfolder(monkeypatch, tmp_path):
+    """Kubernetes/Docker volumes are often root-owned: use a subfolder we own instead of refusing to start."""
+    shared = tmp_path / "vol"
+    shared.mkdir(mode=0o777)
+    real_lstat, me = os.lstat, os.getuid()
+    # the volume belongs to someone else; whatever this process creates belongs to "us" (uid 10001)
+    monkeypatch.setattr(F.os, "lstat", lambda p: _as_owner(real_lstat(p), 4242 if p == str(shared) else
+                                                            (10001 if real_lstat(p).st_uid == me else 4242)))
+    monkeypatch.setattr(F.os, "geteuid", lambda: 10001, raising=False)
+    monkeypatch.setenv("FORTRESS_DATA_DIR", str(shared))
+    d = F._data_dir()
+    assert d == os.path.join(str(shared), "fortress-10001")
+    assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
+
+
+def test_data_dir_subfolder_planted_as_symlink_refused(monkeypatch, tmp_path):
+    shared = tmp_path / "vol"
+    shared.mkdir(mode=0o777)
+    real_lstat = os.lstat
+    monkeypatch.setattr(F.os, "lstat", lambda p: _as_owner(real_lstat(p), 0) if p == str(shared) else real_lstat(p))
+    monkeypatch.setattr(F.os, "geteuid", lambda: 10001, raising=False)
+    (shared / "fortress-10001").symlink_to(tmp_path)          # another user got there first
+    monkeypatch.setenv("FORTRESS_DATA_DIR", str(shared))
+    with pytest.raises(SystemExit):
+        F._data_dir()
+
+
+def _as_owner(st, uid):
+    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid) + tuple(st)[5:10])
+
+
+def test_hung_store_fails_closed_fast():
+    class Slow:
+        async def get(self, key):
+            await asyncio.sleep(60)
+    t0 = time.time()
+    with pytest.raises(F.StoreDown):
+        asyncio.run(F.Guarded(Slow()).get("k"))
+    assert time.time() - t0 < F.STORE_TIMEOUT + 1

@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v15 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v16 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -14,10 +14,24 @@ STORE=sqlite|redis|memory (default sqlite: any number of workers on ONE host; re
 hosts; memory: single worker only), REDIS_URL, STORE_PATH, APP_DB, GLOBAL_RATE_MAX, GLOBAL_MINT_SOFT, SOFT_LIMIT,
 RATE_LIMIT_MAX, RATE_LIMIT_WINDOW,
 AUTH_RATE_MAX, SESSION_RATE_MAX, BAN_TTL, STRIKE_LIMIT, STRIKE_TTL, MAX_BODY_BYTES,
-POW_DIFFICULTY, SESSION_TTL, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
+POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+Fixed in v16 by testing what v15 had left untested (Kubernetes, Traefik, Redis with several copies, real DNS):
+  1. Kubernetes: the container refused to start on the manifest's root-owned volume ("owned by another user").
+     A data dir owned by someone else now gets a private subfolder fortress-<uid> (0700, symlinks refused).
+  2. Kubernetes: the example exposed /.fortress/auth through the public ingress, so anyone could ask Fortress for
+     verdicts on made-up requests. Only the browser-check pages are routed to Fortress now.
+  3. Traefik removes Upgrade from auth requests, which hid WebSocket handshakes from the cross-site WebSocket
+     check; Sec-WebSocket-Key now marks a handshake too. Behind a load balancer Traefik reported the balancer as
+     every visitor: the example now uses trustForwardHeader with its entry point's trustedIPs, and strips
+     client-sent X-Forwarded-Uri/-Method/-Host so the request description still can't be chosen by a client.
+  4. A hung store (Redis not answering) held every request open: store calls now time out (STORE_TIMEOUT,
+     default 2 s) and fail closed with 503; Redis sockets get the same timeout.
+  5. Search engines: verification results were cached per address only, so one wrong claim from a crawler's
+     address could lock out the real crawler for 10 minutes; now cached per address and claimed engine.
 
 Plug-in mode (v15): FORWARD_AUTH=nginx|traefik|caddy. Your existing proxy (nginx auth_request, Traefik
   forwardAuth, Caddy forward_auth, Kubernetes ingress-nginx auth-url) keeps routing and asks Fortress about every
@@ -275,6 +289,7 @@ NOTES_PER_OWNER = _int("NOTES_PER_OWNER", 100, 1)
 NOTES_TOTAL = _int("NOTES_TOTAL", 100000, 1)
 NOTES_PER_IP_HOUR = _int("NOTES_PER_IP_HOUR", 300, 1)
 STORE_KIND = os.getenv("STORE", "").lower()
+STORE_TIMEOUT = _int("STORE_TIMEOUT", 2, 1, 60)       # seconds a store call may take before failing closed (503)
 MAX_CHALLENGE_LEN = 256
 HEADER_TIMEOUT = _int("HEADER_TIMEOUT", 10, 1, 300)      # seconds to send a complete request head
 BODY_TIMEOUT = _int("BODY_TIMEOUT", 10, 1, 300)          # max seconds between request body chunks
@@ -299,7 +314,17 @@ def _data_dir():
         if not stat.S_ISDIR(st.st_mode):
             sys.exit("Data dir %s is not a real directory (symlink?). Set FORTRESS_DATA_DIR." % d)
         if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-            sys.exit("Data dir %s is owned by another user. Set FORTRESS_DATA_DIR." % d)
+            # Mounted volumes are often owned by root (Kubernetes emptyDir/fsGroup, Docker volumes, NFS): keep
+            # our state in a private subfolder that we create and own, with the same checks.
+            d = os.path.join(d, "fortress-%d" % os.geteuid())
+            try:
+                os.mkdir(d, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+                sys.exit("Data dir %s is owned by another user or not a real directory. Set FORTRESS_DATA_DIR."
+                         % d)
         if st.st_mode & 0o077:
             os.chmod(d, 0o700)
     except OSError as e:
@@ -514,7 +539,8 @@ class MemoryStore(StoreBase):
 class RedisStore(StoreBase):
     def __init__(self, url):
         import redis.asyncio as redis  # optional dependency
-        self.r = redis.from_url(url, decode_responses=True)
+        self.r = redis.from_url(url, decode_responses=True, socket_timeout=STORE_TIMEOUT,
+                                socket_connect_timeout=STORE_TIMEOUT)
 
     async def incr(self, key, ttl, amount=1):
         async with self.r.pipeline(transaction=True) as p:
@@ -728,8 +754,8 @@ class Guarded:
         fn = getattr(self.i, name)
 
         async def call(*a, **k):
-            try:
-                return await fn(*a, **k)
+            try:        # a hung store must not hold requests (and connections) open: fail closed, fast
+                return await asyncio.wait_for(fn(*a, **k), STORE_TIMEOUT)
             except Exception as e:
                 raise StoreDown(str(e)) from e
         return call
@@ -1044,7 +1070,7 @@ CRAWLERS = {
     "applebot": (".applebot.apple.com",), "yandexbot": (".yandex.ru", ".yandex.net", ".yandex.com"),
     "baiduspider": (".baidu.com", ".baidu.jp"), "duckduckbot": (".duckduckgo.com",),
 }
-_crawl_cache = {}                 # address -> (expiry, crawler name or "")
+_crawl_cache = {}                 # (address, claimed crawler) -> (expiry, crawler name or "")
 _crawl_budget = [0, 0]            # [minute, lookups]
 _crawl_sem = None
 
@@ -1072,7 +1098,8 @@ async def verified_crawler(addr, ua):
     if not a.is_global:
         return None
     now = time.time()
-    hit = _crawl_cache.get(addr)
+    key = (addr, name)            # per claim: one engine's answer is never reused for another's claim
+    hit = _crawl_cache.get(key)
     if hit and hit[0] > now:
         return hit[1] or None
     minute = int(now // 60)
@@ -1095,7 +1122,7 @@ async def verified_crawler(addr, ua):
         result = ""
     if len(_crawl_cache) > 50000:
         _crawl_cache.clear()
-    _crawl_cache[addr] = (now + (3600 if result else 600), result)
+    _crawl_cache[key] = (now + (3600 if result else 600), result)
     return result or None
 
 # ---------------------------------------------------------------- gateway (forwarding to your app)
@@ -1656,7 +1683,9 @@ class Fortress:
                 verdict = (400, "Bad request.")        # the gate's own paths are never "your app"
             else:
                 verdict = await self.gate(ip, view["path"], method, h, dup, ctx)
-            if not verdict and h.get("upgrade", "").lower() == "websocket" and foreign_ws_origin(h, ctx):
+            # Traefik drops Upgrade from the auth request (hop-by-hop), but Sec-WebSocket-Key still marks a handshake
+            ws = h.get("upgrade", "").lower() == "websocket" or "sec-websocket-key" in h
+            if not verdict and ws and foreign_ws_origin(h, ctx):
                 verdict = (403, "Cross-site WebSocket refused.")
         except StoreDown:
             verdict = (503, "Service unavailable.")

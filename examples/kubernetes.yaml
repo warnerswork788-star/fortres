@@ -1,5 +1,8 @@
 # Fortress in plug-in mode for Kubernetes with ingress-nginx. Edit example.com, the secret values, and the
 # "your-app" Service. Apply: kubectl apply -f kubernetes.yaml
+# ingress-nginx tells Fortress the visitor's address ($remote_addr). If a cloud load balancer sits in front of it,
+# make that the real visitor (service externalTrafficPolicy: Local, or the controller's use-forwarded-headers /
+# proxy-real-ip-cidr settings limited to the load balancer); otherwise every visitor looks like the balancer.
 apiVersion: v1
 kind: Secret
 metadata: {name: fortress}
@@ -57,7 +60,9 @@ spec:
         paths:
           - {path: /, pathType: Prefix, backend: {service: {name: your-app, port: {number: 80}}}}
 ---
-# The browser check itself, served by Fortress without the auth annotation.
+# The browser check itself, served by Fortress without the auth annotation. Only the pages a browser uses are
+# listed: the decision endpoint (/.fortress/auth) must stay reachable by the ingress controller alone, so it
+# falls under the protected Ingress above, where Fortress refuses it.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata: {name: fortress-check}
@@ -67,4 +72,8 @@ spec:
     - host: example.com
       http:
         paths:
-          - {path: /.fortress/, pathType: Prefix, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/page, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/challenge, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/verify, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/csrf, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/logout, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
