@@ -1,0 +1,217 @@
+"""Security regression tests for fortress_app.py.
+
+Run:  pip install -r requirements-dev.txt && pytest -q
+Each test sends requests from its own client IP so bans/limits in one test never affect another.
+"""
+import asyncio
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ.update(
+    SERVER_SECRET="t" * 64,
+    FORTRESS_DATA_DIR=tempfile.mkdtemp(),
+    COOKIE_SECURE="false",
+    POW_BITS="8",                 # fast proof-of-work for tests
+    NOTES_TOTAL="3",
+    NOTES_PER_OWNER="2",
+    TRUSTED_PROXIES="127.0.0.1",
+    ALLOWED_HOSTS="testserver",
+    STORE=os.environ.get("TEST_STORE", "memory"),
+)
+sys.path.insert(0, ROOT)
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import fortress_app as F  # noqa: E402
+
+_ip = [0]
+
+
+def client(modern=True, ip=None):
+    _ip[0] += 1
+    c = TestClient(F.app, base_url="http://testserver", client=(ip or "10.9.%d.%d" % divmod(_ip[0], 250), 1234))
+    c.headers["user-agent"] = "pytest"
+    if modern:
+        c.headers["sec-fetch-site"] = "same-origin"
+    return c
+
+
+def login(c):
+    ch = c.get("/security/challenge").json()
+    n = 0
+    while not F.pow_ok(ch["challenge"], str(n), ch["difficulty"]):
+        n += 1
+    r = c.post("/security/verify", json={"challenge": ch["challenge"], "nonce": str(n)})
+    return (r.json()["csrf"] if r.status_code == 200 else None), ch["challenge"], n
+
+
+def H(csrf):
+    return {"x-csrf-token": csrf}
+
+
+JSON = {"content-type": "application/json"}
+
+
+# ---------------------------------------------------------------- core flow
+def test_login_and_search():
+    c = client()
+    csrf, _, _ = login(c)
+    assert csrf
+    assert c.post("/api/search", json={"q": "hi"}, headers=H(csrf)).json() == {"echo": "hi"}
+
+
+def test_csrf_required():
+    c = client()
+    login(c)
+    assert c.post("/api/search", json={"q": "hi"}).status_code == 401
+
+
+def test_challenge_replay_rejected():
+    c = client()
+    _, chal, n = login(c)
+    assert c.post("/security/verify", json={"challenge": chal, "nonce": str(n)}).status_code == 403
+
+
+def test_security_headers():
+    r = client().get("/")
+    assert "content-security-policy" in r.headers
+    assert r.headers["x-frame-options"] == "DENY"
+
+
+def test_wrong_host_rejected():
+    assert client().get("/", headers={"host": "evil.com"}).status_code == 400
+
+
+def test_honeypot_bans_direct_scanner():
+    c = client()
+    c.get("/.env")
+    assert c.get("/").status_code == 403
+
+
+# ---------------------------------------------------------------- hostile pages can't lock visitors out
+def test_cross_site_verify_spam_cannot_lock_out():
+    v = client()
+    for _ in range(40):
+        v.post("/security/verify", content="x",
+               headers={"sec-fetch-site": "cross-site", "content-type": "text/plain"})
+    assert login(v)[0] is not None
+
+
+def test_old_browser_spam_cannot_lock_out():
+    ip = "10.8.0.1"
+    o = client(modern=False, ip=ip)
+    for _ in range(40):
+        o.post("/security/verify", content="x", headers={"content-type": "text/plain"})
+        o.get("/security/challenge", headers={"accept": "*/*"})
+    assert login(client(ip=ip))[0] is not None
+
+
+def test_old_browser_cross_site_honeypot_no_ban():
+    o = client(modern=False)
+    for _ in range(3):
+        o.get("/.env", headers={"referer": "https://evil.com/x"})
+    assert o.get("/").status_code == 200
+
+
+def test_same_site_request_not_authenticated():
+    c = client()
+    login(c)
+    assert c.get("/api/notes", headers={"sec-fetch-site": "same-site"}).status_code == 401
+    assert c.get("/api/notes").status_code == 200
+
+
+def test_referer_heuristic():
+    assert not F.forced_request({"host": "backend:8000", "referer": "http://testserver/"})
+    assert F.forced_request({"host": "testserver", "referer": "https://evil.com/"})
+
+
+# ---------------------------------------------------------------- input handling
+@pytest.mark.parametrize("body", ['{"q":' + "9" * 5000 + "}", '["x"]', '{"q":NaN}', '{"q":{"a":1}}'])
+def test_strict_json(body):
+    c = client()
+    csrf = login(c)[0]
+    assert c.post("/api/search", content=body, headers={**H(csrf), **JSON}).status_code == 400
+
+
+def test_no_slash_redirect():
+    c = client()
+    login(c)
+    assert c.get("/api/notes/").status_code == 404
+
+
+def test_chunked_oversize_body_413():
+    c = client()
+    csrf = login(c)[0]
+
+    def chunks():
+        for _ in range(100):
+            yield b"x" * 1024
+    assert c.post("/api/search", content=chunks(), headers={**H(csrf), **JSON}).status_code == 413
+
+
+# ---------------------------------------------------------------- notes quotas / eviction
+def test_notes_quota_and_eviction():
+    a, b, d = client(), client(), client()
+    ca, cb, cd = login(a)[0], login(b)[0], login(d)[0]
+    for i in range(2):
+        assert a.post("/api/notes", json={"text": "a%d" % i}, headers=H(ca)).status_code == 200
+    assert b.post("/api/notes", json={"text": "b0"}, headers=H(cb)).status_code == 200      # table full
+    # owner at quota must not evict anyone
+    assert a.post("/api/notes", json={"text": "x"}, headers=H(ca)).status_code == 429
+    assert [x["text"] for x in b.get("/api/notes").json()["notes"]] == ["b0"]
+    # a new writer evicts the heaviest owner's oldest note
+    assert d.post("/api/notes", json={"text": "d0"}, headers=H(cd)).status_code == 200
+    assert [x["text"] for x in a.get("/api/notes").json()["notes"]] == ["a1"]
+    F.notes._tx(F.NotesDB._rebuild)
+    assert F.notes._rd(lambda c: c.execute("SELECT v FROM meta").fetchone()[0]) == 3
+
+
+# ---------------------------------------------------------------- stores & helpers
+def test_memory_store_bounded_keeps_strikes():
+    m = F.MemoryStore()
+    m.MAX, m.LOW = 1000, 900
+
+    async def fill():
+        await m.incr("st:victim", 600, 5)
+        for i in range(1500):
+            await m.incr("rl:%d" % i, 20)
+    asyncio.run(fill())
+    assert len(m.d) <= 1000 and "st:victim" in m.d
+
+
+def test_sqlite_store_purge_no_crash():
+    s = F.SqliteStore(os.path.join(tempfile.mkdtemp(), "s.db"))
+    s.MAX = 50
+
+    async def fill():
+        for i in range(1200):
+            await s.incr("rl:%d" % i, 20)
+        return await s.incr("ban:x", 100)
+    assert asyncio.run(fill()) == 1
+
+
+def test_mac_has_no_boundary_collision():
+    assert F._h("a\udc80\udc80", "3:1:x") != F._h("a3:", "x")
+
+
+def test_xff_lines_joined():
+    scope = {"client": ("127.0.0.1", 1),
+             "headers": [(b"x-forwarded-for", b"9.9.9.9"), (b"x-forwarded-for", b"8.8.8.8")]}
+    assert F.client_ip(scope) == "8.8.8.8"
+
+
+def test_trusted_proxy_never_banned():
+    px = client(ip="127.0.0.1")
+    px.get("/.env")
+    assert px.get("/").status_code == 200
+
+
+def test_requires_allowed_hosts():
+    env = {k: v for k, v in os.environ.items() if k != "ALLOWED_HOSTS"}
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env,
+                       capture_output=True, text=True)
+    assert p.returncode != 0 and "ALLOWED_HOSTS" in p.stderr
