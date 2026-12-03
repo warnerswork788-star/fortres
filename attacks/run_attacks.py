@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import itertools
 import json
+import random
 import os
 import re
 import socket
@@ -353,6 +354,34 @@ def _():
     r = c.get("/security/csrf", headers={"referer": "https://evil.example/"})
     expect(r.json().get("csrf") is None, "csrf token returned to foreign referer")
 
+@attack("A23 replay a session cookie after logout")
+def _():
+    c = client()
+    csrf = login(c)
+    tok = c.cookies.get(cookie_name())
+    r = c.post("/security/logout", json={}, headers=H(csrf))
+    expect(code(r) == 200, "logout failed: %s" % code(r))
+    k = client(ip=c.headers["x-forwarded-for"])
+    k.cookies.set(cookie_name(), tok)
+    expect(code(k.get("/api/notes")) == 401, "revoked session still works")
+    expect(code(k.post("/api/notes", json={"text": "x"}, headers=H(csrf))) == 401, "revoked session can write")
+
+@attack("A24 log a victim out cross-site (logout CSRF)")
+def _():
+    c = client()
+    login(c)
+    c.post("/security/logout", content=b"{}", headers={"content-type": "application/json",
+                                                       "sec-fetch-site": "cross-site"})
+    c.post("/security/logout", json={})                      # same-site without CSRF token
+    expect(code(c.get("/api/notes")) == 200, "victim was logged out without a CSRF token")
+
+@attack("A25 logout response clears the cookie")
+def _():
+    c = client()
+    csrf = login(c)
+    sc = c.post("/security/logout", json={}, headers=H(csrf)).headers.get("set-cookie", "").lower()
+    expect(cookie_name().lower() in sc and ("max-age=0" in sc or "expires=" in sc), "cookie not cleared: " + sc)
+
 # ================================================================== B. proof-of-work / verification
 @attack("B01 verify with wrong nonce")
 def _():
@@ -493,14 +522,14 @@ def _():
     c = client()
     for _ in range(12):
         c.get("/api/notes")
-    expect(code(c.get("/")) == 403, "no ban after repeated 401s")
+    expect(code(c.get("/healthz")) == 403, "no ban after repeated 401s")
 
 @attack("C03 ban evasion with X-Forwarded-For from an untrusted peer")
 def _():
     c = client(source="127.0.0.2")
     c.get("/.env")
     c.headers["x-forwarded-for"] = new_ip()
-    expect(code(c.get("/")) == 403, "XFF from untrusted peer was honoured")
+    expect(code(c.get("/healthz")) == 403, "XFF from untrusted peer was honoured")
 
 @attack("C04 ban evasion by prepending a fake XFF hop")
 def _():
@@ -508,14 +537,14 @@ def _():
     c = client(ip=ip)
     c.get("/.env")
     c.headers["x-forwarded-for"] = "%s, %s" % (new_ip(), ip)
-    expect(code(c.get("/")) == 403, "left-most XFF hop trusted")
+    expect(code(c.get("/healthz")) == 403, "left-most XFF hop trusted")
 
 @attack("C05 ban evasion by rotating IPv6 inside one /64")
 def _():
     c = client(ip="2001:db8:aa:1::1")
     c.get("/.env")
     c.headers["x-forwarded-for"] = "2001:db8:aa:1::ffff"
-    expect(code(c.get("/")) == 403, "IPv6 /64 rotation evaded ban")
+    expect(code(c.get("/healthz")) == 403, "IPv6 /64 rotation evaded ban")
 
 @attack("C06 ban evasion via IPv4-mapped IPv6")
 def _():
@@ -523,14 +552,76 @@ def _():
     c = client(ip=ip)
     c.get("/.env")
     c.headers["x-forwarded-for"] = "::ffff:" + ip
-    expect(code(c.get("/")) == 403, "mapped address evaded ban")
+    expect(code(c.get("/healthz")) == 403, "mapped address evaded ban")
 
-@attack("C07 banned IP mints a fresh session")
+@attack("C07 banned IP only gets the harder appeal challenge")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    normal = c.get("/security/challenge").json()["difficulty"]
+    c.get("/.env")
+    expect(code(c.get("/healthz")) == 403, "setup: not banned")
+    r = c.get("/security/challenge")
+    expect(code(r) == 200 and r.json()["difficulty"] >= normal + 3, "appeal not harder: %s" % r.text)
+
+@attack("C17 banned IP can't use a normal-difficulty challenge")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    ch, n = solve(c)                     # solved BEFORE the ban, at normal difficulty
+    c.get("/.env")
+    r = c.post("/security/verify", json={"challenge": ch, "nonce": n})
+    expect(code(r) == 403 and r.json().get("retry") is True, "cheap session after ban: %s" % r.text)
+
+@attack("C22 logged-out cookie gets no CSRF token")
+def _():
+    c = client()
+    csrf = login(c)
+    tok = c.cookies.get(cookie_name())
+    c.post("/security/logout", json={}, headers=H(csrf))
+    k = client(ip=c.headers["x-forwarded-for"])
+    k.cookies.set(cookie_name(), tok)
+    expect(k.get("/security/csrf").json().get("csrf") is None, "revoked session still hands out its CSRF token")
+
+@attack("C18 appeal session is banned on its first offence")
 def _():
     ip = new_ip()
     c = client(ip=ip)
     c.get("/.env")
-    expect(code(c.get("/security/challenge")) == 403, "banned IP can request challenges")
+    login(c)                             # appeal: harder PoW
+    expect(code(c.get("/api/notes")) == 200, "appeal session unusable")
+    c.get("/.env")
+    expect(code(c.get("/api/notes")) == 403, "appeal session survived a honeypot hit")
+
+@attack("C19 appeals are capped per IP")
+def _():
+    ip = new_ip()
+    client(ip=ip).get("/.env")
+    codes = []
+    for _ in range(14):
+        k = client(ip=ip)
+        ch, n = solve(k)
+        codes.append(code(k.post("/security/verify", json={"challenge": ch, "nonce": n})))
+    expect(codes.count(200) <= 10 and 429 in codes, "appeals not capped: %s" % codes)
+
+@attack("C21 old-browser visitor framed into a ban recovers by appeal")
+def _():
+    ip = new_ip()
+    victim = client(ip=ip, modern=False)
+    for _ in range(3):                    # hostile page: <script src=/.env referrerpolicy=no-referrer>
+        victim.get("/.env", headers={"accept": "*/*"})
+    expect(code(victim.get("/healthz")) == 403, "setup: framing did not ban (old-browser limit gone?)")
+    expect(code(victim.get("/")) == 200, "banned visitor can't even load the page to appeal")
+    login(victim)
+    expect(code(victim.get("/api/notes")) == 200, "visitor could not recover")
+
+@attack("C20 banned IP without session can't reach the API")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    c.get("/.env")
+    for p in ("/api/notes", "/healthz", "/api/search"):
+        expect(code(c.get(p)) == 403, "banned IP reached %s" % p)
 
 @attack("C08 banned IP with garbage XFF falls back to proxy")
 def _():
@@ -538,7 +629,7 @@ def _():
     c = client(ip=ip)
     c.get("/.env")
     c.headers["x-forwarded-for"] = "not-an-ip, " + ip
-    expect(code(c.get("/")) == 403, "garbage XFF hop changed identity")
+    expect(code(c.get("/healthz")) == 403, "garbage XFF hop changed identity")
 
 @attack("C09 hostile page tries to get a visitor banned (cross-site honeypot)")
 def _():
@@ -616,7 +707,7 @@ for i, p in enumerate(["/.env", "/.ENV", "/%2eenv", "/%252eenv", "//.env", "/./.
         def f():          # raw socket: HTTP clients normalise paths like //.env before sending
             ip = new_ip()
             raw(req("GET", p, ip=ip))
-            expect(status(raw(req("GET", "/", ip=ip))) == 403, "honeypot %s did not ban" % p)
+            expect(status(raw(req("GET", "/healthz", ip=ip))) == 403, "honeypot %s did not ban" % p)
         return f
     attack("D%02d honeypot variant %s" % (i + 1, p))(_mk(p))
 
@@ -938,6 +1029,81 @@ def _():
         raw(req("POST", "/api/search", {"Content-Type": "application/json", "Transfer-Encoding": "chunked"}, body))
     expect("Traceback" not in S.logtext(), "malformed requests write tracebacks to the log")
 
+def _botnet_sockets(n_ips=30, per_ip=10, trickle=False):
+    socks = []
+    for i in range(n_ips):
+        for _ in range(per_ip):
+            try:
+                k = socket.create_connection(("127.0.0.1", S.port), 2, source_address=("127.0.%d.%d" % (10 + i // 200, 2 + i % 200), 0))
+                if trickle:
+                    k.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                socks.append(k)
+            except OSError:
+                pass
+    return socks
+
+@attack("E31 botnet slowloris: 300 idle sockets from 30 IPs, then a visitor")
+def _():
+    socks = _botnet_sockets()
+    try:
+        time.sleep(1)
+        codes = [code(client().get("/healthz")) for _ in range(3)]
+    finally:
+        for k in socks:
+            k.close()
+    expect(codes.count(200) == 3, "visitor locked out by a many-IP idle flood: %s" % codes)
+
+@attack("E32 botnet trickle: 300 half-sent requests from 30 IPs, then a visitor")
+def _():
+    socks = _botnet_sockets(trickle=True)
+    try:
+        time.sleep(1)
+        codes = [code(client().get("/healthz")) for _ in range(3)]
+    finally:
+        for k in socks:
+            k.close()
+    expect(codes.count(200) == 3, "visitor locked out by many-IP partial requests: %s" % codes)
+
+@attack("E33 eviction never kills an in-progress request (slow upload during a botnet flood)")
+def _():
+    c = client()
+    csrf = login(c)
+
+    def body():
+        yield b'{"q":"'
+        for _ in range(3):
+            time.sleep(1)
+            yield b"abc"
+        yield b'"}'
+    result = {}
+
+    def upload():
+        try:
+            result["code"] = code(c.post("/api/search", content=body(),
+                                         headers={**H(csrf), "content-type": "application/json"}))
+        except httpx.HTTPError as e:
+            result["code"] = repr(e)
+    t = cf.ThreadPoolExecutor(1).submit(upload)
+    time.sleep(0.3)
+    socks = _botnet_sockets()
+    try:
+        t.result(30)
+    finally:
+        for k in socks:
+            k.close()
+    expect(result.get("code") == 200, "in-progress upload killed: %s" % result.get("code"))
+
+@attack("E34 large botnet slowloris: 1000 sockets from 100 IPs")
+def _():
+    socks = _botnet_sockets(n_ips=100, per_ip=10)
+    try:
+        time.sleep(1)
+        codes = [code(client().get("/healthz")) for _ in range(3)]
+    finally:
+        for k in socks:
+            k.close()
+    expect(codes.count(200) == 3, "visitor locked out: %s (%d sockets opened)" % (codes, len(socks)))
+
 # ================================================================== F. input handling & injection
 @attack("F01 SQL injection in note text")
 def _():
@@ -1094,7 +1260,7 @@ def _():
 def _():
     ip = new_ip()
     raw(req("GET", "/.env;x=1", ip=ip))
-    expect(status(raw(req("GET", "/", ip=ip))) == 403, "path-param honeypot not caught")
+    expect(status(raw(req("GET", "/healthz", ip=ip))) == 403, "path-param honeypot not caught")
 
 @attack("F22 C1 control / Unicode line separators in note")
 def _():
@@ -1235,7 +1401,7 @@ def _():
 def _():
     a = client(ip="fe80::1%eth0")
     a.get("/.env")
-    expect(code(client(ip="fe80::2").get("/")) == 403, "zone id changed identity")
+    expect(code(client(ip="fe80::2").get("/healthz")) == 403, "zone id changed identity")
     expect(code(client().get("/healthz")) == 200, "server unhealthy")
 
 @attack("R02 HTTP/2 prior-knowledge preface")
@@ -1277,6 +1443,95 @@ def _():
 @attack("R07 method override via query string")
 def _():
     expect(code(client().get("/api/notes?_method=POST")) == 401, "override")
+
+# ================================================================== Z. fuzzing the live server
+def _fuzz_check(sent, seed):
+    bad = [(st_, d[:120]) for st_, d in sent if st_ is not None and st_ >= 500]
+    expect(not bad, "seed %d: 5xx for %d inputs, e.g. %r" % (seed, len(bad), bad[:2]))
+    expect(code(client().get("/robots.txt")) == 200, "seed %d: server unhealthy after fuzzing" % seed)
+    log = S.logtext()
+    expect("Traceback" not in log, "seed %d: traceback logged:\n%s" % (seed, log[log.find("Traceback"):][:800]))
+
+def _rand_bytes(r, n):
+    return bytes(r.randrange(256) for _ in range(r.randrange(n)))
+
+@attack("Z01 fuzz: 300 random request lines")
+def _():
+    r, sent = random.Random(1001), []
+    for _ in range(300):
+        method = r.choice([b"GET", b"POST", b"HEAD", b"G\x00T", _rand_bytes(r, 8) or b"X"])
+        path = r.choice([b"/", b"/api/notes", b"/security/verify", b"/" + _rand_bytes(r, 60)])
+        data = method + b" " + path + b" HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: " + \
+            new_ip().encode() + b"\r\nConnection: close\r\n\r\n"
+        sent.append((status(raw(data, timeout=3)), data))
+    _fuzz_check(sent, 1001)
+
+@attack("Z02 fuzz: 300 requests with random headers")
+def _():
+    r, sent = random.Random(1002), []
+    names = [b"Host", b"Cookie", b"Content-Type", b"Content-Length", b"Transfer-Encoding", b"X-Forwarded-For",
+             b"Sec-Fetch-Site", b"Origin", b"Referer", b"X-CSRF-Token", b"Accept", b"User-Agent", b"Expect"]
+    for _ in range(300):
+        hdrs = [b"Host: 127.0.0.1", b"X-Forwarded-For: " + new_ip().encode(), b"Connection: close"]
+        for _ in range(r.randrange(1, 6)):
+            v = r.choice([_rand_bytes(r, 80), b"0", b"-1", b"chunked", b"application/json", b"same-origin",
+                          b"null", b"zt_clearance=" + _rand_bytes(r, 40)])
+            hdrs.append(r.choice(names) + b": " + v.replace(b"\r", b"").replace(b"\n", b""))
+        data = b"POST /api/search HTTP/1.1\r\n" + b"\r\n".join(hdrs) + b"\r\n\r\n" + _rand_bytes(r, 50)
+        sent.append((status(raw(data, timeout=3)), data))
+    _fuzz_check(sent, 1002)
+
+@attack("Z03 fuzz: 300 random JSON bodies to every POST endpoint (logged in)")
+def _():
+    r, sent = random.Random(1003), []
+    leaves = [None, True, 0, -1, 1e308, "", "x" * 300, "\u202e", "\x00", "a\ud800b", [], {}]
+
+    def val(depth=0):
+        if depth > 3 or r.random() < 0.5:
+            return r.choice(leaves)
+        if r.random() < 0.5:
+            return [val(depth + 1) for _ in range(r.randrange(3))]
+        return {r.choice(["text", "q", "challenge", "nonce", "hp_confirm", "x"]): val(depth + 1)
+                for _ in range(r.randrange(4))}
+    c, csrf = None, None
+    for i in range(300):
+        if i % 30 == 0:                  # fresh session every 30 requests (stays under per-session limits)
+            c = client()
+            csrf = login(c)
+        path = r.choice(["/api/notes", "/api/search", "/security/verify", "/security/logout"])
+        body = json.dumps(val(), ensure_ascii=r.random() < 0.5).encode("utf-8", "surrogatepass")
+        resp = c.post(path, content=body, headers={**H(csrf), "content-type": "application/json"})
+        sent.append((resp.status_code, path.encode() + b" " + body))
+    _fuzz_check(sent, 1003)
+
+@attack("Z04 fuzz: 200 blobs of raw protocol noise")
+def _():
+    r, sent = random.Random(1004), []
+    for _ in range(200):
+        data = _rand_bytes(r, 600) + r.choice([b"", b"\r\n\r\n", b"HTTP/1.1\r\n\r\n"])
+        try:
+            sent.append((status(raw(data, timeout=2)), data))
+        except OSError:
+            pass
+    _fuzz_check(sent, 1004)
+
+@attack("Z05 fuzz: 300 byte-flipped copies of a valid logged-in request")
+def _():
+    r, sent = random.Random(1005), []
+    c = client()
+    csrf = login(c)
+    ip = c.headers["x-forwarded-for"]
+    base = req("POST", "/api/notes", {"Cookie": "%s=%s" % (cookie_name(), c.cookies.get(cookie_name())),
+                                      "X-CSRF-Token": csrf, "Content-Type": "application/json",
+                                      "Content-Length": "15", "X-Forwarded-For": ip}, b'{"text":"hello"}'[:15])
+    for _ in range(300):
+        m = bytearray(base)
+        for _ in range(r.randrange(1, 4)):
+            m[r.randrange(len(m))] = r.randrange(256)
+        m = bytes(m).replace(ip.encode(), new_ip().encode())
+        sent.append((status(raw(m, timeout=3)), m))
+    _fuzz_check(sent, 1005)
+
 
 # ------------------------------------------------------------------ overload attacks (tiny global limit)
 OVERLOAD = []

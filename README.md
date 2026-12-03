@@ -7,7 +7,7 @@ known limits.
 
 ## Quick start
 
-Requires Python 3.9+.
+Requires Python 3.11+.
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
@@ -35,12 +35,18 @@ COOKIE_SECURE=false ALLOWED_HOSTS=127.0.0.1 SERVER_SECRET=$(python -c "import se
     uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --port 8000
 ```
 
+## Accounts, logout and bans
+
+- **Logout:** `POST /security/logout` (with the `X-CSRF-Token` header) revokes the session on the server
+  immediately; the page has a "Log out" button.
+- **Wrongful bans:** a banned IP can still open the page; the browser then solves a harder proof-of-work
+  (a few seconds) to get a new session. Limited to `APPEAL_MAX` (10) per IP per hour.
+
 ## Several workers or servers
 
 | Setup | Setting |
 |---|---|
-| One worker | default (`STORE=memory`) |
-| Several workers, one machine | `STORE=sqlite` |
+| One or several workers, one machine | default (`STORE=sqlite`, nothing to set) |
 | Several machines | `STORE=redis` + `REDIS_URL=redis://...` (and `pip install redis`) |
 
 ## Important settings
@@ -58,6 +64,8 @@ COOKIE_SECURE=false ALLOWED_HOSTS=127.0.0.1 SERVER_SECRET=$(python -c "import se
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW` | `60` / `10` | Requests per window per IP |
 | `HEADER_TIMEOUT` / `BODY_TIMEOUT` | `10` / `10` | Seconds allowed for request headers / between body chunks |
 | `CONN_PER_IP_MAX` | `32` | Open connections per client IP (trusted proxies exempt) |
+| `APPEAL_MAX` | `10` | Re-verifications per banned IP per hour |
+| `STORE` | `sqlite` | `sqlite` (default, any number of workers on one machine), `redis`, or `memory` (one worker) |
 
 The full list is in the docstring at the top of `fortress_app.py`.
 
@@ -69,9 +77,22 @@ pytest -q                       # memory store
 TEST_STORE=sqlite pytest -q     # sqlite store
 ```
 
+### Fuzzing, static analysis and dependency audit
+
+```bash
+pip install -r requirements-dev.txt bandit pip-audit
+HYPOTHESIS_PROFILE=deep pytest -q tests/test_fuzz.py   # 20,000 random inputs per parser
+bandit -r fortress_app.py                             # static security analysis
+pip-audit -r requirements.txt                         # known vulnerabilities in dependencies
+```
+
+Dependencies in `requirements.txt` are pinned to audited, tested versions. The slowloris protection relies on
+uvicorn internals: re-run the attack harness before upgrading uvicorn (the app also logs an error at startup
+if the internals it needs are missing).
+
 ### Attack harness
 
-`attacks/run_attacks.py` starts the real server and runs 160+ attacks against it over HTTP and raw
+`attacks/run_attacks.py` starts the real server and runs 175+ attacks against it over HTTP and raw
 sockets (session forgery, CSRF, proof-of-work bypass, replay races, ban evasion, request smuggling,
 slowloris, injection, header policy, overload). Each attack passes when the app defends correctly.
 
