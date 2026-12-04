@@ -1,0 +1,79 @@
+# Fortress in plug-in mode for Kubernetes with ingress-nginx. Edit example.com, the secret values, and the
+# "your-app" Service. Apply: kubectl apply -f kubernetes.yaml
+# ingress-nginx tells Fortress the visitor's address ($remote_addr). If a cloud load balancer sits in front of it,
+# make that the real visitor (service externalTrafficPolicy: Local, or the controller's use-forwarded-headers /
+# proxy-real-ip-cidr settings limited to the load balancer); otherwise every visitor looks like the balancer.
+apiVersion: v1
+kind: Secret
+metadata: {name: fortress}
+stringData:
+  SERVER_SECRET: "replace-with-64-random-characters-replace-with-64-random-characters"
+  GATEWAY_SECRET: "replace-with-another-long-random-value-0123456789"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fortress}
+spec:
+  replicas: 1                    # several replicas need STORE=redis + REDIS_URL (shared bans and limits)
+  selector: {matchLabels: {app: fortress}}
+  template:
+    metadata: {labels: {app: fortress}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001}
+      containers:
+        - name: fortress
+          image: fortres:latest  # built from this repository's Dockerfile and pushed to your registry
+          ports: [{containerPort: 8000}]
+          env:
+            - {name: FORWARD_AUTH, value: nginx}
+            - {name: ALLOWED_HOSTS, value: example.com}
+            - {name: TRUSTED_PROXIES, value: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"}   # the ingress pods
+            - {name: SERVER_SECRET, valueFrom: {secretKeyRef: {name: fortress, key: SERVER_SECRET}}}
+            - {name: GATEWAY_SECRET, valueFrom: {secretKeyRef: {name: fortress, key: GATEWAY_SECRET}}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                            capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: data, mountPath: /data}]
+          readinessProbe: {tcpSocket: {port: 8000}}
+      volumes: [{name: data, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: fortress}
+spec:
+  selector: {app: fortress}
+  ports: [{port: 8000, targetPort: 8000}]
+---
+# Your app, protected: ingress-nginx asks Fortress about every request.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: your-app
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: "http://fortress.default.svc.cluster.local:8000/.fortress/auth"
+    nginx.ingress.kubernetes.io/auth-response-headers: "X-Fortress-Verified,X-Fortress-Crawler,X-Fortress-Auth"
+    nginx.ingress.kubernetes.io/auth-signin: "https://$host/.fortress/page?rd=$escaped_request_uri"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: example.com
+      http:
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: your-app, port: {number: 80}}}}
+---
+# The browser check itself, served by Fortress without the auth annotation. Only the pages a browser uses are
+# listed: the decision endpoint (/.fortress/auth) must stay reachable by the ingress controller alone, so it
+# falls under the protected Ingress above, where Fortress refuses it.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: fortress-check}
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: example.com
+      http:
+        paths:
+          - {path: /.fortress/page, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/challenge, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/verify, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/csrf, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}
+          - {path: /.fortress/logout, pathType: Exact, backend: {service: {name: fortress, port: {number: 8000}}}}

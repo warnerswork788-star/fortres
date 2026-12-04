@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app, v11 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v16 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -7,16 +7,98 @@ Run:
     export ALLOWED_HOSTS=example.com       # your real hostnames, comma-separated
     export TRUSTED_PROXIES=10.0.0.0/8      # only if behind a reverse proxy/CDN
     uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port 8000 \
-        --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200
+        --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200 --ws-max-size 1048576
 
 Optional env: FORCED_RATE_MAX, FORTRESS_DATA_DIR (default ~/.local/share/fortress, mode 0700), POW_BITS, OVERLOAD_IP_MAX,
 STORE=sqlite|redis|memory (default sqlite: any number of workers on ONE host; redis: several
 hosts; memory: single worker only), REDIS_URL, STORE_PATH, APP_DB, GLOBAL_RATE_MAX, GLOBAL_MINT_SOFT, SOFT_LIMIT,
 RATE_LIMIT_MAX, RATE_LIMIT_WINDOW,
 AUTH_RATE_MAX, SESSION_RATE_MAX, BAN_TTL, STRIKE_LIMIT, STRIKE_TTL, MAX_BODY_BYTES,
-POW_DIFFICULTY, SESSION_TTL, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
+POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP), TRUST_UNIX_SOCKET
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
-FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL.
+FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
+CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+Fixed in v16 by testing what v15 had left untested (Kubernetes, Traefik, Redis with several copies, real DNS):
+  1. Kubernetes: the container refused to start on the manifest's root-owned volume ("owned by another user").
+     A data dir owned by someone else now gets a private subfolder fortress-<uid> (0700, symlinks refused).
+  2. Kubernetes: the example exposed /.fortress/auth through the public ingress, so anyone could ask Fortress for
+     verdicts on made-up requests. Only the browser-check pages are routed to Fortress now.
+  3. Traefik removes Upgrade from auth requests, which hid WebSocket handshakes from the cross-site WebSocket
+     check; Sec-WebSocket-Key now marks a handshake too. Behind a load balancer Traefik reported the balancer as
+     every visitor: the example now uses trustForwardHeader with its entry point's trustedIPs, and strips
+     client-sent X-Forwarded-Uri/-Method/-Host so the request description still can't be chosen by a client.
+  4. A hung store (Redis not answering) held every request open: store calls now time out (STORE_TIMEOUT,
+     default 2 s) and fail closed with 503; Redis sockets get the same timeout.
+  5. Search engines: verification results were cached per address only, so one wrong claim from a crawler's
+     address could lock out the real crawler for 10 minutes; now cached per address and claimed engine.
+  6. Real Traefik 3.6 (19 attacks): the example Traefik config set no upload limit, so an 11 MB upload reached the
+     app; it now has a 10 MB buffering limit like the nginx and Caddy examples.
+
+Plug-in mode (v15): FORWARD_AUTH=nginx|traefik|caddy. Your existing proxy (nginx auth_request, Traefik
+  forwardAuth, Caddy forward_auth, Kubernetes ingress-nginx auth-url) keeps routing and asks Fortress about every
+  request at /.fortress/auth; Fortress serves only its browser check under /.fortress/. Ready configs: examples/.
+  - Only TRUSTED_PROXIES may ask (required setting). The named proxy's headers are the ONLY description of the
+    original request that is read; another proxy's headers or duplicate copies (a client trying to get /admin
+    judged as an open webhook path) are refused. The gate's own paths are never judged as "your app".
+  - nginx understands only 2xx/401/403 from auth: refusals become 401 (check page via error_page) or 403, with
+    the real status in X-Fortress-Status. Traefik/Caddy return the real status and the check page directly.
+  - X-Fortress-Verified/-Crawler/-Auth are always returned (crawler "none" for people): Caddy 2.6 passed a
+    literal "{http.reverse_proxy.header...}" placeholder to the app when a copied header was missing.
+  - Caddy sends WebSocket handshakes to the auth endpoint with Upgrade on: answered over HTTP (denial response).
+  - The check page's ?rd= return path (ingress auth-signin) only goes to a page on the same site.
+  Tested: 19 attacks each through a REAL nginx and a REAL Caddy running the shipped example configs.
+  Found by them: the example Caddyfile removed client headers AFTER forward_auth (Caddy's directive order), which
+  deleted Fortress's headers; fixed with a route block.
+
+Closed in v14 (the former gateway limits), each attacked by a new series in attacks/run_attacks.py:
+  1. Search engines: DNS-verified crawlers (reverse + forward lookup, never User-Agent) may GET/HEAD pages, so
+     sites stay in search results. Lookups fail closed, are cached and capped (CRAWLER_DNS_MAX/min), so fake
+     "Googlebot" floods can't bypass the gate or become a DNS flood. googleusercontent.com is not trusted.
+  2. WebSockets: gated like pages (session or open path), Origin must be one of your names (cross-site
+     WebSocket hijacking), message size/rate/idle limits, open connections capped per session and per address,
+     closed on session expiry or ban. The slowloris guard releases its timer and per-IP slot on upgrade
+     (otherwise every WebSocket died after HEADER_TIMEOUT and each one leaked a connection slot).
+  3. Browser-driving bots / AI agents: browsers announcing automation (WebDriver, headless) get no session
+     (ALLOW_AUTOMATION=true to allow); page loads are paced per session (SESSION_NAV_MAX/min, sliding window);
+     after SESSION_NAV_BUDGET pages the session is revoked and must pass the check again.
+  4. Going around the gateway: UPSTREAM_UNIX_SOCKET (an app on a socket file is unreachable from any network);
+     a startup warning when UPSTREAM_URL resolves to a public address; app-side X-Fortress-Auth snippets.
+  5. Found while attacking: WebSocket handshake headers to the app were mangled (bytes names), so the app saw
+     neither the client address nor the shared secret. Fixed and covered by X03.
+  What no code can promise: an agent that hides its automation and browses at human speed looks like a
+  person (it still pays proof-of-work, pacing and bans); bandwidth floods need your host's network or a CDN.
+
+Gateway mode (v13): protect ANY web app, in any language, without changing it.
+    export UPSTREAM_URL=http://127.0.0.1:3000   # your app; make it reachable ONLY through Fortress
+  Every request passes the gate first. A visitor without a session gets a short "checking your browser" page
+  (proof-of-work), then continues to your app. The gate's own endpoints move to /.fortress/.
+  Toward your app: X-Forwarded-For/X-Real-IP are the verified client address (any client-sent copy, Forwarded,
+  True-Client-IP, X-Original-URL, X-HTTP-Method-Override and other spoofable headers are removed); the gate's
+  cookie is never forwarded; X-Fortress-Verified says whether the visitor holds a session; with GATEWAY_SECRET
+  set, X-Fortress-Auth carries it so your app can reject anything that did not come through Fortress.
+  From your app: Server/X-Powered-By removed, the gate's cookie can't be overwritten, shared caching is made
+  private (a CDN must not hand gated pages to unverified visitors), nosniff/referrer/frame defaults added if
+  missing; your app's own CSP and headers are kept.
+  Cross-site non-GET requests are refused (CSRF protection for your app); open paths (GATEWAY_OPEN_PATHS) let
+  webhooks and public APIs through without a session but with every other check, and only for plain paths
+  (no encoding, dot segments, ';' or '\\'), so the path your app routes is the path the gate checked.
+  Settings: GATEWAY_SECRET, GATEWAY_OPEN_PATHS, GATEWAY_METHODS, GATEWAY_MAX_BODY_BYTES (10 MB),
+  GATEWAY_TIMEOUT (60 s), HONEYPOTS. Sessions last 8 h and allow 1200 requests/min in gateway mode.
+  Tested by 36 W-series attacks against a recording stand-in app (attacks/echo_upstream.py).
+  Also in v13: the per-session rate limit is a sliding window (a fixed minute allowed a double burst).
+  HTTP/2 to the app is not used (HTTP/1.1 only, which also rules out h2 smuggling toward the app).
+
+Fixes in v12 (vs v11), found by the I-series attacks (proxies that put Cloudflare in front, e.g. Render):
+  1. Shared-identity lock-out: when the host's proxy appends a Cloudflare edge address to X-Forwarded-For,
+     that edge was taken as the visitor. One attacker could get every visitor on the same edge banned or
+     rate limited. Now, only when the hop our proxy saw is inside Cloudflare's ranges, the app uses the
+     single CF-Connecting-IP header Cloudflare sets. A direct client can't fake a Cloudflare source address,
+     so spoofed CF-Connecting-IP / XFF values are ignored; duplicate headers are refused.
+  2. Requests sent through Cloudflare Workers carry a Cloudflare address in CF-Connecting-IP; it is used
+     as their identity and banned like any other (exempting it let Worker-routed attackers dodge bans).
+  3. The first proxied request logs one "client-ip check" line (hop types only), so a deployment can
+     confirm in its logs that visitors are told apart.
 
 Fixes in v11 (vs v10): the former "known limits", attacked and closed where code can close them:
   1. Botnet slowloris: under connection pressure (80% of --limit-concurrency) each new connection evicts the
@@ -127,6 +209,7 @@ import os
 import posixpath
 import re
 import secrets
+import socket
 import sqlite3
 import stat
 import sys
@@ -160,16 +243,39 @@ if len(_secret) < 32:
     sys.exit("SERVER_SECRET must be set (32+ chars). Refusing to start.")
 SECRET = _secret.encode("utf-8", "surrogatepass")
 
+# Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
+# that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
+UPSTREAM_URL = os.getenv("UPSTREAM_URL", "").strip()
+GATEWAY = bool(UPSTREAM_URL)
+if GATEWAY:
+    try:
+        _u = urlsplit(UPSTREAM_URL)
+        _u.port                                  # raises ValueError on a bad port
+    except ValueError:
+        sys.exit("Invalid UPSTREAM_URL.")
+    if (_u.scheme not in ("http", "https") or not _u.hostname or _u.query or _u.fragment
+            or _u.username or _u.password or "\\" in UPSTREAM_URL):
+        sys.exit("UPSTREAM_URL must look like http://app:3000 (no query, fragment or credentials).")
+
 RATE_LIMIT_MAX = _int("RATE_LIMIT_MAX", 60, 1)
 RATE_LIMIT_WINDOW = _int("RATE_LIMIT_WINDOW", 10, 1, 3600)
 AUTH_RATE_MAX = _int("AUTH_RATE_MAX", 20, 1)          # per minute per IP, /security/* only
-SESSION_RATE_MAX = _int("SESSION_RATE_MAX", 120, 1)   # per minute per session, across all IPs
+# Forward-auth (plug-in) mode: your existing proxy (nginx, Traefik, Caddy, Kubernetes ingress) keeps routing and
+# asks Fortress about every request at /.fortress/auth. The value names the proxy, so Fortress reads ONLY that
+# proxy's description of the original request (a client-sent copy of another proxy's headers is refused).
+FORWARD_AUTH = os.getenv("FORWARD_AUTH", "").strip().lower()
+if FORWARD_AUTH not in ("", "nginx", "traefik", "caddy"):
+    sys.exit("FORWARD_AUTH must be nginx, traefik or caddy (Kubernetes ingress-nginx: nginx).")
+if FORWARD_AUTH and GATEWAY:
+    sys.exit("Use either UPSTREAM_URL (Fortress forwards traffic) or FORWARD_AUTH (your proxy asks Fortress), not both.")
+EDGE = GATEWAY or bool(FORWARD_AUTH)          # Fortress guards another app (gateway or forward-auth)
+SESSION_RATE_MAX = _int("SESSION_RATE_MAX", 1200 if EDGE else 120, 1)   # per session per minute, all IPs
 BAN_TTL = _int("BAN_TTL", 3600, 1)
 STRIKE_LIMIT = _int("STRIKE_LIMIT", 10, 1)
 STRIKE_TTL = _int("STRIKE_TTL", 600, 1)
 MAX_BODY = _int("MAX_BODY_BYTES", 65536, 1, 64 * 1024 * 1024)
 POW_BITS = _int("POW_BITS", 4 * _int("POW_DIFFICULTY", 4, 1, 8), 1, 32)   # leading zero bits (16 = ~65k hashes)
-SESSION_TTL = _int("SESSION_TTL", 1800, 60)
+SESSION_TTL = _int("SESSION_TTL", 28800 if EDGE else 1800, 60)
 COOKIE_SECURE = _flag("COOKIE_SECURE", True)
 FAIL_OPEN = _flag("FAIL_OPEN", False)
 BIND_IP = _flag("BIND_IP", False)
@@ -185,6 +291,7 @@ NOTES_PER_OWNER = _int("NOTES_PER_OWNER", 100, 1)
 NOTES_TOTAL = _int("NOTES_TOTAL", 100000, 1)
 NOTES_PER_IP_HOUR = _int("NOTES_PER_IP_HOUR", 300, 1)
 STORE_KIND = os.getenv("STORE", "").lower()
+STORE_TIMEOUT = _int("STORE_TIMEOUT", 2, 1, 60)       # seconds a store call may take before failing closed (503)
 MAX_CHALLENGE_LEN = 256
 HEADER_TIMEOUT = _int("HEADER_TIMEOUT", 10, 1, 300)      # seconds to send a complete request head
 BODY_TIMEOUT = _int("BODY_TIMEOUT", 10, 1, 300)          # max seconds between request body chunks
@@ -192,7 +299,6 @@ CONN_PER_IP_MAX = _int("CONN_PER_IP_MAX", 32, 1)        # open connections per c
 APPEAL_BITS = 3                                           # banned IPs may re-verify with 8x harder PoW
 APPEAL_MAX = _int("APPEAL_MAX", 10, 0)                    # ... at most this many times per IP per hour
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
-APPEAL_PATHS = {"/", "/robots.txt", "/security/csrf", "/security/challenge", "/security/verify"}
 MAX_URL_BYTES = 8192                                      # path + query (common proxy default)
 MAX_HEADER_BYTES = 16384                                  # all request headers together
 
@@ -210,7 +316,17 @@ def _data_dir():
         if not stat.S_ISDIR(st.st_mode):
             sys.exit("Data dir %s is not a real directory (symlink?). Set FORTRESS_DATA_DIR." % d)
         if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-            sys.exit("Data dir %s is owned by another user. Set FORTRESS_DATA_DIR." % d)
+            # Mounted volumes are often owned by root (Kubernetes emptyDir/fsGroup, Docker volumes, NFS): keep
+            # our state in a private subfolder that we create and own, with the same checks.
+            d = os.path.join(d, "fortress-%d" % os.geteuid())
+            try:
+                os.mkdir(d, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+                sys.exit("Data dir %s is owned by another user or not a real directory. Set FORTRESS_DATA_DIR."
+                         % d)
         if st.st_mode & 0o077:
             os.chmod(d, 0o700)
     except OSError as e:
@@ -231,6 +347,19 @@ try:
                for x in os.getenv("TRUSTED_PROXIES", "").split(",") if x.strip()]
 except ValueError as e:
     sys.exit("Invalid TRUSTED_PROXIES (%s)." % e)
+# Cloudflare's published edge ranges (cloudflare.com/ips). Override with CLOUDFLARE_IPS if they change.
+_CF_DEFAULT = ("173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,"
+               "190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,"
+               "104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,"
+               "2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32")
+TRUST_CLOUDFLARE = _flag("TRUST_CLOUDFLARE", True)    # only acts when the proxy saw a Cloudflare edge
+try:
+    CLOUDFLARE = [ipaddress.ip_network(x.strip(), strict=False)
+                  for x in os.getenv("CLOUDFLARE_IPS", _CF_DEFAULT).split(",") if x.strip()]
+except ValueError as e:
+    sys.exit("Invalid CLOUDFLARE_IPS (%s)." % e)
+if FORWARD_AUTH and not TRUSTED and not _flag("TRUST_UNIX_SOCKET", False):
+    sys.exit("FORWARD_AUTH needs TRUSTED_PROXIES (your proxy's address) so only your proxy can ask Fortress.")
 _hosts_raw = os.getenv("ALLOWED_HOSTS", "").strip()
 if _hosts_raw == "*":       # explicit opt-out only; an unset variable is a deployment mistake
     ALLOWED_HOSTS = set()
@@ -258,11 +387,81 @@ if not COOKIE_SECURE and (not ALLOWED_HOSTS or not all(_is_local_host(x) for x i
     sys.exit("COOKIE_SECURE=false is for local development only: ALLOWED_HOSTS must then contain only "
              "IP addresses or localhost. Serve real domains over HTTPS with COOKIE_SECURE=true.")
 
-HONEYPOTS = {"/admin-backup.zip", "/backup.sql", "/wp-admin/setup-config.php",
-             "/actuator/env", "/server-status", "/config.json"}
+# Exact trap paths (any hit = ban). Override with HONEYPOTS=comma,list if one is a real page of your app.
+HONEYPOTS = {x.strip().lower() for x in os.getenv("HONEYPOTS", "/admin-backup.zip,/backup.sql,"
+             "/wp-admin/setup-config.php,/actuator/env,/server-status,/config.json").split(",") if x.strip()}
 HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
-PUBLIC = {"/", "/robots.txt", "/healthz", "/security/challenge", "/security/verify", "/security/csrf"}
+# The gate's own endpoints. In gateway mode they move under /.fortress/ so they can't clash with your app.
+SEC = "/.fortress" if EDGE else "/security"
+HEALTH = SEC + "/healthz" if EDGE else "/healthz"
+_OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
+PUBLIC = _OWN | {HEALTH} | (set() if EDGE else {"/", "/robots.txt"})
+# A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
+APPEAL_PATHS = _OWN | (set() if EDGE else {"/", "/robots.txt"})
 ALLOWED_METHODS = {"GET", "POST", "HEAD"}
+_ALL_GW_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+GATEWAY_METHODS = {m.strip().upper() for m in os.getenv("GATEWAY_METHODS", ",".join(sorted(_ALL_GW_METHODS))).split(",")
+                   if m.strip()}
+if not GATEWAY_METHODS <= _ALL_GW_METHODS:
+    sys.exit("GATEWAY_METHODS may only contain " + ",".join(sorted(_ALL_GW_METHODS)))
+GATEWAY_MAX_BODY = _int("GATEWAY_MAX_BODY_BYTES", 10 * 1024 * 1024, 1, 1024 * 1024 * 1024)
+GATEWAY_TIMEOUT = _int("GATEWAY_TIMEOUT", 60, 1, 3600)
+GATEWAY_SECRET = os.getenv("GATEWAY_SECRET", "")
+# Your app on a unix socket can't be reached from any network at all: nobody can go around the gate.
+UPSTREAM_SOCKET = os.getenv("UPSTREAM_UNIX_SOCKET", "").strip()
+if UPSTREAM_SOCKET and not GATEWAY:
+    sys.exit("UPSTREAM_UNIX_SOCKET needs UPSTREAM_URL too (its host is sent as the Host header, e.g. http://app).")
+# Search engines (verified by reverse + forward DNS, never by User-Agent alone) may read pages without the check.
+VERIFIED_CRAWLERS = _flag("VERIFIED_CRAWLERS", True)
+CRAWLER_DNS_MAX = _int("CRAWLER_DNS_MAX", 60, 0)          # DNS verifications per minute per process
+# Browser-driving bots: a person rarely opens more than a page a second; long sessions re-verify.
+SESSION_NAV_MAX = _int("SESSION_NAV_MAX", 60, 1)          # page loads per session per minute (gateway)
+SESSION_NAV_BUDGET = _int("SESSION_NAV_BUDGET", 500, 1)   # page loads before the session must re-verify
+ALLOW_AUTOMATION = _flag("ALLOW_AUTOMATION", False)       # true = don't refuse WebDriver/headless browsers
+# WebSockets (gateway mode): same gate as pages, plus limits on size, rate, idle time and open connections.
+WS_MAX_MESSAGE = _int("WS_MAX_MESSAGE_BYTES", 1024 * 1024, 1, 64 * 1024 * 1024)
+WS_RATE_MAX = _int("WS_RATE_MAX", 100, 1)                 # client messages per 10 seconds per connection
+WS_IDLE_TIMEOUT = _int("WS_IDLE_TIMEOUT", 300, 1)         # seconds without a message in either direction
+WS_PER_SESSION = _int("WS_PER_SESSION", 8, 1)             # open WebSockets per session (per process)
+WS_PER_IP = _int("WS_PER_IP", 32, 1)                      # open WebSockets per client address (per process)
+
+
+def _warn_public_upstream():
+    """Anyone who can reach your app directly skips every check. Warn loudly if its address is public."""
+    if not GATEWAY or UPSTREAM_SOCKET:
+        return
+    host = urlsplit(UPSTREAM_URL).hostname
+    found = []
+
+    def look():
+        try:
+            found.extend({i[4][0] for i in socket.getaddrinfo(host, None)})
+        except OSError:
+            pass
+    t = threading.Thread(target=look, daemon=True)
+    t.start()
+    t.join(3)
+    public = [x for x in found if ipaddress.ip_address(x.split("%")[0]).is_global]
+    if public:
+        log.warning("UPSTREAM_URL %s resolves to a PUBLIC address (%s). Make sure your app can't be reached from "
+                    "the internet except through Fortress (firewall, private network, or UPSTREAM_UNIX_SOCKET), "
+                    "and have it check X-Fortress-Auth.", host, ", ".join(sorted(public)))
+    elif not GATEWAY_SECRET:
+        log.info("Tip: set GATEWAY_SECRET and have your app reject requests without a matching X-Fortress-Auth.")
+
+
+_warn_public_upstream()
+if GATEWAY_SECRET and (len(GATEWAY_SECRET) < 32 or not re.fullmatch(r"[!-~]+", GATEWAY_SECRET)):
+    sys.exit("GATEWAY_SECRET must be 32+ printable ASCII characters without spaces.")
+# Paths machine clients must reach without proof-of-work (webhooks, public APIs). Exact plain prefixes only.
+_OPEN_RE = re.compile(r"/[A-Za-z0-9_~-][A-Za-z0-9_~./-]*")
+GATEWAY_OPEN_PATHS = tuple(x.strip() for x in os.getenv("GATEWAY_OPEN_PATHS", "").split(",") if x.strip())
+for _p in GATEWAY_OPEN_PATHS:
+    if not _OPEN_RE.fullmatch(_p) or "//" in _p or "/./" in _p + "/" or "/../" in _p + "/":
+        sys.exit("GATEWAY_OPEN_PATHS entries must be plain paths like /webhooks/stripe (got %r)." % _p)
+# Raw request paths that may use an open prefix: no encoding, no dot segments, no ';' or '\\' tricks,
+# so the path your app routes is exactly the path the gate checked.
+_PLAIN_PATH = re.compile(rb"/[A-Za-z0-9_~./-]*")
 NO_DUPLICATES = {"host", "content-length", "content-type", "x-csrf-token", "transfer-encoding"}
 CTRL = re.compile(r"[\x00-\x1f\x7f]")
 CL_RE = re.compile(r"[0-9]{1,12}")          # ASCII digits only (str.isdigit() accepts '²' etc.)
@@ -342,7 +541,8 @@ class MemoryStore(StoreBase):
 class RedisStore(StoreBase):
     def __init__(self, url):
         import redis.asyncio as redis  # optional dependency
-        self.r = redis.from_url(url, decode_responses=True)
+        self.r = redis.from_url(url, decode_responses=True, socket_timeout=STORE_TIMEOUT,
+                                socket_connect_timeout=STORE_TIMEOUT)
 
     async def incr(self, key, ttl, amount=1):
         async with self.r.pipeline(transaction=True) as p:
@@ -556,8 +756,8 @@ class Guarded:
         fn = getattr(self.i, name)
 
         async def call(*a, **k):
-            try:
-                return await fn(*a, **k)
+            try:        # a hung store must not hold requests (and connections) open: fail closed, fast
+                return await asyncio.wait_for(fn(*a, **k), STORE_TIMEOUT)
             except Exception as e:
                 raise StoreDown(str(e)) from e
         return call
@@ -621,6 +821,10 @@ def normalize_ip(raw):
 _warned_noxff = False
 
 def client_ip(scope):
+    return normalize_ip(client_addr(scope)) or "unknown"
+
+def client_addr(scope):
+    """The client's address as sent (not collapsed to a /64), or '' when there is none."""
     c = scope.get("client")
     peer = c[0] if c else ""
     peer_trusted = _trusted(peer) if peer else TRUST_UNIX   # unix-socket peers have no address
@@ -638,7 +842,48 @@ def client_ip(scope):
                 if normalize_ip(hop):
                     chosen = hop
                 break
-    return normalize_ip(chosen) or "unknown"
+        # A host that puts Cloudflare in front (Render does) appends Cloudflare's edge address, shared by
+        # thousands of visitors: banning it would lock them all out. When - and only when - the hop our
+        # proxy saw IS a Cloudflare edge, use the one address Cloudflare itself sets (CF-Connecting-IP;
+        # Cloudflare overwrites any client-sent copy). Never read from XFF: a Cloudflare Worker can forward
+        # any XFF it likes. A direct client can't fake a Cloudflare TCP source, so it can't reach this path.
+        if TRUST_CLOUDFLARE and chosen != peer and _in(chosen, CLOUDFLARE):
+            cf = [v.decode("latin1").strip() for k, v in scope["headers"] if k == b"cf-connecting-ip"]
+            if len(cf) == 1 and normalize_ip(cf[0]):
+                chosen = cf[0]      # may itself be a Cloudflare address: Worker traffic, bannable like any other
+        _diag(peer, hops, chosen, scope)
+    return chosen
+
+def _in(ip, nets):
+    """Is this address (or normalised IPv6 /64) inside one of `nets`?"""
+    try:
+        if "/" in ip:
+            net = ipaddress.ip_network(ip, strict=False)
+            return any(net.version == n.version and net.subnet_of(n) for n in nets)
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return any(a in n for n in nets)
+
+_diag_done = False
+
+def _diag(peer, hops, chosen, scope):
+    """Log once how client addresses arrive, so a deployment can confirm its proxy settings."""
+    global _diag_done
+    if _diag_done:
+        return
+    _diag_done = True
+    kinds = ["trusted" if _trusted(x) else "cloudflare" if _in(x, CLOUDFLARE) else "other" for x in hops[-4:]]
+    has_cf = any(k == b"cf-connecting-ip" for k, _ in scope["headers"])
+    log.warning("client-ip check: last X-Forwarded-For hops=%s cf-connecting-ip=%s chosen=%s",
+                kinds, "present" if has_cf else "absent",
+                "cloudflare-edge" if _in(chosen, CLOUDFLARE) else "visitor")
+    if _in(chosen, CLOUDFLARE):
+        log.error("client IP resolves to a Cloudflare edge: visitors share bans and limits. "
+                  "Set TRUST_CLOUDFLARE=true." if not TRUST_CLOUDFLARE else
+                  "Cloudflare hop without a usable CF-Connecting-IP header: visitors share bans and limits.")
 
 def parse_headers(scope):
     h, dup = {}, set()
@@ -817,6 +1062,358 @@ def security_headers(nonce):
         hdrs["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
     return hdrs
 
+# ---------------------------------------------------------------- verified search engines
+# User-Agent token -> host name suffixes the crawler's address must reverse-resolve to (and resolve back from).
+# googleusercontent.com is deliberately absent: any Google Cloud customer's machine resolves there.
+CRAWLERS = {
+    "googlebot": (".googlebot.com", ".google.com"), "google-inspectiontool": (".googlebot.com", ".google.com"),
+    "storebot-google": (".googlebot.com", ".google.com"), "adsbot-google": (".googlebot.com", ".google.com"),
+    "bingbot": (".search.msn.com",), "adidxbot": (".search.msn.com",), "msnbot": (".search.msn.com",),
+    "applebot": (".applebot.apple.com",), "yandexbot": (".yandex.ru", ".yandex.net", ".yandex.com"),
+    "baiduspider": (".baidu.com", ".baidu.jp"), "duckduckbot": (".duckduckgo.com",),
+}
+_crawl_cache = {}                 # (address, claimed crawler) -> (expiry, crawler name or "")
+_crawl_budget = [0, 0]            # [minute, lookups]
+_crawl_sem = None
+
+def crawler_claim(ua):
+    u = ua.lower()
+    return next((name for name in CRAWLERS if name in u), None)
+
+def _resolve_ptr(addr):
+    return socket.gethostbyaddr(addr)[0]
+
+def _resolve_fwd(name):
+    return {i[4][0] for i in socket.getaddrinfo(name, None)}
+
+async def verified_crawler(addr, ua):
+    """Name of the search engine this request really comes from, or None. Fails closed: no DNS, no bypass.
+    Lookups are cached and capped per minute, so fake 'Googlebot' floods can't turn into a DNS flood."""
+    global _crawl_sem
+    name = crawler_claim(ua)
+    if not VERIFIED_CRAWLERS or not name or not addr:
+        return None
+    try:
+        a = ipaddress.ip_address(addr)
+    except ValueError:
+        return None
+    if not a.is_global:
+        return None
+    now = time.time()
+    key = (addr, name)            # per claim: one engine's answer is never reused for another's claim
+    hit = _crawl_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1] or None
+    minute = int(now // 60)
+    if _crawl_budget[0] != minute:
+        _crawl_budget[:] = [minute, 0]
+    if _crawl_budget[1] >= CRAWLER_DNS_MAX:
+        return None
+    _crawl_budget[1] += 1
+    _crawl_sem = _crawl_sem or asyncio.Semaphore(8)
+    result = ""
+    loop = asyncio.get_running_loop()
+    try:
+        async with _crawl_sem:
+            host = (await asyncio.wait_for(loop.run_in_executor(None, _resolve_ptr, addr), 2)).lower().rstrip(".")
+            if host.endswith(CRAWLERS[name]):
+                back = await asyncio.wait_for(loop.run_in_executor(None, _resolve_fwd, host), 2)
+                if any(ipaddress.ip_address(x.split("%")[0]) == a for x in back):
+                    result = name
+    except (OSError, ValueError, asyncio.TimeoutError):
+        result = ""
+    if len(_crawl_cache) > 50000:
+        _crawl_cache.clear()
+    _crawl_cache[key] = (now + (3600 if result else 600), result)
+    return result or None
+
+# ---------------------------------------------------------------- gateway (forwarding to your app)
+class UpstreamBroke(Exception):
+    """Your app's connection failed after its response had started: the client connection is just closed."""
+
+# Never forwarded: hop-by-hop headers, and every header a client could use to lie to your app about who it is,
+# where the request came from, or which path/method it really is (path/method overrides would let a request the
+# gate checked as "GET /page" reach your app as "DELETE /admin").
+_HOP = {"connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te",
+        "trailer", "transfer-encoding", "upgrade", "expect", "host", "content-length", "http2-settings"}
+_STRIP_REQ = _HOP | {
+    "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
+    "x-forwarded-prefix", "x-forwarded-server", "x-forwarded-ssl", "x-forwarded-scheme", "front-end-https",
+    "x-real-ip", "x-client-ip", "x-cluster-client-ip", "true-client-ip", "cf-connecting-ip", "fastly-client-ip",
+    "x-original-url", "x-rewrite-url", "x-original-uri", "x-original-method", "x-http-method-override",
+    "x-http-method", "x-method-override", "x-url-scheme", "x-scheme"}
+_STRIP_RESP = {"connection", "keep-alive", "proxy-connection", "proxy-authenticate", "te", "trailer",
+               "transfer-encoding", "upgrade", "server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version",
+               "alt-svc", "date"}      # the server adds its own Date
+_COOKIE_NAMES = {"__host-zt_clearance", "zt_clearance"}
+_client = None
+
+def _upstream_client():
+    global _client
+    if _client is None:
+        import httpx
+        logging.getLogger("httpx").setLevel(logging.WARNING)    # no per-request lines (URLs can carry secrets)
+        _client = httpx.AsyncClient(
+            base_url=UPSTREAM_URL, follow_redirects=False, trust_env=False,     # ignore HTTP(S)_PROXY settings
+            transport=httpx.AsyncHTTPTransport(uds=UPSTREAM_SOCKET) if UPSTREAM_SOCKET else None,
+            timeout=httpx.Timeout(GATEWAY_TIMEOUT, connect=5.0),
+            limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
+    return _client
+
+def _strip_own_cookie(value):
+    """Your app never sees the gate's session cookie (no token leaks into its logs)."""
+    keep = [c for c in value.split(";") if c.strip() and c.split("=", 1)[0].strip().lower() not in _COOKIE_NAMES]
+    return ";".join(keep).strip()
+
+def _private_cache(value):
+    """Gated content must never be stored by a shared cache (CDN) and handed to unverified visitors."""
+    parts = [x.strip() for x in value.split(",") if x.strip()]
+    keep = [x for x in parts if x.split("=", 1)[0].strip().lower() not in ("public", "s-maxage", "private")]
+    return ", ".join(["private"] + keep)
+
+def forward_headers(scope, ctx, drop=()):
+    """Headers for your app: the client's, minus everything spoofable, plus what the gate verified."""
+    hin = scope["headers"]
+    named_hop = {t.strip().lower() for k, v in hin if k == b"connection" for t in v.decode("latin1").split(",")}
+    out, host = [], ""
+    for k, v in hin:
+        name = k.decode("latin1").lower()
+        if name == "host":
+            host = v.decode("latin1")
+        if name in _STRIP_REQ or name in named_hop or name.startswith("x-fortress-") or name in drop:
+            continue
+        if name == "cookie":
+            v = _strip_own_cookie(v.decode("latin1")).encode("latin1")
+            if not v:
+                continue
+        out.append((k, v))
+    try:
+        addr = ipaddress.ip_address(client_addr(scope))
+        addr = str(addr.ipv4_mapped or addr) if addr.version == 6 else str(addr)
+    except ValueError:
+        addr = None
+    if addr:
+        out += [(b"x-forwarded-for", addr.encode()), (b"x-real-ip", addr.encode())]
+    secure = COOKIE_SECURE or scope.get("scheme") in ("https", "wss")
+    out += [(b"x-forwarded-proto", b"https" if secure else b"http"),
+            (b"x-forwarded-host", host.encode("latin1")),
+            (b"x-fortress-verified", b"1" if ctx.get("sid") else b"0")]
+    # Always present ("none" for people): proxies that copy headers then never leave a gap a client could fill.
+    out.append((b"x-fortress-crawler", (ctx.get("crawler") or "none").encode()))
+    if GATEWAY_SECRET:
+        out.append((b"x-fortress-auth", GATEWAY_SECRET.encode()))
+    return out
+
+
+async def proxy(scope, receive, send, reject, ctx):
+    import httpx
+    hin = scope["headers"]
+    cl = next((v for k, v in hin if k == b"content-length"), None)
+    chunked = any(k == b"transfer-encoding" for k, _ in hin)
+    out = forward_headers(scope, ctx)
+
+    content = None
+    if chunked or (cl is not None and cl != b"0"):
+        if cl is not None:
+            out.append((b"content-length", cl))      # streamed with its declared length (no re-framing)
+
+        async def body():
+            while True:
+                msg = await receive()
+                if msg["type"] != "http.request":
+                    raise UpstreamBroke("client went away")
+                if msg.get("body"):
+                    yield msg["body"]
+                if not msg.get("more_body", False):
+                    return
+        content = body()
+
+    client = _upstream_client()
+    target = scope.get("raw_path") or scope["path"].encode()
+    base = client.base_url.raw_path.rstrip(b"/")         # UPSTREAM_URL may carry a path prefix
+    qs = scope.get("query_string", b"")
+    url = client.base_url.copy_with(raw_path=base + target + (b"?" + qs if qs else b""))
+    req = client.build_request(scope["method"], url, headers=out, content=content)
+    sent = {k.decode("latin1").lower() for k, _ in out}
+    for name in ("accept", "accept-encoding", "user-agent", "connection"):   # no headers the visitor didn't send
+        if name not in sent and name in req.headers:
+            del req.headers[name]
+    try:
+        resp = await client.send(req, stream=True)
+    except httpx.TimeoutException:
+        log.warning("upstream timed out: %s", UPSTREAM_URL)
+        return await reject(504, "Upstream timed out.")
+    except httpx.HTTPError as e:
+        log.error("upstream unreachable (%s): %s", type(e).__name__, UPSTREAM_URL)
+        return await reject(502, "Upstream unavailable.")
+    try:
+        headers = []
+        seen = set()
+        for k, v in resp.headers.raw:
+            name = k.decode("latin1").lower()
+            if name in _STRIP_RESP:
+                continue
+            if name == "set-cookie" and v.decode("latin1").split("=", 1)[0].strip().lower() in _COOKIE_NAMES:
+                continue
+            if name == "cache-control":
+                v = _private_cache(v.decode("latin1")).encode("latin1")
+            seen.add(name)
+            headers.append((k, v))
+        defaults = {"x-content-type-options": "nosniff", "referrer-policy": "strict-origin-when-cross-origin",
+                    "x-frame-options": "SAMEORIGIN", "cache-control": "private"}
+        if COOKIE_SECURE:
+            defaults["strict-transport-security"] = "max-age=63072000; includeSubDomains"
+        for name, v in defaults.items():
+            if name not in seen:
+                headers.append((name.encode(), v.encode()))
+        scope["state"]["proxied"] = True
+        await send({"type": "http.response.start", "status": resp.status_code, "headers": headers})
+        try:
+            if scope["method"] != "HEAD":
+                async for chunk in resp.aiter_raw():
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        except httpx.HTTPError:
+            raise UpstreamBroke("upstream failed mid-response") from None
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+    finally:
+        await resp.aclose()
+
+def _is_open(path, raw_path):
+    """True only for a plain path under one of GATEWAY_OPEN_PATHS (see _PLAIN_PATH)."""
+    return (bool(GATEWAY_OPEN_PATHS) and _PLAIN_PATH.fullmatch(raw_path) is not None
+            and not re.search(rb"(^|/)\.{1,2}(/|$)", raw_path) and b"//" not in raw_path
+            and any(path == o or path.startswith(o.rstrip("/") + "/") for o in GATEWAY_OPEN_PATHS))
+
+def foreign_ws_origin(h, ctx):
+    """Cross-site WebSocket hijacking: a browser always sends Origin; it must be one of your own names."""
+    origin = h.get("origin")
+    if origin is None or ctx.get("open"):
+        return False
+    try:
+        oh = (urlsplit(origin.strip()).hostname or "").rstrip(".")
+    except ValueError:
+        return True
+    own = ALLOWED_HOSTS or {hostname(h.get("host", "")).strip("[]")}
+    return oh not in {x.strip("[]") for x in own}
+
+_ws_open = collections.Counter()
+_WS_DROP = {"sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"}
+
+async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
+    """Relay one gated WebSocket to your app, enforcing size, rate, idle-time, session-expiry and ban limits."""
+    from websockets.asyncio.client import connect, unix_connect
+    from websockets.exceptions import WebSocketException
+    base = urlsplit(UPSTREAM_URL)
+    raw = (base.path.rstrip("/").encode() + (scope.get("raw_path") or scope["path"].encode())).decode("latin1")
+    qs = scope.get("query_string", b"").decode("latin1")
+    uri = "%s://%s%s%s" % ("wss" if base.scheme == "https" else "ws", base.netloc, raw, "?" + qs if qs else "")
+    fwd = [(k.decode("latin1"), v.decode("latin1")) for k, v in forward_headers(scope, ctx, drop=_WS_DROP)]
+    opts = dict(additional_headers=fwd, user_agent_header=None,
+                subprotocols=scope.get("subprotocols") or None, max_size=WS_MAX_MESSAGE, open_timeout=5,
+                ping_interval=20, ping_timeout=20, close_timeout=5)
+    try:
+        if UPSTREAM_SOCKET:
+            up = await unix_connect(UPSTREAM_SOCKET, uri, **opts)
+        else:
+            up = await connect(uri, proxy=None, **opts)
+    except (OSError, asyncio.TimeoutError, WebSocketException) as e:
+        log.error("upstream websocket failed (%s)", type(e).__name__)
+        return await deny(1011)
+    await send({"type": "websocket.accept", "subprotocol": up.subprotocol})
+    last = [time.time()]
+    who = "s:" + sid if sid else ip
+    reason = [1000]
+
+    async def client_to_app():
+        window, n = int(time.time() // 10), 0
+        while True:
+            m = await receive()
+            if m["type"] != "websocket.receive":
+                return
+            data = m.get("bytes") if m.get("bytes") is not None else m.get("text")
+            if data is None:
+                continue
+            size = len(data) if isinstance(data, bytes) else len(data.encode("utf-8", "surrogatepass"))
+            if size > WS_MAX_MESSAGE:
+                reason[0] = 1009
+                return
+            now = time.time()
+            if int(now // 10) != window:
+                window, n = int(now // 10), 0
+            n += 1
+            if n > WS_RATE_MAX:
+                await safe_strike(ip, 1, "websocket-flood", scope["path"], "s:" + sid if sid else None)
+                reason[0] = 1008
+                return
+            if BAN_CACHE.get(who, 0) > now or BAN_CACHE.get(ip, 0) > now:
+                reason[0] = 1008
+                return
+            last[0] = now
+            await up.send(data)
+
+    async def app_to_client():
+        async for data in up:
+            last[0] = time.time()
+            await send({"type": "websocket.send", "bytes": data} if isinstance(data, bytes)
+                       else {"type": "websocket.send", "text": data})
+        reason[0] = 1000
+
+    async def watchdog():
+        while True:
+            await asyncio.sleep(1)
+            now = time.time()
+            if now - last[0] > WS_IDLE_TIMEOUT or now >= deadline:
+                reason[0] = 1000 if now >= deadline else 1001
+                return
+
+    tasks = [asyncio.ensure_future(x()) for x in (client_to_app, app_to_client, watchdog)]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await up.close()
+        except Exception as e:      # the app's side is already gone: nothing left to close
+            log.debug("upstream websocket close: %s", type(e).__name__)
+        await deny(reason[0])
+
+GATE_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>Checking your browser</title><style nonce="__N__">body{font-family:system-ui,sans-serif;max-width:32rem;
+margin:4rem auto;padding:0 1rem;text-align:center;color:#222}</style></head><body>
+<h1>One moment…</h1><p id="st">Checking your browser before continuing.</p>
+<noscript><p>Please enable JavaScript, then reload this page.</p></noscript>
+<script nonce="__N__">
+const st=document.getElementById("st");
+const lz=b=>{let n=0;for(const x of new Uint8Array(b)){if(x===0){n+=8;continue}return n+Math.clz32(x)-24}return n};
+async function solve(c,d){const e=new TextEncoder();
+for(let n=0;;n++){if(lz(await crypto.subtle.digest("SHA-256",e.encode(c+":"+n)))>=d)return String(n);}}
+async function start(){
+const t=await fetch("__SEC__/csrf");
+if(t.ok){const j=await t.json();if(j.csrf)return;}            // returning visitor: no proof-of-work
+for(let i=0;i<3;i++){
+const c=await (await fetch("__SEC__/challenge")).json();
+const r=await fetch("__SEC__/verify",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty),env:{wd:navigator.webdriver===true,hl:/Headless/.test(navigator.userAgent)}})});
+if(r.ok)return;const j=await r.json();if(!j.retry)throw 0;}
+throw 0;}
+start().then(()=>{
+const K="fortress-loop",now=Date.now(),v=JSON.parse(sessionStorage.getItem(K)||"[]").filter(x=>now-x<20000);
+if(v.length>=3){sessionStorage.removeItem(K);st.textContent="Please allow cookies for this site, then reload.";return;}
+v.push(now);sessionStorage.setItem(K,JSON.stringify(v));
+let to=location.href;const rd=new URLSearchParams(location.search).get("rd");       // ?rd= back to the page asked for
+if(location.pathname==="__SEC__/page"&&rd){try{const u=new URL(rd,location.origin);
+if(u.origin===location.origin&&!u.pathname.startsWith("__SEC__/"))to=u.href;else to="/";}catch(e){to="/";}}
+location.replace(to);
+}).catch(()=>{st.textContent="Verification failed. Reload the page to try again.";});
+</script></body></html>""".replace("__SEC__", SEC)
+
+async def gate_page(scope, send):
+    body = GATE_PAGE.replace("__N__", scope["state"]["nonce"]).encode()
+    await HTMLResponse(body, status_code=401)(scope, None, send)
+
 # ---------------------------------------------------------------- middleware (pure ASGI)
 class SlowBody(BaseException):
     """Request body stalled for longer than BODY_TIMEOUT (slow-body / slowloris attack)."""
@@ -853,7 +1450,7 @@ class Fortress:
         if token and check_session(token, ua, ip, None):
             sid = hashlib.sha256(_b(token)).hexdigest()[:16]
         who = "s:" + sid if sid else ip
-        minting = path in ("/security/challenge", "/security/verify")   # banned IPs mint only via a harder "appeal" PoW
+        minting = path in (SEC + "/challenge", SEC + "/verify")   # banned IPs mint only via a harder "appeal" PoW
 
         async def hit(weight, reason):
             if forced:   # forced requests earn a short throttle, never a ban (so hostile pages can't ban visitors)
@@ -863,6 +1460,13 @@ class Fortress:
                 log.info("soft hit ip=%s n=%s reason=%s", ip, n, reason)
             else:
                 await S(strike(ip, weight, reason, path, who), None)
+
+        # Gateway: everything outside the gate's own endpoints is forwarded to your app.
+        upstream = ctx.get("upstream", False)
+        open_path = ctx.get("open", False)
+        nav = method in ("GET", "HEAD") and (h.get("sec-fetch-mode") == "navigate" or (
+            "sec-fetch-mode" not in h and "text/html" in h.get("accept", "")))
+        body_max = GATEWAY_MAX_BODY if upstream else MAX_BODY
 
         # 1. stateless checks (no store access)
         if ALLOWED_HOSTS and hostname(h.get("host", "")) not in ALLOWED_HOSTS:
@@ -874,28 +1478,30 @@ class Fortress:
             return 400, "Bad request."          # CL+TE together is the classic request-smuggling signal
         # Request shape is checked BEFORE any counter moves: a form/text-plain POST that a hostile page can send
         # without CORS (even from browsers with no Sec-Fetch headers) is refused here at zero cost to the visitor.
-        if method not in ALLOWED_METHODS:
+        if method not in (GATEWAY_METHODS if upstream else ALLOWED_METHODS):
             return 405, "Method not allowed."
         cl = h.get("content-length", "0")
         if not CL_RE.fullmatch(cl):
             return 400, "Bad request."
-        if int(cl) > MAX_BODY:
+        if int(cl) > body_max:
             return 413, "Payload too large."
-        if method == "POST" and h.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        if (not upstream and method == "POST"
+                and h.get("content-type", "").split(";")[0].strip().lower() != "application/json"):
             return 415, "JSON only."
-        # Every legitimate POST here is a same-origin fetch(). A cross-site/same-site POST is refused BEFORE
-        # any counter moves, so a hostile page can't exhaust the visitor's auth limiter (e.g. /security/verify).
-        if forced and method == "POST":
+        # Every legitimate state-changing request is same-origin. A cross-site/same-site one is refused BEFORE any
+        # counter moves, so a hostile page can neither forge actions (CSRF) nor exhaust the visitor's limiters.
+        # Open gateway paths (webhooks, public APIs) are meant for other origins and machine clients.
+        if forced and method not in ("GET", "HEAD") and not open_path:
             return 403, "Cross-site request refused."
         # Banned session: always refused. Banned IP without a session: only the appeal paths, so a visitor banned
         # by mistake (e.g. framed by a hostile page in an old browser) can recover by solving a harder PoW.
         if sid and BAN_CACHE.get(who, 0) > now:
             return 403, "Access denied."
-        if not sid and BAN_CACHE.get(ip, 0) > now and path not in APPEAL_PATHS:
+        if not sid and BAN_CACHE.get(ip, 0) > now and path not in APPEAL_PATHS and not (upstream and nav):
             return 403, "Access denied."
 
         # 2. ONE store round trip for everything this request needs
-        public = path in PUBLIC and path != "/healthz"
+        public = (path in PUBLIC and path != HEALTH) or open_path or (upstream and not sid)
         W = RATE_LIMIT_WINDOW
         b = int(now // W)
         if forced:                      # hostile pages burn only their own small bucket, never the visitor's
@@ -922,10 +1528,15 @@ class Fortress:
                 add("ov", ("i", "ov:%s:%d" % (ip, b), 2 * W, 1))
         # Only real verification attempts (same-origin JSON POSTs, which no other site can send) count here.
         # Challenge GETs are free to serve and can be embedded by any page, so they never touch this counter.
-        if path == "/security/verify" and method == "POST" and not forced:
+        if path == SEC + "/verify" and method == "POST" and not forced:
             add("rs", ("i", "rs:%s:%d" % (ip, int(now // 60)), 120, 1))
+        if sid and upstream and nav:    # page loads: pace (people read pages) and budget (re-verify)
+            add("nv", ("i", "nv:%s:%d" % (sid, int(now // 60)), 120, 1))
+            add("nv_prev", ("g", "nv:%s:%d" % (sid, int(now // 60) - 1)))
+            add("nb", ("i", "nb:" + sid, SESSION_TTL + 60, 1))
         if sid:                         # per-session cap on EVERY path, public pages included
             add("rt", ("i", "rt:%s:%d" % (sid, int(now // 60)), 120, 1))
+            add("rt_prev", ("g", "rt:%s:%d" % (sid, int(now // 60) - 1)))
             add("rev", ("x", "rev:" + sid))         # logged out (revoked) sessions
         vals = await S(store.multi(ops), [False if o[0] == "x" else 0 for o in ops])
         g = lambda name, d=0: vals[ix[name]] if name in ix else d
@@ -938,6 +1549,9 @@ class Fortress:
             return 403, "Access denied."
         if g("ban_ip", False) and (not sid or minting):
             cache_ban(ip)
+            if upstream and nav and not sid:
+                ctx["appeal"] = True
+                return ("challenge",)  # the verification page; its challenge will be the harder appeal one
             if path not in APPEAL_PATHS:
                 return 403, "Access denied."
             ctx["appeal"] = True        # challenge/verify will demand APPEAL_BITS more work
@@ -969,24 +1583,206 @@ class Fortress:
             await hit(3, "suspicious-pattern")
             return 400, "Bad request."
 
-        if path not in PUBLIC:
-            csrf = h.get("x-csrf-token", "") if method == "POST" else None
+        if path not in PUBLIC and not open_path:
+            # Your app's own forms can't send our CSRF header; there, forced requests are refused above instead.
+            csrf = h.get("x-csrf-token", "") if method == "POST" and not upstream else None
             if not sid or not check_session(token, ua, ip, csrf):
+                if upstream and method in ("GET", "HEAD") and crawler_claim(ua):
+                    bot = await verified_crawler(ctx.get("addr"), ua)
+                    if bot:             # a real search engine: may read pages, nothing else
+                        ctx["crawler"] = bot
+                        return None
+                if upstream:            # a first visit or an expired session is normal for a website: no strike
+                    if nav:
+                        return ("challenge",)
+                    return 401, "Clearance required."
                 await hit(1, "no-clearance")
                 return 401, "Clearance required."
             ctx["sid"] = sid
         # One solved challenge must not be shareable across a botnet: cap per session, on every path.
-        if sid and g("rt") > SESSION_RATE_MAX:
+        # Sliding window (like the per-IP limit): no double allowance around a minute boundary.
+        if sid and g("rt_prev") * (1 - (now % 60) / 60) + g("rt") > SESSION_RATE_MAX:
             await hit(1, "session-rate-limit")
             return 429, "Too many requests."
+        if sid and g("nb") > SESSION_NAV_BUDGET:   # long-running sessions (scrapers) must solve a new check
+            await S(store.set("rev:" + sid, SESSION_TTL + 60), None)
+            return ("challenge",)
+        if sid and g("nv_prev") * (1 - (now % 60) / 60) + g("nv") > SESSION_NAV_MAX:
+            await hit(1, "page-rate")
+            return 429, "Too many pages too fast. Wait a minute.", 60
         if sid:
             ctx["sid"] = sid            # verified, not revoked, not forced: public routes may rely on it too
         return None
 
+    async def forward_auth(self, scope, send, reject):
+        """Judge the request your proxy describes. 200 = let it through; anything else = your proxy refuses it.
+        nginx's auth_request only understands 2xx/401/403, so for nginx every refusal is 401 (show the check page)
+        or 403, and the real reason is in X-Fortress-Status."""
+        nginx = FORWARD_AUTH == "nginx"
+
+        async def answer(status, detail=None, headers=None, retry=None):
+            hdrs = dict(headers or {})
+            if retry:
+                hdrs["Retry-After"] = str(retry)
+            if status != 200:
+                hdrs["X-Fortress-Status"] = str(status)
+                if nginx and status not in (401, 403):
+                    status = 403
+            if status == 200 or (nginx and status in (401, 403)):
+                await PlainTextResponse("", status_code=status, headers=hdrs)(scope, None, send)
+            else:
+                await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, None, send)
+
+        peer = (scope.get("client") or ("",))[0]
+        if not (_trusted(peer) if peer else TRUST_UNIX):
+            log.error("forward-auth request from %r refused: not in TRUSTED_PROXIES", peer)
+            return await answer(403, "Forbidden.")
+        names = {"nginx": ("x-original-uri", "x-original-url", "x-original-method"),
+                 "traefik": ("x-forwarded-uri", "x-forwarded-method"), "caddy": ("x-forwarded-uri", "x-forwarded-method")}
+        mine = set(names[FORWARD_AUTH])
+        theirs = {"x-original-uri", "x-original-url", "x-original-method", "x-forwarded-uri", "x-forwarded-method"} - mine
+        seen = collections.Counter(k.decode("latin1").lower() for k, _ in scope["headers"])
+        hv = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope["headers"]}
+        # Another proxy's description, or two copies of one, can only come from a client trying to choose which
+        # request gets judged (e.g. claiming an open webhook path while really asking for /admin).
+        if any(seen[n] for n in theirs) or any(seen[n] > 1 for n in mine | {"x-forwarded-host"}):
+            log.warning("forward-auth: conflicting request description refused")
+            return await answer(400, "Bad request.")
+        if nginx:
+            method = hv.get("x-original-method", "GET")
+            uri, full = hv.get("x-original-uri"), hv.get("x-original-url")
+            host = hv.get("host", "")
+            if full is not None:
+                try:
+                    fu = urlsplit(full)
+                except ValueError:
+                    return await answer(400, "Bad request.")
+                furi = (fu.path or "/") + ("?" + fu.query if fu.query else "")
+                if uri is not None and uri != furi:
+                    return await answer(400, "Bad request.")
+                uri, host = furi, fu.netloc or host
+        else:
+            method, uri = hv.get("x-forwarded-method", ""), hv.get("x-forwarded-uri")
+            host = hv.get("x-forwarded-host") or hv.get("host", "")
+        if not uri or not uri.startswith("/") or not re.fullmatch(r"[A-Z]{1,16}", method or "") \
+                or CTRL.search(uri) or " " in uri or len(uri) > MAX_URL_BYTES:
+            return await answer(400, "Bad request.")
+        raw, _, qs = uri.partition("?")
+        drop = {"x-original-uri", "x-original-url", "x-original-method", "x-forwarded-uri", "x-forwarded-method",
+                "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-prefix", "host"}
+        view = dict(scope, method=method, path=unquote(raw), raw_path=raw.encode("latin1"),
+                    query_string=qs.encode("latin1"),
+                    headers=[(k, v) for k, v in scope["headers"] if k.decode("latin1").lower() not in drop]
+                    + [(b"host", host.encode("latin1"))])
+        ctx, ip = {"upstream": True}, "unknown"
+        try:
+            ctx["addr"] = client_addr(view)
+            ip = client_ip(view)
+            h, dup = parse_headers(view)
+            h["x-query"] = qs
+            ctx["open"] = _is_open(view["path"], view["raw_path"])
+            if view["path"].startswith(SEC + "/"):
+                verdict = (400, "Bad request.")        # the gate's own paths are never "your app"
+            else:
+                verdict = await self.gate(ip, view["path"], method, h, dup, ctx)
+            # Traefik drops Upgrade from the auth request (hop-by-hop), but Sec-WebSocket-Key still marks a handshake
+            ws = h.get("upgrade", "").lower() == "websocket" or "sec-websocket-key" in h
+            if not verdict and ws and foreign_ws_origin(h, ctx):
+                verdict = (403, "Cross-site WebSocket refused.")
+        except StoreDown:
+            verdict = (503, "Service unavailable.")
+        except Exception:
+            log.exception("gate error (forward-auth)")
+            verdict = (400, "Bad request.")
+        if verdict and verdict[0] == "challenge":
+            if nginx:
+                return await answer(401)
+            body = GATE_PAGE.replace("__N__", scope["state"]["nonce"])
+            return await HTMLResponse(body, status_code=401)(scope, None, send)
+        if verdict:
+            return await answer(*verdict)
+        out = {"X-Fortress-Verified": "1" if ctx.get("sid") else "0"}
+        out["X-Fortress-Crawler"] = ctx.get("crawler") or "none"   # always set: no gap for the proxy to fill
+        if GATEWAY_SECRET:
+            out["X-Fortress-Auth"] = GATEWAY_SECRET
+        return await answer(200, headers=out)
+
+    async def forward_auth_ws(self, scope, receive, send):
+        if (await receive())["type"] != "websocket.connect":
+            return
+        if "websocket.http.response" not in scope.get("extensions", {}):
+            return await send({"type": "websocket.close", "code": 1008})     # refusal: the proxy denies
+        scope = dict(scope, type="http", method="GET")
+        scope.setdefault("state", {})["nonce"] = secrets.token_urlsafe(16)
+
+        async def as_denial(msg):           # an HTTP answer instead of accepting the WebSocket
+            if msg["type"] == "http.response.start":
+                await send(dict(msg, type="websocket.http.response.start"))
+            elif msg["type"] == "http.response.body":
+                await send(dict(msg, type="websocket.http.response.body"))
+
+        async def reject(status, detail, retry=None):
+            await JSONResponse({"detail": detail}, status_code=status)(scope, None, as_denial)
+        await self.forward_auth(scope, as_denial, reject)
+
+    async def websocket(self, scope, receive, send):
+        async def deny(code=1008):
+            try:
+                await send({"type": "websocket.close", "code": code})
+            except Exception as e:  # the client already disconnected
+                log.debug("websocket close: %s", type(e).__name__)
+        if (await receive())["type"] != "websocket.connect":
+            return
+        raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
+        if not raw_path.startswith(b"/") or scope["path"].startswith(SEC + "/"):
+            return await deny()
+        ctx, ip = {"upstream": True}, "unknown"
+        try:
+            ctx["addr"] = client_addr(scope)
+            ip = client_ip(scope)
+            h, dup = parse_headers(scope)
+            h["x-query"] = scope.get("query_string", b"").decode("latin1")
+            ctx["open"] = _is_open(scope["path"], raw_path)
+            verdict = await self.gate(ip, scope["path"], "GET", h, dup, ctx)
+        except StoreDown:
+            verdict = (503, "Service unavailable.")
+        except Exception:
+            log.exception("gate error (websocket)")
+            verdict = (400, "Bad request.")
+        if verdict or ctx.get("crawler"):
+            return await deny()
+        if foreign_ws_origin(h, ctx):
+            log.info("websocket from foreign origin refused ip=%s", ip)
+            return await deny()
+        sid = ctx.get("sid")
+        keys = ["ip:" + ip] + (["s:" + sid] if sid else [])
+        if _ws_open["ip:" + ip] >= WS_PER_IP or (sid and _ws_open["s:" + sid] >= WS_PER_SESSION):
+            return await deny(1013)
+        deadline = time.time() + SESSION_TTL
+        if sid:
+            try:
+                deadline = int((cookie_value(h.get("cookie", ""), COOKIE_NAME) or "0").split(".", 1)[0])
+            except ValueError:
+                return await deny()
+        for k in keys:
+            _ws_open[k] += 1
+        try:
+            await ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny)
+        finally:
+            for k in keys:
+                _ws_open[k] -= 1
+                if _ws_open[k] <= 0:
+                    del _ws_open[k]
+
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
-        if kind == "websocket":             # nothing here uses websockets: never bypass the gate
-            await send({"type": "websocket.close", "code": 1008})
+        if kind == "websocket":
+            if GATEWAY:                     # forwarded to your app through the same gate as pages
+                return await self.websocket(scope, receive, send)
+            if FORWARD_AUTH and scope["path"] == SEC + "/auth":
+                # Some proxies (Caddy) ask about a WebSocket with the Upgrade headers still on: answer over HTTP.
+                return await self.forward_auth_ws(scope, receive, send)
+            await send({"type": "websocket.close", "code": 1008})   # the built-in app has none: never bypass
             return
         if kind != "http":                  # lifespan
             return await self.app(scope, receive, send)
@@ -999,9 +1795,10 @@ class Fortress:
             nonlocal started
             if msg["type"] == "http.response.start":
                 started = True
-                headers = MutableHeaders(scope=msg)
-                for k, v in security_headers(nonce).items():
-                    headers[k] = v
+                if not scope["state"].get("proxied"):   # your app's responses keep their own policy (see proxy)
+                    headers = MutableHeaders(scope=msg)
+                    for k, v in security_headers(nonce).items():
+                        headers[k] = v
             await send(msg)
 
         async def reject(status, detail, retry=None):
@@ -1022,9 +1819,22 @@ class Fortress:
             return await reject(414, "URI too long.")
         if sum(len(k) + len(v) + 4 for k, v in scope["headers"]) > MAX_HEADER_BYTES:
             return await reject(431, "Request headers too large.")
+        raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
+        if not raw_path.startswith(b"/"):       # absolute-form or '*' targets: never routed or forwarded
+            return await reject(400, "Bad request.")
+        if FORWARD_AUTH:
+            if scope["path"] == SEC + "/auth":
+                return await self.forward_auth(scope, send_w, reject)
+            if not scope["path"].startswith(SEC + "/"):
+                return await reject(404, "Not found.")     # your proxy serves your app; Fortress only judges
         ctx = {}
+        if GATEWAY:
+            p = scope["path"]
+            ctx["upstream"] = not p.startswith(SEC + "/")
+            ctx["open"] = ctx["upstream"] and _is_open(p, raw_path)
         ip = "unknown"
         try:      # identity + header parsing inside the guard too: a parsing bug must never skip the gate
+            ctx["addr"] = client_addr(scope)
             ip = client_ip(scope)
             h, dup = parse_headers(scope)
             h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
@@ -1035,6 +1845,8 @@ class Fortress:
         except Exception:                   # a bug or malformed input must NEVER skip the gate
             log.exception("gate error")
             verdict = (400, "Bad request.")
+        if verdict and verdict[0] == "challenge":
+            return await gate_page(scope, send_w)
         if verdict:
             return await reject(*verdict)
         scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
@@ -1053,7 +1865,7 @@ class Fortress:
                 raise SlowBody from None
             if msg["type"] == "http.request":
                 total += len(msg.get("body", b""))
-                if total > MAX_BODY:
+                if total > (GATEWAY_MAX_BODY if ctx.get("upstream") else MAX_BODY):
                     raise TooLarge
                 body_done = not msg.get("more_body", False)
             else:
@@ -1061,7 +1873,12 @@ class Fortress:
             return msg
 
         try:
-            await self.app(scope, limited_receive, send_w)
+            if ctx.get("upstream"):
+                await proxy(scope, limited_receive, send_w, reject, ctx)
+            else:
+                await self.app(scope, limited_receive, send_w)
+        except UpstreamBroke:
+            log.warning("upstream connection failed mid-response")
         except TooLarge:
             if not started:
                 await reject(413, "Payload too large.")
@@ -1095,7 +1912,8 @@ except ImportError:          # running under another server: the class is simply
     _H11Protocol = None
 
 # GuardedH11Protocol hooks into uvicorn internals; refuse to pretend it works if they changed.
-_GUARD_HOOKS = ("connection_made", "handle_events", "on_response_complete", "connection_lost")
+_GUARD_HOOKS = ("connection_made", "handle_events", "on_response_complete", "connection_lost",
+                "handle_websocket_upgrade")
 if _H11Protocol is not None and not all(callable(getattr(_H11Protocol, n, None)) for n in _GUARD_HOOKS):
     log.error("This uvicorn version is incompatible with GuardedH11Protocol: slowloris protection is OFF. "
               "Install the versions pinned in requirements.txt.")
@@ -1183,6 +2001,24 @@ if _H11Protocol is not None:
                 self._arm_header_timer()              # the NEXT keep-alive request is timed too
             super().on_response_complete()
 
+        def _release(self):
+            self._waiting.pop(self, None)
+            if getattr(self, "_hdr", None):
+                self._hdr.cancel()
+            if getattr(self, "_counted", False):
+                self._per_ip[self._ip] -= 1
+                if self._per_ip[self._ip] <= 0:
+                    del self._per_ip[self._ip]
+                self._counted = False
+
+        def handle_websocket_upgrade(self, event):
+            # The socket now belongs to the WebSocket protocol: this object never sees connection_lost, so release
+            # its header timer (it would kill the WebSocket) and its per-IP slot (it would leak) right here.
+            # Open WebSockets are capped per session and per IP by the gateway instead (WS_PER_SESSION / WS_PER_IP).
+            if getattr(self, "_guard", False):
+                self._release()
+            super().handle_websocket_upgrade(event)
+
         def connection_lost(self, exc):
             self._waiting.pop(self, None)
             if getattr(self, "_hdr", None):
@@ -1200,7 +2036,14 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=
 app.add_middleware(Fortress)
 
 # ---------------------------------------------------------------- routes
-@app.get("/healthz")
+@app.get(SEC + "/page", response_class=HTMLResponse, include_in_schema=False)
+async def check_page(request: Request):
+    """The browser-check page, for proxies that show it via an internal redirect (nginx error_page 401)."""
+    if not EDGE:
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    return HTMLResponse(GATE_PAGE.replace("__N__", request.scope["state"]["nonce"]), status_code=401)
+
+@app.get(HEALTH)
 async def healthz():
     return {"ok": True}
 
@@ -1208,7 +2051,7 @@ async def healthz():
 async def robots():
     return "User-agent: *\nDisallow: /\n"
 
-@app.get("/security/challenge")
+@app.get(SEC + "/challenge")
 async def challenge(request: Request):
     ua = request.headers.get("user-agent", "")
     ts, rnd, d = int(time.time()), secrets.token_hex(8), POW_BITS
@@ -1222,10 +2065,10 @@ async def challenge(request: Request):
         d += APPEAL_BITS
     return {"challenge": "%d.%s.%d.%s" % (ts, rnd, d, _h("ch", ts, rnd, d, _ua_hash(ua))), "difficulty": d}
 
-@app.post("/security/verify")
+@app.post(SEC + "/verify")
 async def verify(request: Request):
     ip, ua = client_ip(request.scope), request.headers.get("user-agent", "")
-    ch, ok = "", False
+    ch, ok, data = "", False, None
     try:
         data = await read_json(request)
         ch, nonce = data["challenge"], data["nonce"]
@@ -1243,8 +2086,15 @@ async def verify(request: Request):
     except Exception:
         ok = False
     if not ok:
-        await safe_strike(ip, 2, "bad-challenge", "/security/verify")
+        await safe_strike(ip, 2, "bad-challenge", SEC + "/verify")
         return JSONResponse({"detail": "Verification failed."}, status_code=403)
+    # Browsers driven by automation tools announce it (WebDriver flag, headless build). Stealth tools can hide
+    # this, so it only stops off-the-shelf bots; pacing, budgets and bans handle the rest.
+    env = data.get("env") if isinstance(data, dict) else None
+    if not ALLOW_AUTOMATION and ("headless" in ua.lower() or (
+            isinstance(env, dict) and any(env.get(k) is True for k in ("wd", "hl")))):
+        log.info("automated browser refused ip=%s", ip)
+        return JSONResponse({"detail": "Automated browsers are not allowed."}, status_code=403)
     appeal = request.scope["state"].get("appeal")
     if d < POW_BITS + (APPEAL_BITS if appeal else 0):
         # Honest work, but this IP was banned after the challenge was issued: ask for the harder one, no strike.
@@ -1261,7 +2111,7 @@ async def verify(request: Request):
         log.error("verify refused: security store unavailable")
         return JSONResponse({"detail": "Service unavailable."}, status_code=503)
     if not fresh:
-        await safe_strike(ip, 2, "replayed-challenge", "/security/verify")
+        await safe_strike(ip, 2, "replayed-challenge", SEC + "/verify")
         return JSONResponse({"detail": "Verification failed."}, status_code=403)
     try:
         await store.incr("gm:%d" % (int(time.time()) // 60), 120)   # count solved, issued sessions only
@@ -1275,7 +2125,7 @@ async def verify(request: Request):
                     secure=COOKIE_SECURE, samesite="strict", path="/")
     return resp
 
-@app.post("/security/logout")
+@app.post(SEC + "/logout")
 async def logout(request: Request):
     """Revoke this session server-side until it would have expired, and clear the cookie.
     Not public: the gate requires a valid session AND the CSRF header, so other sites can't log users out."""
@@ -1293,7 +2143,7 @@ async def logout(request: Request):
     resp.delete_cookie(COOKIE_NAME, path="/", secure=COOKIE_SECURE, httponly=True, samesite="strict")
     return resp
 
-@app.get("/security/csrf")
+@app.get(SEC + "/csrf")
 async def csrf_refresh(request: Request):
     """Returning visitors (valid cookie) get their CSRF token back WITHOUT redoing proof-of-work.
     Public on purpose: no cookie is a normal first visit, not an offence. Same-origin read only
@@ -1376,7 +2226,7 @@ if(t.ok){const j=await t.json();if(j.csrf){csrf=j.csrf;return;}}   // returning 
 for(let i=0;i<3;i++){                       // retry if the server asks for a harder challenge
 const c=await (await fetch("/security/challenge")).json();
 const r=await fetch("/security/verify",{method:"POST",headers:{"Content-Type":"application/json"},
-body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty)})});
+body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty),env:{wd:navigator.webdriver===true,hl:/Headless/.test(navigator.userAgent)}})});
 const j=await r.json();if(r.ok){csrf=j.csrf;return;}if(!j.retry)throw 0;}
 throw 0;}
 start().then(()=>{$("st").textContent="Verified.";$("ap").hidden=false;}).catch(()=>{$("st").textContent="Verification failed.";});
@@ -1387,6 +2237,8 @@ headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},
 body:JSON.stringify({q:$("q").value,hp_confirm:$("hp").value})});
 $("out").textContent=r.ok?(await r.json()).echo:"Error "+r.status;};
 </script></body></html>"""
+
+PAGE = PAGE.replace('"/security/', '"%s/' % SEC)
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):

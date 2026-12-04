@@ -1,6 +1,7 @@
 # fortres
 
-A hardened FastAPI web app: proof-of-work browser verification, signed sessions with CSRF protection,
+A security gateway you can put in front of **any** website or API, whatever language it is written in, plus a
+hardened FastAPI example app. It is also a hardened FastAPI web app: proof-of-work browser verification, signed sessions with CSRF protection,
 rate limiting, temporary bans, honeypots, strict security headers, and a small notes API as an
 example of a safe data layer. See the header of `fortress_app.py` for every security fix and the
 known limits.
@@ -18,7 +19,7 @@ export ALLOWED_HOSTS=example.com          # your real hostname(s), comma-separat
 export TRUSTED_PROXIES=10.0.0.0/8        # only if behind a reverse proxy / CDN
 
 uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port 8000 \
-    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200
+    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200 --ws-max-size 1048576
 ```
 
 `--http fortress_app:GuardedH11Protocol` matters: it closes connections that don't send a complete request
@@ -35,6 +36,136 @@ COOKIE_SECURE=false ALLOWED_HOSTS=127.0.0.1 SERVER_SECRET=$(python -c "import se
     uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --port 8000
 ```
 
+## Protect any website (gateway mode)
+
+Set `UPSTREAM_URL` to your existing app and run Fortress in front of it. Your app needs no code changes.
+
+```bash
+export SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
+export ALLOWED_HOSTS=example.com,www.example.com
+export UPSTREAM_URL=http://127.0.0.1:3000          # where your app listens (Node, PHP, Java, Go, WordPress...)
+export GATEWAY_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")   # optional, recommended
+uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port 8000 \
+    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200 --ws-max-size 1048576
+```
+
+What happens:
+
+- A visitor without a session sees "Checking your browser" for about a second, then your page. Returning
+  visitors go straight through. Scanners, scripts and bots that can't run the check never reach your app.
+- Every request is checked first: bans, rate limits, honeypots, request smuggling, oversized or slow
+  requests, attack patterns, Host spoofing, cross-site form posts (CSRF).
+- Your app receives the real visitor address in `X-Forwarded-For`/`X-Real-IP` (fakes are removed),
+  `X-Fortress-Verified: 1`, and, if you set `GATEWAY_SECRET`, `X-Fortress-Auth: <secret>`.
+
+**Important:** your app must be reachable *only* through Fortress. Bind it to `127.0.0.1` or a private
+network, or firewall it; then optionally reject requests whose `X-Fortress-Auth` header is not your secret.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `UPSTREAM_URL` | — | Turns on gateway mode: the app to protect, e.g. `http://app:3000` |
+| `GATEWAY_SECRET` | none | 32+ characters sent to your app as `X-Fortress-Auth` |
+| `GATEWAY_OPEN_PATHS` | none | Comma-separated paths that skip the browser check (webhooks, public APIs), e.g. `/webhooks/stripe,/api/public/`. All other checks still apply |
+| `GATEWAY_METHODS` | all common | Allowed methods (`GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS`) |
+| `GATEWAY_MAX_BODY_BYTES` | `10485760` | Largest upload (10 MB) |
+| `GATEWAY_TIMEOUT` | `60` | Seconds to wait for your app |
+| `HONEYPOTS` | built-in list | Trap paths that ban on sight; override if one is a real page of yours |
+| `UPSTREAM_UNIX_SOCKET` | none | Reach your app through a socket file instead of the network (cannot be bypassed) |
+| `VERIFIED_CRAWLERS` | `true` | Let DNS-verified search engines read pages without the check |
+| `SESSION_NAV_MAX` / `SESSION_NAV_BUDGET` | `60` / `500` | Page loads per session per minute / before re-checking |
+| `ALLOW_AUTOMATION` | `false` | `true` lets WebDriver/headless browsers get sessions (e.g. for your own tests) |
+| `WS_MAX_MESSAGE_BYTES` / `WS_RATE_MAX` / `WS_IDLE_TIMEOUT` | `1048576` / `100` / `300` | WebSocket message size, messages per 10 s, idle seconds |
+| `WS_PER_SESSION` / `WS_PER_IP` | `8` / `32` | Open WebSockets per session / per address (per worker) |
+
+The gate's own endpoints live under `/.fortress/` (health check: `/.fortress/healthz`).
+
+**WebSockets** work like pages: they need a verified session (or an open path), the page's Origin must be one
+of your names (stops cross-site WebSocket hijacking), and each connection is limited in message size, message
+rate and idle time, and closed when its session expires or is banned.
+
+**Search engines** (Google, Bing, Apple, Yandex, Baidu, DuckDuckGo) can read your pages without the check, so
+your site still appears in search results. They are verified by reverse and forward DNS, never by
+User-Agent, so a bot that only *claims* to be Googlebot gets the normal check. Verified crawlers may only
+`GET`/`HEAD`; your app sees `X-Fortress-Crawler: googlebot` (`none` for people). Set `VERIFIED_CRAWLERS=false` to turn this off.
+
+**Browser-driving bots and AI agents:** browsers that announce automation (WebDriver, headless) are refused a
+session; page loads per session are paced (`SESSION_NAV_MAX`, a person rarely opens more than a page a second);
+and every `SESSION_NAV_BUDGET` pages the visitor must pass the check again. Agents that hide their automation
+still pay the proof-of-work, are slowed to human speed, and are banned the moment they trip a trap.
+
+### Make sure nobody can go around Fortress
+
+Anyone who can reach your app directly skips every check. Use one of these, strongest first:
+
+1. **Unix socket (best):** run your app on a socket file and set `UPSTREAM_UNIX_SOCKET=/run/app.sock` (keep
+   `UPSTREAM_URL=http://your-host-name` for the Host header). No network can reach a socket file.
+2. **Private network:** no published port for your app (see `docker-compose.example.yml`), or bind it to
+   `127.0.0.1`. Fortress warns at startup if `UPSTREAM_URL` resolves to a public address.
+3. **Shared secret:** set `GATEWAY_SECRET` and make your app refuse requests without it:
+
+```js
+// Node / Express
+app.use((req, res, next) => req.get("x-fortress-auth") === process.env.GATEWAY_SECRET ? next() : res.sendStatus(403));
+```
+```python
+# Flask
+@app.before_request
+def only_through_fortress():
+    if not hmac.compare_digest(request.headers.get("X-Fortress-Auth", ""), os.environ["GATEWAY_SECRET"]):
+        abort(403)
+```
+```php
+// PHP (top of index.php)
+if (!hash_equals(getenv('GATEWAY_SECRET'), $_SERVER['HTTP_X_FORTRESS_AUTH'] ?? '')) { http_response_code(403); exit; }
+```
+```nginx
+# nginx in front of your app
+if ($http_x_fortress_auth != "your-gateway-secret") { return 403; }
+```
+
+## Plug into the proxy you already have (nginx, Traefik, Caddy, Kubernetes)
+
+If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it asks Fortress about every request
+("forward auth") and only passes the ones Fortress allows. Your routing, TLS and app stay as they are.
+
+1. Run Fortress next to your proxy (not reachable from the internet):
+   ```bash
+   FORWARD_AUTH=nginx            # or traefik / caddy (Kubernetes ingress-nginx: nginx)
+   TRUSTED_PROXIES=127.0.0.1     # the address your proxy connects from (required)
+   ALLOWED_HOSTS=example.com SERVER_SECRET=... GATEWAY_SECRET=...   # as usual
+   uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 127.0.0.1 --port 8000 --no-proxy-headers --no-server-header
+   ```
+2. Use the matching ready-made config and change the names and addresses in it:
+
+| Your proxy | Config | Tested here |
+|---|---|---|
+| nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (19 attacks + browser test) |
+| Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
+| Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (19 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
+| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
+
+The configs also remove headers a client could use to fool your app, pass WebSockets, and show the
+"Checking your browser" page to new visitors. Your app receives `X-Fortress-Verified`, `X-Fortress-Crawler`
+(`none` for people) and, with `GATEWAY_SECRET`, `X-Fortress-Auth`.
+
+In this mode your proxy carries the traffic, so its own limits apply to upload size and slow clients (the
+example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
+CSRF, page pacing, search engines, automation, Host checks and attack patterns.
+
+## Docker
+
+```bash
+docker build -t fortres .
+docker run -d -p 8000:8000 \
+  -e SERVER_SECRET=<32+ random chars> -e ALLOWED_HOSTS=example.com \
+  -e UPSTREAM_URL=http://your-app:3000 -v fortress-data:/data fortres
+```
+
+The image runs as an unprivileged user and keeps its state in `/data`. Put HTTPS in front of it (your load
+balancer, Caddy, nginx or Cloudflare) and set `TRUSTED_PROXIES` to that proxy's address range.
+`docker-compose.example.yml` shows Fortress in front of an app that has no public port.
+Without `UPSTREAM_URL` the container runs the built-in example app.
+
 ## Deploy on Render
 
 This repository includes a `render.yaml` Blueprint.
@@ -48,6 +179,9 @@ This repository includes a `render.yaml` Blueprint.
 Notes: the free plan sleeps when idle (first visit takes ~30–60 s) and its disk is temporary, so saved
 notes are lost on restart or redeploy. For permanent notes, use a paid plan with a persistent disk and
 set `FORTRESS_DATA_DIR` to its mount path. Every push to `main` redeploys automatically.
+
+After a deploy, open **Logs** and look for the line `client-ip check: ... chosen=visitor`. That confirms each
+visitor gets their own bans and limits. If it says `chosen=cloudflare-edge`, tell whoever maintains this app.
 
 ## Accounts, logout and bans
 
@@ -73,13 +207,15 @@ set `FORTRESS_DATA_DIR` to its mount path. Every push to `main` redeploys automa
 | `COOKIE_SECURE` | `true` | `false` only for plain-HTTP development |
 | `FAIL_OPEN` | `false` | Keep serving if the store (Redis) is down |
 | `FORTRESS_DATA_DIR` | `~/.local/share/fortress` | Owner-only folder for SQLite files |
-| `SESSION_TTL` | `1800` | Session lifetime (seconds) |
 | `POW_BITS` | `16` | Proof-of-work difficulty (leading zero bits) |
 | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW` | `60` / `10` | Requests per window per IP |
 | `HEADER_TIMEOUT` / `BODY_TIMEOUT` | `10` / `10` | Seconds allowed for request headers / between body chunks |
 | `CONN_PER_IP_MAX` | `32` | Open connections per client IP (trusted proxies exempt) |
 | `APPEAL_MAX` | `10` | Re-verifications per banned IP per hour |
+| `TRUST_CLOUDFLARE` | `true` | Tell visitors apart when Cloudflare sits in front of your proxy (Render does); safe to leave on |
+| `SESSION_TTL` / `SESSION_RATE_MAX` | `1800` / `120` (gateway: `28800` / `1200`) | Session lifetime (s) / requests per session per minute |
 | `STORE` | `sqlite` | `sqlite` (default, any number of workers on one machine), `redis`, or `memory` (one worker) |
+| `STORE_TIMEOUT` | `2` | Seconds a store call (e.g. Redis) may take; a hung store answers 503 instead of holding requests |
 
 The full list is in the docstring at the top of `fortress_app.py`.
 
@@ -106,13 +242,19 @@ if the internals it needs are missing).
 
 ### Attack harness
 
-`attacks/run_attacks.py` starts the real server and runs 175+ attacks against it over HTTP and raw
+`attacks/run_attacks.py` starts the real server and runs 400+ attacks against it over HTTP and raw
 sockets (session forgery, CSRF, proof-of-work bypass, replay races, ban evasion, request smuggling,
-slowloris, injection, header policy, overload). Each attack passes when the app defends correctly.
+slowloris, injection, header policy, overload, proxy/Cloudflare address spoofing, gateway mode, WebSockets, bots,
+and plug-in mode through real nginx, Caddy and Traefik, an ingress-nginx emulation and Traefik-shaped requests). Each attack passes
+when the app defends correctly.
 
 ```bash
-python attacks/run_attacks.py            # memory + sqlite stores (~10 minutes)
+python attacks/run_attacks.py            # memory + sqlite stores
+REDIS_URL=redis://127.0.0.1:6379/15 python attacks/run_attacks.py redis   # also: several copies sharing Redis
+PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # only some phases
 ```
+The Redis run empties the given Redis database before each test server: use a spare one. Each proxy phase
+runs only if that proxy is installed (`TRAEFIK_BIN` can point at a Traefik binary).
 
 ## Disclaimer
 

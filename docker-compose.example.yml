@@ -1,0 +1,32 @@
+# Example: Fortress in front of an existing app. Copy to docker-compose.yml and edit.
+#   SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") \
+#   GATEWAY_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") docker compose up -d
+# Only Fortress publishes a port. Your app has NO "ports:" entry, so the internet can't reach it directly.
+# Put HTTPS in front of port 8000 (your load balancer, Caddy, nginx or Cloudflare).
+services:
+  fortress:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      SERVER_SECRET: ${SERVER_SECRET:?set SERVER_SECRET}          # 32+ random characters
+      ALLOWED_HOSTS: example.com,www.example.com                    # your real domain names
+      UPSTREAM_URL: http://app:80                                   # your app, inside the private network
+      GATEWAY_SECRET: ${GATEWAY_SECRET:-}                           # optional: app can check X-Fortress-Auth
+      # TRUSTED_PROXIES: 10.0.0.0/8                                 # address range of your HTTPS proxy, if any
+      # GATEWAY_OPEN_PATHS: /webhooks/stripe,/api/public/           # machine clients that can't solve a check
+    volumes:
+      - fortress-data:/data
+    restart: unless-stopped
+    depends_on:
+      - app
+
+  app:
+    image: nginxdemos/hello      # replace with your app's image; keep it WITHOUT a "ports:" entry
+    expose:
+      - "80"
+    restart: unless-stopped
+    # If you replace the image above, set UPSTREAM_URL to its internal port (e.g. http://app:3000).
+
+volumes:
+  fortress-data:

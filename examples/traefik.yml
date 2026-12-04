@@ -1,0 +1,54 @@
+# Fortress in plug-in (forward-auth) mode behind Traefik v3 (dynamic configuration, file provider).
+# Start Fortress with FORWARD_AUTH=traefik and TRUSTED_PROXIES=<Traefik's address range>.
+# Edit example.com, the Fortress URL and your app's URL. (Docker/Kubernetes labels: same fields.)
+#
+# Traefik directly on the internet: nothing else to set.
+# Traefik behind a load balancer or CDN: in Traefik's static configuration set
+#   entryPoints.<name>.forwardedHeaders.trustedIPs to the load balancer's addresses (never insecure: true),
+# and add those addresses to Fortress's TRUSTED_PROXIES. Otherwise every visitor looks like the load balancer.
+http:
+  middlewares:
+    fortress-clean:              # drop client-sent copies of headers your app trusts
+      headers:
+        customRequestHeaders:
+          X-Fortress-Verified: ""
+          X-Fortress-Crawler: ""
+          X-Fortress-Auth: ""
+          X-Forwarded-Uri: ""        # Traefik rebuilds these three from the real request for Fortress
+          X-Forwarded-Method: ""
+          X-Forwarded-Host: ""
+          X-Original-URL: ""
+          X-Original-URI: ""
+          X-Rewrite-URL: ""
+          X-HTTP-Method-Override: ""
+          X-Method-Override: ""
+          Forwarded: ""
+    fortress:
+      forwardAuth:
+        address: "http://127.0.0.1:8000/.fortress/auth"
+        # true = pass the visitor's address chain that Traefik's entry point accepted (it deletes chains from
+        # untrusted senders); the request description itself can't be spoofed because fortress-clean removed it.
+        trustForwardHeader: true
+        authResponseHeaders:
+          - X-Fortress-Verified
+          - X-Fortress-Crawler
+          - X-Fortress-Auth
+    fortress-limits:             # largest upload (10 MB), like the nginx and Caddy examples
+      buffering:
+        maxRequestBodyBytes: 10485760
+  routers:
+    fortress-check:              # the browser check itself (never the decision endpoint)
+      rule: "Host(`example.com`) && PathPrefix(`/.fortress/`) && !Path(`/.fortress/auth`)"
+      service: fortress
+      priority: 1000
+    app:
+      rule: "Host(`example.com`)"
+      middlewares: [fortress-limits, fortress-clean, fortress]
+      service: app
+  services:
+    fortress:
+      loadBalancer:
+        servers: [{url: "http://127.0.0.1:8000"}]
+    app:
+      loadBalancer:
+        servers: [{url: "http://127.0.0.1:3000"}]
