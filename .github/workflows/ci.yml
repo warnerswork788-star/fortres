@@ -201,7 +201,16 @@ jobs:
           # Istio's gateway is a NodePort Service; the other controllers bind the node's ports directly.
           if [ "$CONTROLLER" = istio ] || [ "$CONTROLLER" = envoy-gateway ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
           else sed -i 's/HTTP_PORT/80/; s/HTTPS_PORT/443/' kind.yaml; fi
-          kind create cluster --config kind.yaml --wait 120s
+          # kind needs the runner's ports 80 and 443. If something already holds one, name it in the log, then
+          # retry once after a pause (a runner has failed here with "address already in use").
+          busy() { sudo ss -Hltnp '( sport = :80 or sport = :443 )'; }
+          if [ -n "$(busy)" ]; then echo "::warning::ports 80/443 already in use:"; busy; fi
+          if ! kind create cluster --config kind.yaml --wait 120s; then
+            echo "kind failed; listening on 80/443:"; busy; docker ps -a
+            kind delete cluster || true
+            sleep 20
+            kind create cluster --config kind.yaml --wait 120s
+          fi
           kind load docker-image fortres:ci echo:ci
           if [ "$CONTROLLER" = istio ]; then
             for c in base istiod gateway; do
