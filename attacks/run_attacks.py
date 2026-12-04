@@ -2866,6 +2866,19 @@ def _():
     r = d.get("/p/" + m)
     expect(not reached(m), "logged-out session still worked on copy B: %s" % r.status_code)
 
+@replica_attack("R08 an admin block or unban on one copy applies on every copy within seconds")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    expect(adm("block", {"cidr": ip}, server=S).status_code == 200, "block failed on copy A")
+    time.sleep(6)                                          # ACL_REFRESH
+    m = tag()
+    expect(on(B, c).get("/p/" + m).status_code == 403 and not reached(m), "copy B ignored the block")
+    adm("remove", {"list": "block", "cidr": ip}, server=S)
+    time.sleep(6)
+    expect(on(B, c).get("/p/" + m).status_code == 200, "copy B kept blocking after removal")
+
 @replica_attack("R06 Redis down: every copy fails closed (nothing reaches the app)")
 def _():
     c = client()
@@ -3128,6 +3141,104 @@ def _():
         S = keep
 
 
+ADMIN = []             # admin API and allow/block lists (gateway mode)
+ADMIN_TOKEN = "admin-token-" + "a" * 32
+
+def admin_attack(name):
+    def deco(fn):
+        ADMIN.append((name, fn))
+        return fn
+    return deco
+
+def adm(action, data=None, token=ADMIN_TOKEN, ip="10.1.2.3", server=None):
+    url = "http://127.0.0.1:%d/.fortress/admin/%s" % ((server or S).port, action)
+    h = {"x-forwarded-for": ip, "user-agent": UA, "sec-fetch-site": "same-origin"}
+    if token:
+        h["authorization"] = "Bearer " + token
+    return httpx.post(url, json=data, headers=h) if data is not None else httpx.get(url, headers=h)
+
+@admin_attack("D01 admin API refused without the token, with a wrong one, or from outside ADMIN_NETWORKS")
+def _():
+    for t in ("", "wrong", ADMIN_TOKEN[:-1], ADMIN_TOKEN + "x"):
+        r = adm("status", token=t)
+        expect(r.status_code != 200 and "bans" not in r.text, "status with token %r: %s" % (t, r.status_code))
+    r = adm("status", ip=new_ip())                         # right token, public address
+    expect(r.status_code == 403 and "bans" not in r.text, "admin from a public address: %s" % r.status_code)
+    r = adm("allow", {"cidr": new_ip()}, ip=new_ip())
+    expect(r.status_code == 403, "allowlisting from a public address: %s" % r.status_code)
+    with httpx.Client(timeout=5, transport=httpx.HTTPTransport(local_address="127.0.0.2")) as d:   # untrusted peer
+        r = d.get("http://127.0.0.1:%d/.fortress/admin/status" % S.port,
+                  headers={"authorization": "Bearer " + ADMIN_TOKEN, "x-forwarded-for": "10.1.2.3"})
+    expect(r.status_code == 403, "untrusted peer claiming a private address got admin: %s" % r.status_code)
+
+@admin_attack("D02 a ban shows in status and unban lets the visitor back in")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    c.get("/.env")
+    m = tag()
+    expect(c.get("/p/" + m).status_code == 403, "not banned")
+    st = adm("status").json()
+    who = [b["who"] for b in st["bans"]]
+    expect(any(w.startswith("s:") for w in who) or ip in who, "ban not listed: %s" % who[:5])
+    for w in who:
+        if w.startswith("s:") or w == ip:
+            expect(adm("unban", {"who": w}).status_code == 200, "unban failed")
+    r = c.get("/p/" + m)
+    expect(r.status_code == 200 and reached(m), "still refused after unban: %s" % r.status_code)
+
+@admin_attack("D03 blocking a range refuses it at once (even verified visitors); removing it restores access")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    net = ip.rsplit(".", 1)[0] + ".0/24"
+    expect(adm("block", {"cidr": net}).status_code == 200, "block failed")
+    m = tag()
+    expect(c.get("/p/" + m).status_code == 403 and not reached(m), "blocked range reached the app")
+    expect(adm("remove", {"list": "block", "cidr": net}).status_code == 200, "remove failed")
+    expect(c.get("/p/" + m).status_code == 200, "access not restored")
+
+@admin_attack("D04 allowlisted monitor reaches the app without a check, but stays inside the other rules")
+def _():
+    mon = new_ip()
+    expect(adm("allow", {"cidr": mon, "ttl": 600}).status_code == 200, "allow failed")
+    m = tag()
+    r = httpx.get("http://127.0.0.1:%d/health/%s" % (S.port, m), headers={"x-forwarded-for": mon, "user-agent": "uptime"})
+    expect(r.status_code == 200 and reached(m), "allowlisted monitor refused: %s" % r.status_code)
+    expect(hdrs(reached(m)[0], "x-fortress-verified") == ["allowlist"], "app can't tell it's the allowlist")
+    m2 = tag()
+    r = httpx.post("http://127.0.0.1:%d/x/%s" % (S.port, m2), content=b"a=1",
+                   headers={"x-forwarded-for": mon, "sec-fetch-site": "cross-site",
+                            "content-type": "application/x-www-form-urlencoded"})
+    expect(r.status_code == 403 and not reached(m2), "allowlisted address made a cross-site POST")
+    m3 = tag()
+    r = httpx.get("http://127.0.0.1:%d/x/%s" % (S.port, m3), headers={"x-forwarded-for": mon, "host": "evil.example"})
+    expect(r.status_code == 400 and not reached(m3), "allowlist skipped the Host check")
+    with httpx.Client(timeout=5, transport=httpx.HTTPTransport(local_address="127.0.0.2")) as d:   # spoofing it
+        m4 = tag()
+        d.get("http://127.0.0.1:%d/x/%s" % (S.port, m4), headers={"x-forwarded-for": mon})
+    expect(not reached(m4), "a stranger borrowed the allowlisted address")
+    adm("remove", {"list": "allow", "cidr": mon})
+
+@admin_attack("D05 dangerous or malformed admin input refused")
+def _():
+    for action, data in (("allow", {"cidr": "0.0.0.0/0"}), ("allow", {"cidr": "10.0.0.0/4"}),
+                         ("allow", {"cidr": "::/16"}), ("block", {"cidr": "0.0.0.0/0"}),
+                         ("block", {"cidr": "not-an-ip"}), ("block", {"cidr": new_ip(), "ttl": -5}),
+                         ("block", {"cidr": new_ip(), "ttl": True}), ("block", {"cidr": new_ip(), "ttl": "9"}),
+                         ("unban", {"who": "s:../../x"}), ("unban", {"who": "*"}), ("remove", {"list": "ban"}),
+                         ("nuke", {}), ("block", ["x"])):
+        r = adm(action, data)
+        expect(r.status_code in (400, 404), "%s %s accepted: %s" % (action, data, r.status_code))
+    r = httpx.post("http://127.0.0.1:%d/.fortress/admin/block" % S.port, content=b"{" + b" " * 10000 + b"}",
+                   headers={"authorization": "Bearer " + ADMIN_TOKEN, "x-forwarded-for": "10.1.2.3",
+                            "content-type": "application/json"})
+    expect(r.status_code == 413, "oversized admin body: %s" % r.status_code)
+    expect("admin from 10.1.2.3" in S.logtext(), "admin changes are not in the log")
+
+
 def _run_list(label, attacks):
     results = []
     try:
@@ -3162,6 +3273,7 @@ def run(store):
                                           (store + "+traefik", False, FORWARD, "traefik"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
                                           (store + "+observe", False, OBSERVE, "observe"),
+                                          (store + "+admin", False, ADMIN, "admin"),
                                           (store + "+traefik-shaped", False, TRAEFIK,
                                            {"FORWARD_AUTH": "traefik", "TRUSTED_PROXIES": "127.0.0.1/32,10.0.0.0/8",
                                             "GATEWAY_SECRET": GW_SECRET})):
@@ -3182,11 +3294,15 @@ def run(store):
             UP = UP or echo_upstream.start()
             extra = {"ALERT_WEBHOOK_URL": "http://127.0.0.1:%d/hooks/alert" % UP.server_address[1],
                      "METRICS_TOKEN": METRICS_TOKEN, "ALERT_MAX": "5", "LOG_FORMAT": "json", "LOG_LEVEL": "INFO"}
+        if extra == "admin":
+            UP = UP or echo_upstream.start()
+            extra = dict(gw_extra(UP.server_address[1]), ADMIN_TOKEN=ADMIN_TOKEN, LOG_LEVEL="INFO",
+                         ADMIN_NETWORKS="10.0.0.0/8")
         if extra in ("gateway", "replicas"):
             UP = UP or echo_upstream.start()
             if extra == "replicas":
                 global B
-                ex = gw_extra(UP.server_address[1])
+                ex = dict(gw_extra(UP.server_address[1]), ADMIN_TOKEN=ADMIN_TOKEN)
                 S = Server(store, extra=ex)
                 B = Server(store, extra=ex, flush=False)
                 results += _run_list(label, attacks)

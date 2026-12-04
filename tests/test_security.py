@@ -361,6 +361,8 @@ def test_crawler_cache_is_per_claim(monkeypatch):
 
 def test_crawler_lookups_cached_and_capped(monkeypatch):
     calls = _fake_dns(monkeypatch, {}, {})
+    now = (int(time.time()) // 60) * 60 + 1.0          # one fixed moment: the cap is per clock minute
+    monkeypatch.setattr(F.time, "time", lambda: now)
     for i in range(500):
         asyncio.run(F.verified_crawler("8.8.%d.%d" % (i // 250, i % 250 + 1), GBOT))
     for _ in range(50):
@@ -445,6 +447,14 @@ def test_hung_store_fails_closed_fast():
     ({"METRICS_TOKEN": "m" * 32}, True),
     ({"LOG_FORMAT": "json"}, True),
     ({"LOG_FORMAT": "xml"}, False),
+    ({"ADMIN_TOKEN": "short"}, False),
+    ({"ADMIN_TOKEN": "a" * 32}, True),
+    ({"ALLOW_IPS": "192.0.2.0/24,2001:db8::/48"}, True),
+    ({"ALLOW_IPS": "0.0.0.0/0"}, False),                     # would switch Fortress off for everyone
+    ({"ALLOW_IPS": "not-an-ip"}, False),
+    ({"BLOCK_IPS": "198.51.100.0/24"}, True),
+    ({"ADMIN_NETWORKS": "10.0.0.0/8"}, True),
+    ({"ADMIN_NETWORKS": "nope"}, False),
 ])
 def test_observability_settings_validated(extra, ok):
     env = dict(os.environ, **extra)

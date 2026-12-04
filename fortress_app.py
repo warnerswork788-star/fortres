@@ -421,6 +421,7 @@ HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
 # The gate's own endpoints. In gateway mode they move under /.fortress/ so they can't clash with your app.
 SEC = "/.fortress" if EDGE else "/security"
 HEALTH = SEC + "/healthz" if EDGE else "/healthz"
+ADMIN_PATH = SEC + "/admin/"             # admin API: ADMIN_TOKEN + ADMIN_NETWORKS
 METRICS_PATH = SEC + "/metrics"           # served only with METRICS_TOKEN, to a scraper presenting it
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
 PUBLIC = _OWN | {HEALTH} | (set() if EDGE else {"/", "/robots.txt"})
@@ -658,6 +659,80 @@ def security_event(kind, level, msg, *args, **fields):
     log.log(level, msg, *args, extra={"ev": dict(fields, type=kind)})
 
 
+# ---------------------------------------------------------------- admin: allow/block lists
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
+    sys.exit("ADMIN_TOKEN must be at least 32 characters (it can unban and allowlist).")
+
+
+def _nets(name, default):
+    raw = os.getenv(name, default).strip()
+    if raw == "*":
+        return [ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")]
+    try:
+        return [ipaddress.ip_network(x.strip(), strict=False) for x in raw.split(",") if x.strip()]
+    except ValueError as e:
+        sys.exit("%s: %s" % (name, e))
+
+
+# Where admin requests may come from (the visitor address Fortress sees). Default: private networks only.
+ADMIN_NETWORKS = _nets("ADMIN_NETWORKS", "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7")
+BLOCK_IPS = _nets("BLOCK_IPS", "")       # always refused
+ALLOW_IPS = _nets("ALLOW_IPS", "")       # your own machines (uptime monitors...): no check, bans or rate limits
+ACL_REFRESH = 5                          # seconds: list changes reach every instance within this time
+
+
+def _too_broad(net, kind):
+    """Allowlisting a huge range turns Fortress off for it; blocking everything locks everyone out."""
+    return net.prefixlen < ((8 if net.version == 4 else 32) if kind == "allow" else 1)
+
+
+for _n in ALLOW_IPS:
+    if _too_broad(_n, "allow"):
+        sys.exit("ALLOW_IPS entry %s is too broad (at most /8 for IPv4, /32 for IPv6)." % _n)
+
+
+class ACL:
+    """Allow/block lists: static ones from the environment plus the admin API's (kept in the shared store and
+    re-read every ACL_REFRESH seconds, so all instances agree). A store outage keeps the last good lists."""
+    nets = {"block": [], "allow": []}
+    loaded = 0.0
+    loading = None
+
+    @classmethod
+    async def refresh(cls):
+        out = {"block": [], "allow": []}
+        for key, _ttl in await store.scan("acl:", 10000):
+            _, kind, net = key.split(":", 2)
+            try:
+                out[kind].append(ipaddress.ip_network(net))
+            except (KeyError, ValueError):
+                continue
+        cls.nets = out
+
+    @classmethod
+    async def match(cls, ip):
+        """'block', 'allow' or None. Blocks win over allows."""
+        now = time.time()
+        if now - cls.loaded > ACL_REFRESH and cls.loading is None:
+            cls.loading = asyncio.ensure_future(cls.refresh())
+            try:
+                await cls.loading
+            except StoreDown:
+                pass
+            finally:
+                cls.loaded, cls.loading = now, None
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            return None
+        if any(a in n for n in BLOCK_IPS) or any(a in n for n in cls.nets["block"]):
+            return "block"
+        if any(a in n for n in ALLOW_IPS) or any(a in n for n in cls.nets["allow"]):
+            return "allow"
+        return None
+
+
 # ---------------------------------------------------------------- stores
 class StoreDown(Exception):
     """Raised for any backend failure, so 'fail open' can never cover logic bugs."""
@@ -677,7 +752,7 @@ class StoreBase:
         return out
 
 
-PROTECTED_PREFIXES = ("ban:", "used:", "st:", "rev:")   # bans, replay marks, strikes, revocations kept longest
+PROTECTED_PREFIXES = ("ban:", "used:", "st:", "rev:", "acl:")   # bans, replay marks, strikes, revocations kept longest
 
 
 class MemoryStore(StoreBase):
@@ -729,6 +804,14 @@ class MemoryStore(StoreBase):
         self.d[key] = (1, time.time() + ttl)
         return True
 
+    async def delete(self, key):
+        self.d.pop(key, None)
+
+    async def scan(self, prefix, limit=1000):
+        """Live keys starting with prefix, with seconds left: [(key, ttl)] (admin listings only)."""
+        now = time.time()
+        return [(k, int(v[1] - now)) for k, v in self.d.items() if k.startswith(prefix) and v[1] > now][:limit]
+
 
 class RedisStore(StoreBase):
     def __init__(self, url):
@@ -757,6 +840,23 @@ class RedisStore(StoreBase):
 
     async def add(self, key, ttl):
         return bool(await self.r.set(key, 1, ex=ttl, nx=True))
+
+    async def delete(self, key):
+        await self.r.delete(key)
+
+    async def scan(self, prefix, limit=1000):
+        keys = []
+        async for k in self.r.scan_iter(match=re.sub(r"([*?\[\]\\])", r"\\\1", prefix) + "*", count=500):
+            keys.append(k)
+            if len(keys) >= limit:
+                break
+        if not keys:
+            return []
+        async with self.r.pipeline(transaction=False) as p:
+            for k in keys:
+                p.ttl(k)
+            ttls = await p.execute()
+        return [(k, t) for k, t in zip(keys, ttls) if t and t > 0]
 
 
 def _secure_file(path):
@@ -830,7 +930,8 @@ class SqliteStore(_Sqlite, StoreBase):
             extra = c.execute("SELECT COUNT(*) FROM kv").fetchone()[0] - self.MAX
             if extra > 0:   # hard cap with 10% headroom: plain counters nearest expiry go first, bans/strikes last
                 c.execute("DELETE FROM kv WHERE key IN (SELECT key FROM kv ORDER BY "
-                          "(key LIKE 'ban:%' OR key LIKE 'used:%' OR key LIKE 'st:%' OR key LIKE 'rev:%'), exp LIMIT ?)",
+                          "(key LIKE 'ban:%' OR key LIKE 'used:%' OR key LIKE 'st:%' OR key LIKE 'rev:%' "
+                          "OR key LIKE 'acl:%'), exp LIMIT ?)",
                           (extra + self.MAX // 10,))
 
     def _incr(self, c, key, ttl, amount, now):
@@ -883,6 +984,15 @@ class SqliteStore(_Sqlite, StoreBase):
             c.execute("DELETE FROM kv WHERE key=? AND exp<=?", (key, now))
             return c.execute("INSERT OR IGNORE INTO kv VALUES(?,1,?)", (key, now + ttl)).rowcount == 1
         return await self._run(f)
+
+    async def delete(self, key):
+        await self._run(lambda c: c.execute("DELETE FROM kv WHERE key=?", (key,)))
+
+    async def scan(self, prefix, limit=1000):
+        now = time.time()
+        hi = prefix[:-1] + chr(ord(prefix[-1]) + 1)          # key range [prefix, next prefix): uses the index
+        return await self._run(lambda c: [(k, int(e - now)) for k, e in c.execute(
+            "SELECT key, exp FROM kv WHERE key>=? AND key<? AND exp>? LIMIT ?", (prefix, hi, now, limit))], write=False)
 
 
 class NotesDB(_Sqlite):
@@ -1397,7 +1507,7 @@ def forward_headers(scope, ctx, drop=()):
     secure = COOKIE_SECURE or scope.get("scheme") in ("https", "wss")
     out += [(b"x-forwarded-proto", b"https" if secure else b"http"),
             (b"x-forwarded-host", host.encode("latin1")),
-            (b"x-fortress-verified", b"1" if ctx.get("sid") else b"0")]
+            (b"x-fortress-verified", b"1" if ctx.get("sid") else b"allowlist" if ctx.get("allowlisted") else b"0")]
     # Always present ("none" for people): proxies that copy headers then never leave a gap a client could fill.
     out.append((b"x-fortress-crawler", (ctx.get("crawler") or "none").encode()))
     if GATEWAY_SECRET:
@@ -1693,6 +1803,14 @@ class Fortress:
         # Open gateway paths (webhooks, public APIs) are meant for other origins and machine clients.
         if forced and method not in ("GET", "HEAD") and not open_path:
             return 403, "Cross-site request refused."
+        # Admin lists: blocked addresses are refused outright; allowlisted ones (your own machines) skip the
+        # check, bans and limits but still had to pass every stateless check above.
+        acl = await ACL.match(ip)
+        if acl == "block":
+            return 403, "Access denied."
+        if acl == "allow" and (upstream or path in PUBLIC):
+            ctx["allowlisted"] = True
+            return None
         # Banned session: always refused. Banned IP without a session: only the appeal paths, so a visitor banned
         # by mistake (e.g. framed by a hostile page in an old browser) can recover by solving a harder PoW.
         if sid and BAN_CACHE.get(who, 0) > now:
@@ -1905,7 +2023,7 @@ class Fortress:
             return await HTMLResponse(body, status_code=401)(scope, None, send)
         if verdict:
             return await answer(*verdict)
-        out = {"X-Fortress-Verified": "1" if ctx.get("sid") else "0"}
+        out = {"X-Fortress-Verified": "1" if ctx.get("sid") else "allowlist" if ctx.get("allowlisted") else "0"}
         out["X-Fortress-Crawler"] = ctx.get("crawler") or "none"   # always set: no gap for the proxy to fill
         if GATEWAY_SECRET:
             out["X-Fortress-Auth"] = GATEWAY_SECRET
@@ -2034,6 +2152,17 @@ class Fortress:
                 return await PlainTextResponse(METRICS.render(_gauges()), headers={"Cache-Control": "no-store"},
                                                media_type="text/plain; version=0.0.4")(scope, receive, send_w)
             # wrong or missing token: an ordinary request, judged by the gate like any other (strikes, bans)
+        if ADMIN_TOKEN and scope["path"].startswith(ADMIN_PATH):
+            auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
+            if hmac.compare_digest(auth, ("Bearer " + ADMIN_TOKEN).encode()):
+                try:
+                    who_ip = client_ip(scope)
+                except Exception:   # noqa: BLE001 - no usable address: not an admin
+                    who_ip = "unknown"
+                if not _in_nets(who_ip, ADMIN_NETWORKS):
+                    log.error("admin request with the right token from %s refused: not in ADMIN_NETWORKS", who_ip)
+                    return await reject(403, "Forbidden.")
+                return await admin(scope, receive, send_w, who_ip)
         if FORWARD_AUTH:
             if scope["path"] == SEC + "/auth":
                 return await self.forward_auth(scope, send_w, reject)
@@ -2103,6 +2232,99 @@ class Fortress:
             log.exception("unhandled error")
             if not started:
                 await reject(500, "Internal error.")
+
+# ---------------------------------------------------------------- admin API
+def _in_nets(ip, nets):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in nets)
+
+
+_WHO_RE = re.compile(r"s:[0-9a-f]{16}")
+ADMIN_FOREVER = 10 * 365 * 86400
+
+
+async def admin(scope, receive, send, admin_ip):
+    """GET  status                      -> bans, blocked and allowed ranges (from the shared store)
+       POST unban  {"who": ip | "s:<session id>"}
+       POST block  {"cidr": "...", "ttl": seconds (0 or absent = until removed)}
+       POST allow  {"cidr": "...", "ttl": ...}
+       POST remove {"list": "block"|"allow", "cidr": "..."}"""
+    action, method = scope["path"][len(ADMIN_PATH):], scope["method"]
+
+    async def reply(status, body):
+        await JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})(scope, receive, send)
+
+    body = b""
+    while True:
+        m = await receive()
+        body += m.get("body", b"")
+        if len(body) > 4096:
+            return await reply(413, {"detail": "Payload too large."})
+        if not m.get("more_body"):
+            break
+    try:
+        data = json.loads(body or b"{}") if method == "POST" else {}
+        if not isinstance(data, dict):
+            raise ValueError
+    except ValueError:
+        return await reply(400, {"detail": "JSON object expected."})
+    try:
+        if action == "status" and method == "GET":
+            bans = [{"who": k[4:], "seconds_left": t} for k, t in await store.scan("ban:", 1000)]
+            lists = {"block": [], "allow": []}
+            for k, t in await store.scan("acl:", 10000):
+                _, kind, net = k.split(":", 2)
+                if kind in lists:
+                    lists[kind].append({"cidr": net, "seconds_left": None if t > ADMIN_FOREVER // 2 else t})
+            return await reply(200, {"bans": bans, "blocked": lists["block"], "allowed": lists["allow"],
+                                     "static_blocked": [str(n) for n in BLOCK_IPS],
+                                     "static_allowed": [str(n) for n in ALLOW_IPS]})
+        if method != "POST":
+            return await reply(405, {"detail": "Method not allowed."})
+        if action == "unban":
+            who = str(data.get("who", ""))
+            if not _WHO_RE.fullmatch(who):
+                try:
+                    who = str(ipaddress.ip_address(who))
+                except ValueError:
+                    return await reply(400, {"detail": "who must be an IP address or s:<session id>."})
+            for k in ("ban:" + who, "st:" + who):
+                await store.delete(k)
+            BAN_CACHE.pop(who, None)
+            done = "unbanned %s" % who
+        elif action in ("block", "allow", "remove"):
+            kind = action if action != "remove" else str(data.get("list", ""))
+            if kind not in ("block", "allow"):
+                return await reply(400, {"detail": "list must be block or allow."})
+            try:
+                net = ipaddress.ip_network(str(data.get("cidr", "")), strict=False)
+            except ValueError:
+                return await reply(400, {"detail": "cidr must be an address or range like 203.0.113.0/24."})
+            key = "acl:%s:%s" % (kind, net)
+            if action == "remove":
+                await store.delete(key)
+                done = "removed %s from the %s list" % (net, kind)
+            else:
+                if _too_broad(net, kind):
+                    return await reply(400, {"detail": "Range too broad for the %s list." % kind})
+                ttl = data.get("ttl", 0)
+                if not isinstance(ttl, int) or isinstance(ttl, bool) or not 0 <= ttl <= ADMIN_FOREVER:
+                    return await reply(400, {"detail": "ttl must be whole seconds (0 = until removed)."})
+                await store.set(key, ttl or ADMIN_FOREVER)
+                done = "%s %s%s" % ("blocked" if kind == "block" else "allowlisted", net,
+                                    " for %d s" % ttl if ttl else "")
+            ACL.loaded = 0                     # this instance applies the change at once; others within seconds
+        else:
+            return await reply(404, {"detail": "Unknown admin action."})
+    except StoreDown:
+        return await reply(503, {"detail": "Security store unavailable."})
+    security_event("admin", logging.WARNING, "admin from %s: %s", admin_ip, done, admin=admin_ip, action=done)
+    ALERTS.notify("admin-change", "%s (by %s)" % (done, admin_ip), admin=admin_ip)
+    return await reply(200, {"ok": True, "done": done})
+
 
 # ---------------------------------------------------------------- connection-level protection (uvicorn)
 # Start uvicorn with:  --http fortress_app:GuardedH11Protocol

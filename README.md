@@ -152,13 +152,26 @@ In this mode your proxy carries the traffic, so its own limits apply to upload s
 example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
 CSRF, page pacing, search engines, automation, Host checks and attack patterns.
 
-## Monitoring and alerts
+## Monitoring, alerts and admin
 
 | Setting | What it does |
 |---|---|
 | `ALERT_WEBHOOK_URL` | Sends alerts to Slack, Microsoft Teams (workflow webhook), Discord (`.../slack` URL) or any service accepting JSON `{"text": ..., "event": ...}`: each ban, attack bursts (`ALERT_BURST` refusals in a minute, default 300), store outages and your app being unreachable. At most `ALERT_MAX` (default 10) alerts a minute; text from attackers is made harmless (no `@channel`, links or formatting). Must be `https://`. |
 | `METRICS_TOKEN` | Serves Prometheus metrics at `/.fortress/metrics` (`/security/metrics` without gateway or plug-in mode) to a scraper sending `Authorization: Bearer <token>` (32+ characters). Without the token the page doesn't exist. Counters are per instance; Prometheus adds them up. |
 | `LOG_FORMAT=json` | One JSON object per log line (for Loki, ELK, CloudWatch, Datadog); security events carry fields such as `type`, `ip`, `reason`, `path`. |
+
+| `ADMIN_TOKEN` | Turns on the admin API (32+ characters): list bans, unban, block or allowlist addresses and ranges. Only answers requests carrying the token from `ADMIN_NETWORKS` (default: private networks; `*` = anywhere). Changes reach every instance within 5 seconds and are logged and alerted. |
+| `BLOCK_IPS` / `ALLOW_IPS` | Fixed lists (comma-separated addresses/ranges). Blocked: always refused. Allowlisted (your own machines, e.g. uptime monitors): no check, bans or rate limits, but still subject to the Host, request-smuggling and cross-site checks; your app sees `X-Fortress-Verified: allowlist`. |
+
+Admin from the command line (standard library only):
+```bash
+export FORTRESS_URL=https://example.com FORTRESS_ADMIN_TOKEN=...
+python tools/fortress_admin.py status
+python tools/fortress_admin.py unban 203.0.113.7
+python tools/fortress_admin.py block 198.51.100.0/24 --ttl 86400
+python tools/fortress_admin.py allow 192.0.2.10          # your uptime monitor
+python tools/fortress_admin.py remove block 198.51.100.0/24
+```
 
 Prometheus example:
 ```yaml
