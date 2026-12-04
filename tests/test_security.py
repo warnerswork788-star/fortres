@@ -536,3 +536,104 @@ def test_envoy_forward_auth_reads_the_request_from_the_path():
     assert out["bare"] != 200                # no described request: no verdict
     assert out["gate_path"] != 200           # Fortress's own paths are never "your app"
     assert out["stranger"] == 403            # only the proxy may ask
+
+
+# ---------------------------------------------------------------- failing closed (errors never skip the gate)
+from fortress import middleware as M  # noqa: E402
+
+
+def _broken_gate(exc):
+    async def gate(self, *a, **k):
+        raise exc
+    return gate
+
+
+@pytest.mark.parametrize("exc, status", [(RuntimeError("bug"), 400), (F.StoreDown("down"), 503)])
+def test_gate_error_refuses_instead_of_letting_through(monkeypatch, exc, status):
+    """A bug or malformed input inside the gate, or a store outage (FAIL_OPEN off), must never reach the app."""
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(exc))
+    r = client().get("/api/notes")
+    assert r.status_code == status
+    assert "notes" not in r.text
+
+
+def test_forward_auth_gate_error_is_a_refusal(monkeypatch):
+    patch(monkeypatch, "FORWARD_AUTH", "traefik")
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(RuntimeError("bug")))
+    r = client(ip="127.0.0.1").get("/security/auth", headers={"x-forwarded-uri": "/app", "x-forwarded-method": "GET"})
+    assert r.status_code == 400 and "x-fortress-auth" not in r.headers
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(F.StoreDown("down")))
+    r = client(ip="127.0.0.1").get("/security/auth", headers={"x-forwarded-uri": "/app", "x-forwarded-method": "GET"})
+    assert r.status_code == 503
+
+
+@pytest.mark.parametrize("uri, url", [
+    ("/hooks/in", "http://127.0.0.1/admin"),       # two different descriptions: pick neither
+    (None, "http://[::1/admin"),                     # unparseable
+])
+def test_nginx_original_url_cannot_disagree(monkeypatch, uri, url):
+    patch(monkeypatch, "FORWARD_AUTH", "nginx")
+    allowed = []
+
+    async def gate(self, ip, path, *a, **k):
+        allowed.append(path)
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    h = {"x-original-url": url}
+    if uri:
+        h["x-original-uri"] = uri
+    r = client(ip="127.0.0.1").get("/security/auth", headers=h)
+    assert r.status_code == 403 and r.headers["x-fortress-status"] == "400"     # nginx only understands 401/403
+    assert allowed == []
+
+
+def test_nginx_original_url_alone_is_judged(monkeypatch):
+    patch(monkeypatch, "FORWARD_AUTH", "nginx")
+    seen = []
+
+    async def gate(self, ip, path, method, h, dup, ctx):
+        seen.append((path, method))
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    r = client(ip="127.0.0.1").get("/security/auth", headers={"x-original-url": "http://127.0.0.1/a%2Fb?x=1",
+                                                               "x-original-method": "POST"})
+    assert r.status_code == 200 and seen == [("/a/b", "POST")]
+
+
+async def _asgi(path, chunks, delay=None):
+    """Raw ASGI request whose body arrives in `chunks`; with `delay`, the client then stalls."""
+    msgs = [{"type": "http.request", "body": c, "more_body": True} for c in chunks]
+    out = []
+
+    async def receive():
+        if msgs:
+            return msgs.pop(0)
+        await asyncio.sleep(delay or 0)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(m):
+        out.append(m)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+             "headers": [(b"host", b"127.0.0.1"), (b"content-type", b"application/json"), (b"user-agent", b"pytest")],
+             "client": ("10.9.250.1", 1), "server": ("127.0.0.1", 80), "state": {}}
+    await F.app(scope, receive, send)
+    return next(m["status"] for m in out if m["type"] == "http.response.start")
+
+
+def test_stalled_body_times_out(monkeypatch):
+    """A client that declares a body and then stops sending can't hold a worker."""
+    async def gate(self, *a, **k):
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    patch(monkeypatch, "BODY_TIMEOUT", 0.2)
+    assert asyncio.run(_asgi("/security/verify", [b'{"challenge": '], delay=5)) == 408
+
+
+def test_streamed_body_over_the_limit_is_cut_off(monkeypatch):
+    """No Content-Length (chunked): counted as it arrives, refused once it passes MAX_BODY."""
+    async def gate(self, *a, **k):
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    patch(monkeypatch, "MAX_BODY", 64)
+    assert asyncio.run(_asgi("/security/verify", [b" " * 40, b" " * 40])) == 413

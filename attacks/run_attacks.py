@@ -2592,8 +2592,14 @@ def _build(kind, workdir):
         _BUILT[kind] = [os.path.join(out, "mwgo")]
     elif kind == "java":
         cp = os.path.join(out, "cp.txt")
-        subprocess.run(["mvn", "-q", "-B", "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
-                        "dependency:build-classpath", "-Dmdep.outputFile=" + cp], check=True, capture_output=True)
+        for attempt in range(3):                   # Maven Central drops connections now and then
+            r = subprocess.run(["mvn", "-q", "-B", "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
+                                "dependency:build-classpath", "-Dmdep.outputFile=" + cp], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            time.sleep(5 * (attempt + 1))
+        else:
+            raise RuntimeError("maven could not resolve the Jetty classpath:\n" + (r.stdout + r.stderr)[-3000:])
         cls = os.path.join(out, "classes")
         subprocess.run(["javac", "-d", cls, "-cp", open(cp).read().strip(),
                         os.path.join(ROOT, "integrations", "java", "FortressFilter.java"),
