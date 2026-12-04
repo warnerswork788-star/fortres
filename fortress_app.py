@@ -248,8 +248,8 @@ if os.getenv("LOG_FORMAT", "text").lower() == "json":
     # uvicorn has configured its own loggers by the time it imports the app: its access lines (which carry the
     # client-chosen path) become JSON too, so a path with a newline can't forge a log line
     for _name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
-        for _h in logging.getLogger(_name).handlers:
-            _h.setFormatter(JsonFormatter())
+        for _handler in logging.getLogger(_name).handlers:
+            _handler.setFormatter(JsonFormatter())
 elif os.getenv("LOG_FORMAT", "text").lower() != "text":
     sys.exit("LOG_FORMAT must be text or json.")
 
@@ -623,13 +623,18 @@ class Alerts:
 ALERTS = Alerts()
 
 
+_GAUGES = {}            # name -> (help, function giving the current value); each part registers its own
+
+
+def gauge(name, help_text, fn):
+    _GAUGES[name] = (help_text, fn)
+
+
 def _gauges():
-    now = time.time()
-    return {"fortress_websockets_open": ("WebSockets currently relayed (gateway mode).",
-                                         sum(v for k, v in _ws_open.items() if k.startswith("ip:"))),
-            "fortress_banned_cached": ("Banned addresses/sessions this instance currently remembers.",
-                                       sum(1 for e in BAN_CACHE.values() if e > now)),
-            "fortress_uptime_seconds": ("Seconds since this instance started.", int(now - METRICS.started))}
+    return {name: (h, fn()) for name, (h, fn) in _GAUGES.items()}
+
+
+gauge("fortress_uptime_seconds", "Seconds since this instance started.", lambda: int(time.time() - METRICS.started))
 
 
 def record_verdict(status):
@@ -1328,6 +1333,8 @@ def forced_request(h):
     return h.get("accept", "").startswith("image/")
 
 BAN_CACHE = {}   # ip -> expiry; lets banned IPs be rejected with zero store work
+gauge("fortress_banned_cached", "Banned addresses/sessions this instance currently remembers.",
+      lambda: sum(1 for e in list(BAN_CACHE.values()) if e > time.time()))
 
 def cache_ban(ip):
     now = time.time()
@@ -1344,7 +1351,6 @@ def pow_ok(ch, nonce, bits):
     return int.from_bytes(dg, "big") >> (256 - bits) == 0
 
 _warned_unknown = False
-_warned_protocol = False
 
 async def strike(ip, weight, reason, path, who=None):
     """Record an offence against `who` (a verified session id, else the IP).
@@ -1820,6 +1826,8 @@ def foreign_ws_origin(h, ctx):
     return oh not in {x.strip("[]") for x in own}
 
 _ws_open = collections.Counter()
+gauge("fortress_websockets_open", "WebSockets currently relayed (gateway mode).",
+      lambda: sum(v for k, v in _ws_open.items() if k.startswith("ip:")))
 _WS_DROP = {"sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"}
 
 async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
@@ -1938,6 +1946,8 @@ async def gate_page(scope, send):
     await HTMLResponse(body, status_code=401)(scope, None, send)
 
 # ---------------------------------------------------------------- middleware (pure ASGI)
+# Set by GuardedH11Protocol when it serves a connection; without it the first request logs a slowloris warning.
+_protocol = {"guarded": False, "warned": False}
 class SlowBody(BaseException):
     """Request body stalled for longer than BODY_TIMEOUT (slow-body / slowloris attack)."""
 
@@ -2345,9 +2355,8 @@ class Fortress:
             except Exception:       # the server already answered/closed a malformed connection: nothing to send,
                 log.debug("client connection already closed")   # and no traceback per request (log flooding)
 
-        global _warned_protocol
-        if not _guarded_protocol_seen and not _warned_protocol:
-            _warned_protocol = True
+        if not _protocol["guarded"] and not _protocol["warned"]:
+            _protocol["warned"] = True
             log.warning("Not running with --http fortress_app:GuardedH11Protocol: no protection against "
                         "slow/idle connection floods (slowloris). See README.")
         # Oversized request heads: refused before any parsing or store work. The HTTP parser only enforces its
@@ -2552,7 +2561,6 @@ async def admin(scope, receive, send, admin_ip):
 #     botnet therefore can't starve visitors with idle sockets, from any number of IPs: it would have to send
 #     complete requests, which rate limits, bans and load shedding handle.
 # A volumetric flood (bandwidth/SYN) is below this layer; only a CDN or your host's network can absorb that.
-_guarded_protocol_seen = False
 
 try:
     from uvicorn.protocols.http.h11_impl import H11Protocol as _H11Protocol
@@ -2601,7 +2609,6 @@ if _H11Protocol is not None:
                     log.warning("connection pressure: evicted %d idle/slow connections so far", cls._evicted)
 
         def connection_made(self, transport):
-            global _guarded_protocol_seen
             super().connection_made(transport)
             if not all(hasattr(self, a) for a in ("cycle", "connections", "limit_concurrency", "loop", "client")):
                 if not getattr(GuardedH11Protocol, "_broken_logged", False):
@@ -2610,7 +2617,7 @@ if _H11Protocol is not None:
                 self._guard = False
                 return                       # plain uvicorn behaviour; the warning below also fires
             self._guard = True
-            _guarded_protocol_seen = True
+            _protocol["guarded"] = True
             peer = self.client[0] if self.client else None
             # Count per normalised address: an IPv6 /64 is one client, as for bans and rate limits.
             self._ip = normalize_ip(peer) if peer else None
@@ -2679,11 +2686,11 @@ if _H11Protocol is not None:
             super().connection_lost(exc)
 
 
+# ---------------------------------------------------------------- routes
 # redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 app.add_middleware(Fortress)
 
-# ---------------------------------------------------------------- routes
 @app.get(SEC + "/page", response_class=HTMLResponse, include_in_schema=False)
 async def check_page(request: Request):
     """The browser-check page, for proxies that show it via an internal redirect (nginx error_page 401)."""
