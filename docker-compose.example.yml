@@ -1,18 +1,22 @@
 # Example: Fortress in front of an existing app. Copy to docker-compose.yml and edit.
 #   SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") \
 #   GATEWAY_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") docker compose up -d
-# Only Fortress publishes a port. Your app has NO "ports:" entry, so the internet can't reach it directly.
+# Only Fortress publishes a port. Your app has NO "ports:" entry, so the internet can't reach it directly,
+# and it should also refuse requests without the X-Fortress-Auth header (README: "Shared secret").
 # Put HTTPS in front of port 8000 (your load balancer, Caddy, nginx or Cloudflare).
 services:
   fortress:
     build: .
     ports:
-      - "8000:8000"
+      # Only this machine (your HTTPS proxy running here) can reach Fortress. Docker's published ports get past
+      # host firewalls such as ufw, so "8000:8000" would put plain HTTP on the internet. If your HTTPS proxy runs
+      # on another machine, use "8000:8000" and allow only that machine in your cloud firewall.
+      - "127.0.0.1:8000:8000"
     environment:
       SERVER_SECRET: ${SERVER_SECRET:?set SERVER_SECRET}          # 32+ random characters
       ALLOWED_HOSTS: example.com,www.example.com                    # your real domain names
       UPSTREAM_URL: http://app:80                                   # your app, inside the private network
-      GATEWAY_SECRET: ${GATEWAY_SECRET:-}                           # optional: app can check X-Fortress-Auth
+      GATEWAY_SECRET: ${GATEWAY_SECRET:?set GATEWAY_SECRET}         # 32+ random characters; your app checks X-Fortress-Auth
       # TRUSTED_PROXIES: 10.0.0.0/8                                 # address range of your HTTPS proxy, if any
       # GATEWAY_OPEN_PATHS: /webhooks/stripe,/api/public/           # machine clients that can't solve a check
     volumes:

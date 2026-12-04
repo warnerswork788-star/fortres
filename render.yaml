@@ -1,5 +1,7 @@
 # Render Blueprint: https://render.com/docs/blueprint-spec
 # In Render: New -> Blueprint -> pick this repository -> Apply.
+# As shipped this runs Fortress's built-in example app. To protect your own app, set UPSTREAM_URL (gateway mode)
+# and make sure your app can only be reached through Fortress (README: "Make sure nobody can go around Fortress").
 services:
   - type: web
     name: fortres
@@ -7,7 +9,9 @@ services:
     plan: free                      # free instances sleep when idle and lose saved notes on restart
     branch: main
     autoDeploy: true
-    buildCommand: pip install -r requirements.txt
+    # Same as the Docker image: every package checked against the hashes in requirements.lock, so a package
+    # changed on PyPI after it was pinned (or swapped in transit) fails the build instead of being deployed.
+    buildCommand: pip install --require-hashes --no-deps -r requirements.lock
     # ALLOWED_HOSTS always includes this service's own *.onrender.com address (set by Render), plus any
     # extra names you put in the ALLOWED_HOSTS variable (e.g. a custom domain), comma-separated.
     startCommand: >-
@@ -22,3 +26,9 @@ services:
         value: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16   # trust it so real visitor IPs are used
       - key: ALLOWED_HOSTS          # optional extra hostnames, e.g. your custom domain
         sync: false
+    # Before relying on it (all optional, see README "Monitoring, alerts and admin"):
+    # - Bans and limits are kept on local disk, which the free plan loses on every restart and idle sleep, so a
+    #   banned attacker starts over. Add a Render Key Value instance and set STORE=redis and REDIS_URL to keep them.
+    # - ALERT_WEBHOOK_URL (alerts to Slack/Teams/Discord) and METRICS_TOKEN (Prometheus), so you see attacks.
+    # - TRUSTED_PROXIES below trusts Render's whole private network: fine while Fortress is your only service
+    #   in its region; otherwise your other services there could claim to be any visitor.

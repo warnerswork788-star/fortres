@@ -46,3 +46,23 @@ def test_actions_pinned_by_sha():
     assert uses
     bad = [u for u in uses if not u.startswith("./") and not re.search(r"@[0-9a-f]{40}$", u)]
     assert not bad, "actions must be pinned to a full commit SHA: %s" % bad
+
+
+def test_every_deployment_installs_with_hashes():
+    """The Docker image and the Render blueprint both install only hash-checked packages from the lock."""
+    import yaml
+    docker = open(os.path.join(ROOT, "Dockerfile")).read()
+    assert re.search(r"pip install .*--require-hashes.*-r requirements\.lock", docker)
+    for svc in yaml.safe_load(open(os.path.join(ROOT, "render.yaml")))["services"]:
+        cmd = svc.get("buildCommand", "")
+        assert "--require-hashes" in cmd and "requirements.lock" in cmd, "render.yaml installs without hashes: " + cmd
+
+
+def test_compose_example_safe_when_copied():
+    """People deploy examples as they are: Fortress's port stays on this machine, the app publishes none, and
+    the shared secret is required."""
+    import yaml
+    c = yaml.safe_load(open(os.path.join(ROOT, "docker-compose.example.yml")))["services"]
+    assert all(str(p).startswith("127.0.0.1:") for p in c["fortress"]["ports"])
+    assert "ports" not in c["app"]
+    assert ":?" in c["fortress"]["environment"]["GATEWAY_SECRET"]
