@@ -5,7 +5,9 @@
 name: CI
 on:
   push:
+    branches: [main]              # other branches are tested through their pull request (once, not twice)
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: "17 4 * * 1"          # weekly: catches newly published vulnerabilities in pinned dependencies
 permissions:
