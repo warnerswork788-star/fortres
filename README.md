@@ -1,10 +1,13 @@
 # fortres
 
-A security gateway you can put in front of **any** website or API, whatever language it is written in, plus a
-hardened FastAPI example app. It is also a hardened FastAPI web app: proof-of-work browser verification, signed sessions with CSRF protection,
+A security gateway you can put in front of **any** website or API, whatever language it is written in. It also includes a
+hardened FastAPI example app: proof-of-work browser verification, signed sessions with CSRF protection,
 rate limiting, temporary bans, honeypots, strict security headers, and a small notes API as an
 example of a safe data layer. See the header of `fortress_app.py` for every security fix and the
 known limits.
+
+**Installing Fortress to protect your own app?** Follow [QUICKSTART.md](QUICKSTART.md): a 15-minute guide that
+uses the signed release image.
 
 ## Quick start
 

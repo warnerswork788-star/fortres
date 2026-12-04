@@ -1,0 +1,166 @@
+# Fortress: install and use
+
+Fortress stands in front of a website or web app. It checks every visitor before your app sees them. It stops
+bots, scanners, scrapers, AI browsing agents, floods and common web attacks, and real people get through.
+
+You need about 15 minutes. Pick **one** of the four ways below. Not sure which? Use **A (Docker)**: it works for
+an app written in any language.
+
+> **What Fortress covers:** web traffic (HTTP and WebSockets) to your app. It does not replace keeping your app,
+> server and passwords secure, and it doesn't protect SSH, databases or email.
+
+---
+
+## Before you start: make two secrets
+
+Fortress needs two long random values. Run this twice (any machine with Python 3) and save each result somewhere private, such as a
+password manager:
+
+```bash
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+- the first is your **SERVER_SECRET** (it signs visitor sessions);
+- the second is your **GATEWAY_SECRET** (it proves to your app that a request came through Fortress).
+
+Never put them in chat, email, tickets or a git repository. If one leaks, make a new one and restart Fortress.
+
+---
+
+## A. Docker, in front of any app (recommended)
+
+You need Docker with Docker Compose. You don't need to download or build the code: Fortress is published as a
+signed image, `ghcr.io/warnerswork788-star/fortres:v18`.
+
+1. Download the example setup into a new folder:
+   ```bash
+   mkdir fortress && cd fortress
+   curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/warnerswork788-star/fortres/v18/docker-compose.example.yml
+   ```
+2. In `docker-compose.yml`, replace the line `build: .` under `fortress:` with the published image, pinned to
+   its exact fingerprint so it can never change underneath you:
+   ```yaml
+       image: ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e
+   ```
+   (Optional) check that the image was built by this repository's release workflow:
+   ```bash
+   cosign verify ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e \
+     --certificate-identity-regexp '^https://github.com/warnerswork788-star/fortres/.github/workflows/release.yml@refs/tags/v' \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+   ```
+3. Edit the rest of `docker-compose.yml`:
+   - under `app:`, replace `image: nginxdemos/hello` with your app's image. Keep it **without** a `ports:` line, so
+     the internet can only reach it through Fortress;
+   - set `UPSTREAM_URL` to your app's internal address, e.g. `http://app:3000`;
+   - set `ALLOWED_HOSTS` to your domain names, e.g. `example.com,www.example.com`;
+   - remove the `#` in front of `TRUSTED_PROXIES` and set it to `172.16.0.0/12` (Docker's internal network,
+     which is where your HTTPS proxy's requests come from). **Don't skip this:** without it every visitor looks
+     like the same address, so banning one attacker would lock everyone out.
+4. Start it, with your two secrets:
+   ```bash
+   SERVER_SECRET=your-first-secret GATEWAY_SECRET=your-second-secret docker compose up -d
+   ```
+5. Put HTTPS in front of port 8000 on the same machine (Caddy is the simplest: `caddy reverse-proxy --from
+   example.com --to 127.0.0.1:8000`), or use your load balancer or Cloudflare.
+6. Make your app refuse requests that lack the `X-Fortress-Auth: <GATEWAY_SECRET>` header. README.md has
+   one-line examples for Node, Python, PHP and others under "Make sure nobody can go around Fortress".
+
+---
+
+## B. Without Docker (Linux or macOS, Python 3.11+)
+
+```bash
+git clone --branch v18 https://github.com/warnerswork788-star/fortres && cd fortres
+python3 -m venv .venv
+.venv/bin/pip install --require-hashes --no-deps -r requirements.lock
+
+export SERVER_SECRET=your-first-secret
+export GATEWAY_SECRET=your-second-secret
+export ALLOWED_HOSTS=example.com                 # your domain names, comma-separated
+export UPSTREAM_URL=http://127.0.0.1:3000        # where your app listens (only on 127.0.0.1)
+
+.venv/bin/uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 127.0.0.1 --port 8000 \
+  --no-proxy-headers --no-server-header --timeout-keep-alive 5 --limit-concurrency 200 --ws-max-size 1048576
+```
+
+Then put HTTPS in front of port 8000 (step A5) and add the header check to your app (step A6). With the HTTPS
+proxy on the same machine, also `export TRUSTED_PROXIES=127.0.0.1` before starting. **Don't skip this:** without it
+every visitor looks like the same address, so banning one attacker would lock everyone out.
+
+On Windows, use A (Docker Desktop) or run these commands inside WSL.
+
+---
+
+## C. You already run nginx, Traefik, Caddy, Envoy, HAProxy, Apache or Kubernetes
+
+Keep your proxy. It asks Fortress about each request before passing it on, the way nginx's `auth_request` works.
+Run Fortress as in B but with `FORWARD_AUTH` instead of `UPSTREAM_URL`:
+
+| You use | Set | Copy the config from |
+|---|---|---|
+| nginx or HAProxy | `FORWARD_AUTH=nginx` | `examples/nginx.conf`, `examples/haproxy/` |
+| Traefik | `FORWARD_AUTH=traefik` | `examples/traefik.yml` |
+| Caddy | `FORWARD_AUTH=caddy` | `examples/Caddyfile` |
+| Envoy or Istio | `FORWARD_AUTH=envoy` | `examples/envoy.yaml` |
+| Kubernetes | the Helm chart | `charts/fortress` (`helm install fortress charts/fortress ...`) |
+
+Also set `TRUSTED_PROXIES` to your proxy's address, e.g. `TRUSTED_PROXIES=127.0.0.1`. Apache goes in front
+of way B (gateway mode): use `examples/apache.conf`.
+
+---
+
+## D. Inside your app (no proxy at all)
+
+Run Fortress next to your app as in B, with `FORWARD_AUTH=nginx TRUSTED_PROXIES=127.0.0.1` instead of
+`UPSTREAM_URL`. Then add the middleware for your language as the **first** thing that handles requests:
+
+| Language | Install | Use |
+|---|---|---|
+| Python | `pip install "git+https://github.com/warnerswork788-star/fortres#subdirectory=integrations"` | `from fortress_middleware import FortressASGI` then `app = FortressASGI(app)` (Flask: `FortressWSGI`) |
+| Node | copy `integrations/fortress.js` | `app.use(require('./fortress')({ url: 'http://127.0.0.1:8000' }))` |
+| Go | `go get github.com/warnerswork788-star/fortres/integrations/go@main` | `guard, _ := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})` then wrap your handler: `guard(router)` |
+| PHP | copy `integrations/fortress.php` | first lines of `index.php`: `require __DIR__.'/fortress.php'; fortress_guard(['url' => 'http://127.0.0.1:8000']);` |
+| Ruby (Rack, Rails) | copy `integrations/fortress_rack.rb` | `use FortressRack, url: 'http://127.0.0.1:8000'` |
+| Java (Servlet, Spring Boot 3) | `mvn -f integrations/java/pom.xml install` | register `fortress.FortressFilter` first (README.md has the Spring example) |
+
+---
+
+## Check that it works
+
+1. **A bot gets stopped.** `curl -H "Accept: text/html" https://example.com/` answers `401` with the "Checking your
+   browser" page, not your app.
+2. **A person gets through.** Open the site in your normal browser: a short "Verifying browser…" step, then your app.
+3. **Scanners get banned.** `curl https://example.com/.env` answers `404`, and Fortress's log shows `temporary ban`.
+   Your own address is now banned for an hour. Test this from a machine you don't need, or restart with a fresh
+   data folder afterwards.
+
+
+---
+
+## Must-do checklist before going live
+
+- [ ] Your app can only be reached through Fortress: no public port, or bound to `127.0.0.1`.
+- [ ] Your app refuses requests without the right `X-Fortress-Auth` header (`GATEWAY_SECRET`).
+- [ ] HTTPS is in front of Fortress. Don't set `COOKIE_SECURE=false` outside local testing.
+- [ ] `ALLOWED_HOSTS` lists exactly your domain names.
+- [ ] `TRUSTED_PROXIES` is set to your own proxy or load balancer (and never a whole public range). After
+      going live, Fortress's log shows `client-ip check: ... chosen=visitor` when it sees real visitor addresses.
+- [ ] Running more than one copy of Fortress, or on a host that wipes its disk on restart? Use Redis
+      (`STORE=redis`, `REDIS_URL=...`) so bans are shared and kept.
+- [ ] Optional but recommended: alerts (`ALERT_WEBHOOK_URL`) and metrics (`METRICS_TOKEN`). See README.md.
+
+---
+
+## Common questions
+
+- **"I get the check page forever on http://localhost".** Locally, without HTTPS, set `COOKIE_SECURE=false`.
+- **"My automated tests are refused".** Fortress refuses automated (headless or WebDriver) browsers on purpose; that's how it stops AI
+  browsing agents. For your own test environment only, set `ALLOW_AUTOMATION=true`.
+- **"Search engines?"** Verified Google, Bing and others are let through to read pages; fakes are refused.
+- **"Webhooks or a public API can't solve the check".** List those paths in `GATEWAY_OPEN_PATHS`, e.g.
+  `/webhooks/stripe,/api/public/`. Every other check still applies to them.
+- **"Someone was banned by mistake".** Their browser can still solve a harder check to recover, or use the admin
+  tool (`ADMIN_TOKEN`, `tools/fortress_admin.py`) to unban them.
+
+Every setting is described in **README.md**. Found a security problem in Fortress? Report it privately; see
+**SECURITY.md**. License: Apache-2.0 (**LICENSE**).
