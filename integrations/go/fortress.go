@@ -43,10 +43,11 @@ type Options struct {
 }
 
 const (
-	sec        = "/.fortress/"
-	auth       = "/.fortress/auth"
-	secBodyMax = 64 << 10
-	respMax    = 2 << 20
+	sec            = "/.fortress/"
+	auth           = "/.fortress/auth"
+	secBodyMax     = 64 << 10
+	respMax        = 2 << 20
+	respMaxHeaders = 100 // a Fortress answer has a handful; more is a broken answer
 )
 
 var (
@@ -99,7 +100,7 @@ func New(o Options) (func(http.Handler) http.Handler, error) {
 		g.client = &http.Client{
 			Timeout: o.Timeout,
 			Transport: &http.Transport{MaxIdleConnsPerHost: 256, IdleConnTimeout: 60 * time.Second,
-				DisableCompression: true, Proxy: nil},
+				DisableCompression: true, Proxy: nil, MaxResponseHeaderBytes: 64 << 10},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
@@ -229,6 +230,13 @@ func (g *guard) ask(ctx context.Context, method, uri string, h http.Header, host
 		return nil, err
 	}
 	defer res.Body.Close()
+	n := 0
+	for _, vs := range res.Header {
+		n += len(vs)
+	}
+	if n > respMaxHeaders {
+		return nil, errors.New("fortress: bad answer")
+	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, respMax+1))
 	if err != nil || len(b) > respMax {
 		return nil, errors.New("fortress: bad answer")

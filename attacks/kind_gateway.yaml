@@ -1,0 +1,19 @@
+# The Gateway for CI's `kind` job (controller: traefik-gateway): Traefik's GatewayClass and one HTTPS listener in
+# the app's namespace, with the test certificate. The chart's HTTPRoutes attach to it (ingress.api=gateway).
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: traefik}
+spec: {controllerName: traefik.io/gateway-controller}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: web, namespace: web}
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 8443                       # Traefik matches listeners to its entry points by port (websecure)
+      hostname: fortress.test
+      tls: {mode: Terminate, certificateRefs: [{name: fortress-test-tls}]}
+      allowedRoutes: {namespaces: {from: Same}}

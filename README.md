@@ -153,7 +153,7 @@ If you already run nginx, Traefik, Caddy, Envoy (or Istio), HAProxy or a Kuberne
 | HAProxy 2.6+ (with Lua) | `examples/haproxy/` (`haproxy.cfg` + `fortress.lua`; Fortress runs with `FORWARD_AUTH=nginx`) | yes, with real HAProxy 2.8 (20 attacks). Chunked uploads are refused (411): HAProxy can't cap a body it streams |
 | Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (20 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
 | Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (20 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
-| Kubernetes with Helm | `charts/fortress` | in CI only (helm can't run in this workspace): `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`), then the rendered chart through the same 20 ingress-nginx attacks |
+| Kubernetes with Helm (Traefik with Ingress or Gateway API, Envoy Gateway, Istio, or ingress-nginx) | `charts/fortress` | in CI: `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`); each rendered chart through the same 20 attacks on real Traefik and on the ingress-nginx emulation; then installed on a real kind cluster with each of the five (attacks over HTTPS, NetworkPolicy probe) |
 
 Each one is also checked to fail closed: with Fortress stopped, nothing reaches your app. The configs also
 remove headers a client could use to fool your app, pass WebSockets, and show the
@@ -169,21 +169,50 @@ CSRF, page pacing, search engines, automation, Host checks and attack patterns.
 Envoy's `ext_authz` filter keeps the visitor's method and puts their path after `/.fortress/auth`, so Fortress
 reads the request from there (`FORWARD_AUTH=envoy`). `examples/envoy.yaml` also keeps `/.fortress/auth` itself
 unreachable from outside, fails closed if Fortress is down, and gives WebSockets the same checks.
-In Istio, register Fortress as an `envoyExtAuthzHttp` extension provider in the mesh config, with the same
-`pathPrefix: /.fortress/auth`, `includeRequestHeadersInCheck` and `headersToUpstreamOnAllow: [x-fortress-*]`,
-then attach it with an `AuthorizationPolicy` (`action: CUSTOM`). Only the plain Envoy config is tested here.
+In Istio, use the Helm chart with `ingress.controller=istio` and `ingress.istio.gateways` (your Istio Gateway): it
+renders a VirtualService (check pages to Fortress, everything else to your app, request-description headers
+removed) and an `AuthorizationPolicy` with `action: CUSTOM` on the gateway pods, so Fortress judges every request
+for your host except the check pages. Register Fortress as an `envoyExtAuthzHttp` extension provider in istiod's
+mesh config (the install NOTES print the exact snippet; `attacks/kind_istio.yaml` is a working example). Tested on a
+real cluster with Istio 1.30 in CI. Istio has no simple per-route upload limit: set one on the gateway (or in your
+app) if you need it.
 
 ### Helm
 
 ```bash
-helm install fortress charts/fortress --namespace web \
+helm install fortress charts/fortress --namespace web --set ingress.controller=traefik \
   --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$(openssl rand -hex 24) \
   --set fortress.allowedHosts=example.com --set ingress.host=example.com \
   --set ingress.app.service=your-app --set ingress.app.port=80
 ```
 
 The chart creates Fortress, its Secret and Service, and the two Ingresses: your app behind the check, and the
-check pages. It also adds a NetworkPolicy so only the ingress controller's namespace can reach Fortress. Pods run
+check pages. It also adds a NetworkPolicy so only the ingress controller's namespace can reach Fortress (`traefik` or
+`ingress-nginx`; change it with `networkPolicy.ingressControllerNamespace`).
+
+`ingress.controller` picks who asks Fortress: `traefik` (recommended) gets three Traefik Middlewares on your app's
+Ingress (upload limit, removal of forged headers, then Fortress's decision); `ingress-nginx` (the default, for
+existing clusters) gets the `auth-url` annotations. ingress-nginx was retired upstream in March 2026 and gets no
+more security fixes, so move to Traefik when you can. Traefik needs its CRDs installed (its own Helm chart does
+that). With `ingress.tls` set, the chart marks both Ingresses `router.tls` so Traefik serves them over HTTPS
+(Traefik takes the certificate from `tls:` but wouldn't otherwise route HTTPS to them).
+
+With the Gateway API instead of Ingress (`ingress.api=gateway`, needs `ingress.controller=traefik` and
+Traefik's Gateway provider), the chart renders two HTTPRoutes attached to your Gateway: everything for
+`ingress.host` runs the same three Middlewares before your app, and only the exact check pages go straight to
+Fortress. TLS is your Gateway listener's:
+
+With Envoy Gateway instead (`ingress.controller=envoy-gateway`, `ingress.api=gateway`), the same two HTTPRoutes
+are rendered, the protected one with a `SecurityPolicy` that asks Fortress (ext_authz, fail closed, only Fortress's
+`X-Fortress-*` headers passed on) and a header filter removing request-description headers. Set
+`ingress.envoyGateway.maxRequestBody` (e.g. `10Mi`) for an upload limit; Envoy Gateway then buffers each request in
+full and turns WebSockets off on that route, so it is off by default.
+
+```bash
+helm install fortress charts/fortress --namespace web --set ingress.controller=traefik --set ingress.api=gateway \
+  --set 'ingress.gateway.parentRefs[0].name=my-gateway' --set 'ingress.gateway.parentRefs[0].sectionName=https' \
+  ...   # secrets, hosts and app as above
+``` Pods run
 non-root, read-only, with no capabilities and no Kubernetes API token.
 
 The chart refuses unsafe settings: a missing or short secret, several copies without Redis, or no host. Set
@@ -254,10 +283,13 @@ If your app sits behind a load balancer or CDN, pass its address ranges as `trus
 `X-Forwarded-For` believed, and only the address your own proxy saw. WSGI has no WebSockets: serve those through
 `FortressASGI` or a proxy. In Go, Ruby and Java a WebSocket handshake is an ordinary request, so it is judged too.
 
-The attack suite runs all forward-auth attacks, plus five aimed at the middleware itself, through each one in a real
-server: an ASGI app under uvicorn, gunicorn, Express, Go `net/http`, PHP's server (8 workers), Rack under Puma and a
-Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). The PHP, Rack and Servlet fixtures relay
-plain HTTP only, so their WebSocket attack is skipped.
+The attack suite runs all forward-auth attacks, plus six aimed at the middleware itself, through each one in a real
+server. Two of them check failing closed: with Fortress stopped, and with a fake Fortress that sends damaged answers
+(garbage status lines, answers over 2 MiB, answers cut off early, more than 100 headers). Either way the visitor gets 503 and your app is
+never reached. The servers: an ASGI app under uvicorn, gunicorn, Express, Go `net/http`, PHP's server (8 workers), Rack under Puma and a
+Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). Every one refuses WebSockets without a
+session or from a foreign site; the WSGI, PHP, Rack and Servlet fixtures relay plain HTTP only, so only the check
+that a verified WebSocket works is skipped for them.
 
 ## Monitoring, alerts and admin
 

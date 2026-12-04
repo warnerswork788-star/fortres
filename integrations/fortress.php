@@ -24,6 +24,7 @@ const FORTRESS_SEC = '/.fortress/';
 const FORTRESS_AUTH = '/.fortress/auth';
 const FORTRESS_SEC_BODY_MAX = 65536;
 const FORTRESS_RESP_MAX = 2097152;
+const FORTRESS_RESP_MAX_HEADERS = 100;   // a Fortress answer has a handful; more is a broken answer
 
 function fortress_addr($a)
 {
@@ -146,6 +147,9 @@ function fortress_ask($base, $method, $path, array $headers, $body, $timeout)
         CURLOPT_HEADERFUNCTION => function ($ch, $line) use (&$resp) {
             $i = strpos($line, ':');
             if ($i !== false) {
+                if (++$resp['n'] > FORTRESS_RESP_MAX_HEADERS) {
+                    return -1;                      // curl then fails the transfer: a broken answer
+                }
                 $resp['h'][strtolower(trim(substr($line, 0, $i)))][] = trim(substr($line, $i + 1));
             }
             return strlen($line);

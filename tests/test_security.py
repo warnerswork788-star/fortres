@@ -536,3 +536,438 @@ def test_envoy_forward_auth_reads_the_request_from_the_path():
     assert out["bare"] != 200                # no described request: no verdict
     assert out["gate_path"] != 200           # Fortress's own paths are never "your app"
     assert out["stranger"] == 403            # only the proxy may ask
+
+
+# ---------------------------------------------------------------- failing closed (errors never skip the gate)
+from fortress import middleware as M  # noqa: E402
+
+
+def _broken_gate(exc):
+    async def gate(self, *a, **k):
+        raise exc
+    return gate
+
+
+@pytest.mark.parametrize("exc, status", [(RuntimeError("bug"), 400), (F.StoreDown("down"), 503)])
+def test_gate_error_refuses_instead_of_letting_through(monkeypatch, exc, status):
+    """A bug or malformed input inside the gate, or a store outage (FAIL_OPEN off), must never reach the app."""
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(exc))
+    r = client().get("/api/notes")
+    assert r.status_code == status
+    assert "notes" not in r.text
+
+
+def test_forward_auth_gate_error_is_a_refusal(monkeypatch):
+    patch(monkeypatch, "FORWARD_AUTH", "traefik")
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(RuntimeError("bug")))
+    r = client(ip="127.0.0.1").get("/security/auth", headers={"x-forwarded-uri": "/app", "x-forwarded-method": "GET"})
+    assert r.status_code == 400 and "x-fortress-auth" not in r.headers
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(F.StoreDown("down")))
+    r = client(ip="127.0.0.1").get("/security/auth", headers={"x-forwarded-uri": "/app", "x-forwarded-method": "GET"})
+    assert r.status_code == 503
+
+
+@pytest.mark.parametrize("uri, url", [
+    ("/hooks/in", "http://127.0.0.1/admin"),       # two different descriptions: pick neither
+    (None, "http://[::1/admin"),                     # unparseable
+])
+def test_nginx_original_url_cannot_disagree(monkeypatch, uri, url):
+    patch(monkeypatch, "FORWARD_AUTH", "nginx")
+    allowed = []
+
+    async def gate(self, ip, path, *a, **k):
+        allowed.append(path)
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    h = {"x-original-url": url}
+    if uri:
+        h["x-original-uri"] = uri
+    r = client(ip="127.0.0.1").get("/security/auth", headers=h)
+    assert r.status_code == 403 and r.headers["x-fortress-status"] == "400"     # nginx only understands 401/403
+    assert allowed == []
+
+
+def test_nginx_original_url_alone_is_judged(monkeypatch):
+    patch(monkeypatch, "FORWARD_AUTH", "nginx")
+    seen = []
+
+    async def gate(self, ip, path, method, h, dup, ctx):
+        seen.append((path, method))
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    r = client(ip="127.0.0.1").get("/security/auth", headers={"x-original-url": "http://127.0.0.1/a%2Fb?x=1",
+                                                               "x-original-method": "POST"})
+    assert r.status_code == 200 and seen == [("/a/b", "POST")]
+
+
+async def _asgi(path, chunks, delay=None):
+    """Raw ASGI request whose body arrives in `chunks`; with `delay`, the client then stalls."""
+    msgs = [{"type": "http.request", "body": c, "more_body": True} for c in chunks]
+    out = []
+
+    async def receive():
+        if msgs:
+            return msgs.pop(0)
+        await asyncio.sleep(delay or 0)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(m):
+        out.append(m)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+             "headers": [(b"host", b"127.0.0.1"), (b"content-type", b"application/json"), (b"user-agent", b"pytest")],
+             "client": ("10.9.250.1", 1), "server": ("127.0.0.1", 80), "state": {}}
+    await F.app(scope, receive, send)
+    return next(m["status"] for m in out if m["type"] == "http.response.start")
+
+
+def test_stalled_body_times_out(monkeypatch):
+    """A client that declares a body and then stops sending can't hold a worker."""
+    async def gate(self, *a, **k):
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    patch(monkeypatch, "BODY_TIMEOUT", 0.2)
+    assert asyncio.run(_asgi("/security/verify", [b'{"challenge": '], delay=5)) == 408
+
+
+def test_streamed_body_over_the_limit_is_cut_off(monkeypatch):
+    """No Content-Length (chunked): counted as it arrives, refused once it passes MAX_BODY."""
+    async def gate(self, *a, **k):
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    patch(monkeypatch, "MAX_BODY", 64)
+    assert asyncio.run(_asgi("/security/verify", [b" " * 40, b" " * 40])) == 413
+
+
+# ---------------------------------------------------------------- admin API refusals and outages
+import ipaddress  # noqa: E402
+
+ADMIN_T = "A" * 40
+
+
+def _admin(monkeypatch, nets="10.9.0.0/16"):
+    patch(monkeypatch, "ADMIN_TOKEN", ADMIN_T)
+    patch(monkeypatch, "ADMIN_NETWORKS", [ipaddress.ip_network(nets)])
+    return {"authorization": "Bearer " + ADMIN_T}
+
+
+def test_admin_right_token_from_outside_admin_networks_refused(monkeypatch):
+    auth = _admin(monkeypatch, nets="192.0.2.0/24")
+    r = client().get("/security/admin/status", headers=auth)
+    assert r.status_code == 403 and "bans" not in r.text
+
+
+def test_admin_without_a_usable_address_refused(monkeypatch):
+    auth = _admin(monkeypatch)
+
+    def broken(scope):
+        raise ValueError("no address")
+    monkeypatch.setattr(M, "client_ip", broken)
+    assert client().get("/security/admin/status", headers=auth).status_code == 403
+
+
+def test_admin_block_listed_then_removed_and_store_outage(monkeypatch):
+    auth = _admin(monkeypatch)
+    c = client()
+    assert c.post("/security/admin/block", json={"cidr": "198.51.100.0/24"}, headers=auth).status_code == 200
+    st = c.get("/security/admin/status", headers=auth).json()
+    assert {"cidr": "198.51.100.0/24", "seconds_left": None} in st["blocked"]      # no ttl: until removed
+    assert c.get("/security/admin/unban", headers=auth).status_code == 405          # changes need POST
+    assert c.post("/security/admin/remove", json={"list": "block", "cidr": "198.51.100.0/24"},
+                  headers=auth).status_code == 200
+    assert not any(b["cidr"] == "198.51.100.0/24" for b in c.get("/security/admin/status", headers=auth).json()["blocked"])
+
+    async def down(*a, **k):
+        raise F.StoreDown("down")
+    monkeypatch.setattr(F.store, "scan", down)
+    assert c.get("/security/admin/status", headers=auth).status_code == 503
+
+
+def test_in_nets_rejects_non_addresses():
+    from fortress.admin_api import _in_nets
+    assert not _in_nets("unknown", [ipaddress.ip_network("0.0.0.0/0")])
+
+
+# ---------------------------------------------------------------- WebSockets: errors and tricks never relay
+async def _ws(path, headers=(), extensions=None):
+    sent = []
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(m):
+        sent.append(m)
+    scope = {"type": "websocket", "asgi": {"version": "3.0"}, "http_version": "1.1", "scheme": "ws", "path": path,
+             "raw_path": path.encode(), "query_string": b"", "root_path": "",
+             "headers": [(b"host", b"127.0.0.1"), (b"user-agent", b"pytest"), (b"upgrade", b"websocket"),
+                         (b"sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="), (b"sec-websocket-version", b"13")]
+             + list(headers), "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 80), "subprotocols": [],
+             "extensions": extensions or {}, "state": {}}
+    await F.app(scope, receive, send)
+    return sent
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("bug"), F.StoreDown("down")])
+def test_gateway_websocket_gate_error_closes(monkeypatch, exc):
+    patch(monkeypatch, "GATEWAY", True)
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(exc))
+    relayed = []
+
+    async def relay(*a, **k):
+        relayed.append(1)
+    patch(monkeypatch, "ws_relay", relay)
+    sent = asyncio.run(_ws("/chat"))
+    assert relayed == [] and sent == [{"type": "websocket.close", "code": 1008}]
+
+
+@pytest.mark.parametrize("headers", [
+    [(b"origin", b"http://[::1")],                                          # unparseable Origin
+    [(b"origin", b"http://127.0.0.1"), (b"cookie", b"fortress_session=notatime.x")],   # forged session deadline
+])
+def test_gateway_websocket_tricks_close(monkeypatch, headers):
+    patch(monkeypatch, "GATEWAY", True)
+
+    async def gate(self, ip, path, method, h, dup, ctx):
+        ctx["sid"] = "0123456789abcdef"
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    patch(monkeypatch, "COOKIE_NAME", "fortress_session")
+    relayed = []
+
+    async def relay(*a, **k):
+        relayed.append(1)
+    patch(monkeypatch, "ws_relay", relay)
+    sent = asyncio.run(_ws("/chat", headers))
+    assert relayed == [] and sent[-1]["type"] == "websocket.close"
+
+
+def test_forward_auth_websocket_question_answered_over_http(monkeypatch):
+    """Caddy asks about a WebSocket with the Upgrade headers on: the answer is an HTTP response, never an accept."""
+    patch(monkeypatch, "FORWARD_AUTH", "caddy")
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(RuntimeError("bug")))
+    h = [(b"x-forwarded-uri", b"/chat"), (b"x-forwarded-method", b"GET")]
+    sent = asyncio.run(_ws("/security/auth", h, {"websocket.http.response": {}}))
+    assert sent[0]["type"] == "websocket.http.response.start" and sent[0]["status"] == 400
+    assert not any(m["type"] == "websocket.accept" for m in sent)
+    # a server that can't send an HTTP answer on a WebSocket: refused by closing
+    assert asyncio.run(_ws("/security/auth", h)) == [{"type": "websocket.close", "code": 1008}]
+
+
+def test_gateway_websocket_limit_per_address(monkeypatch):
+    patch(monkeypatch, "GATEWAY", True)
+
+    async def gate(self, *a, **k):
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    relayed = []
+
+    async def relay(*a, **k):
+        relayed.append(1)
+    patch(monkeypatch, "ws_relay", relay)
+    from fortress import gateway as G
+    monkeypatch.setitem(G._ws_open, "ip:127.0.0.1", M.WS_PER_IP)
+    assert asyncio.run(_ws("/chat")) == [{"type": "websocket.close", "code": 1013}] and relayed == []
+    monkeypatch.setitem(G._ws_open, "ip:127.0.0.1", 0)
+    asyncio.run(_ws("/chat"))
+    assert relayed == [1] and G._ws_open["ip:127.0.0.1"] == 0          # counted while open, released after
+
+
+# ---------------------------------------------------------------- store outage with FAIL_OPEN, bans made elsewhere
+class _DownStore:
+    """Every store call fails, as when Redis is unreachable."""
+    def __getattr__(self, name):
+        async def down(*a, **k):
+            raise F.StoreDown("down")
+        return down
+
+
+def test_fail_open_skips_counters_but_keeps_every_stateless_check(monkeypatch):
+    """FAIL_OPEN keeps a verified visitor working through a store outage; it must not open anything else."""
+    c = client()
+    csrf, _, _ = login(c)
+    patch(monkeypatch, "store", _DownStore())
+    patch(monkeypatch, "FAIL_OPEN", True)
+    assert c.get("/api/notes").status_code == 200                                   # verified visitor still served
+    assert client().get("/api/notes").status_code in (401, 403)                     # no session: still refused
+    assert c.post("/api/notes", json={"text": "x"}).status_code in (401, 403)       # no CSRF token: still refused
+    assert c.get("/api/notes", headers={"host": "evil.example"}).status_code == 400  # wrong Host: still refused
+    assert c.get("/.env").status_code == 404                                        # honeypot never reaches the app
+    r = client(modern=False).post("/api/notes", content="x=1", headers={"content-type": "text/plain"})
+    assert r.status_code == 415
+    patch(monkeypatch, "FAIL_OPEN", False)
+    assert c.get("/api/notes").status_code == 503                                   # default: outage refuses
+
+
+def _ban_elsewhere(key):
+    """A ban written by another Fortress replica: in the shared store, not in this process's ban cache."""
+    asyncio.run(F.store.set("ban:" + key, 600))
+    F.BAN_CACHE.pop(key, None)
+
+
+def test_session_banned_by_another_replica_is_refused():
+    c = client()
+    csrf, _, _ = login(c)
+    token = c.cookies.get(F.COOKIE_NAME)
+    sid = __import__("hashlib").sha256(token.encode()).hexdigest()[:16]
+    _ban_elsewhere("s:" + sid)
+    assert c.get("/api/notes").status_code == 403
+    assert F.BAN_CACHE.get("s:" + sid, 0) > time.time()                             # remembered locally from now on
+
+
+def test_ip_banned_by_another_replica_only_reaches_the_appeal():
+    ip = "10.9.251.7"
+    _ban_elsewhere(ip)
+    assert client(ip=ip).get("/api/notes").status_code == 403
+    F.BAN_CACHE.pop(ip, None)
+    r = client(ip=ip).get("/security/challenge")
+    assert r.status_code == 200 and r.json()["difficulty"] > F.POW_BITS             # the harder appeal challenge
+
+
+@pytest.mark.parametrize("cl", ["abc", "-1", "1e3", " 5"])
+def test_malformed_content_length_refused(cl):
+    async def run():
+        out = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(m):
+            out.append(m)
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                 "scheme": "http", "path": "/security/verify", "raw_path": b"/security/verify", "query_string": b"",
+                 "root_path": "", "headers": [(b"host", b"127.0.0.1"), (b"content-type", b"application/json"),
+                                              (b"content-length", cl.encode()), (b"user-agent", b"pytest")],
+                 "client": ("10.9.251.20", 1), "server": ("127.0.0.1", 80), "state": {}}
+        await F.app(scope, receive, send)
+        return next(m["status"] for m in out if m["type"] == "http.response.start")
+    assert asyncio.run(run()) == 400
+
+
+@pytest.mark.parametrize("method, uri", [
+    ("get", "/app"), ("GET", "app"), ("", "/app"), ("GET", None), ("G" * 17, "/app"), ("GET", "/a b"),
+    ("GET", "/a\x01"), ("GET", "/" + "a" * 8200),
+])
+def test_forward_auth_malformed_description_refused(monkeypatch, method, uri):
+    patch(monkeypatch, "FORWARD_AUTH", "traefik")
+    h = {"x-forwarded-method": method}
+    if uri is not None:
+        h["x-forwarded-uri"] = uri
+    try:
+        r = client(ip="127.0.0.1").get("/security/auth", headers=h)
+    except Exception:                       # the test client itself refuses some control characters
+        return
+    assert r.status_code == 400 and "x-fortress-verified" not in r.headers
+
+
+def test_forward_auth_cross_site_websocket_refused(monkeypatch):
+    patch(monkeypatch, "FORWARD_AUTH", "traefik")
+    c = client(ip="127.0.0.1")
+    login(c)                                # a verified visitor: the Origin check is what has to refuse this
+    r = c.get("/security/auth", headers={"x-forwarded-uri": "/ws", "x-forwarded-method": "GET",
+                                         "x-forwarded-host": "127.0.0.1", "sec-websocket-key": "dGhlIHNhbXBsZQ==",
+                                         "origin": "https://evil.example"})
+    assert r.status_code == 403 and "Cross-site WebSocket" in r.text
+
+
+def test_app_crash_is_a_plain_500(monkeypatch):
+    """An error inside the app answers 500 without details, and the gate still ran first."""
+    async def boom(scope, receive, send):
+        raise RuntimeError("secret detail")
+    mw = M.Fortress(boom)
+
+    async def gate(self, *a, **k):
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    out = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(m):
+        out.append(m)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+             "path": "/api/notes", "raw_path": b"/api/notes", "query_string": b"", "root_path": "",
+             "headers": [(b"host", b"127.0.0.1"), (b"user-agent", b"pytest")],
+             "client": ("10.9.251.30", 1), "server": ("127.0.0.1", 80), "state": {}}
+    asyncio.run(mw(scope, receive, send))
+    assert next(m["status"] for m in out if m["type"] == "http.response.start") == 500
+    assert b"secret" not in b"".join(m.get("body", b"") for m in out)
+
+
+def test_block_list_survives_a_store_outage(monkeypatch):
+    """The admin block list lives in the shared store; an outage must keep the last good list, not empty it."""
+    from fortress.acl import ACL
+    monkeypatch.setattr(ACL, "nets", {"block": [ipaddress.ip_network("198.51.100.0/24")], "allow": []})
+    monkeypatch.setattr(ACL, "loaded", 0.0)                     # due for a refresh
+    patch(monkeypatch, "store", _DownStore())
+    assert asyncio.run(ACL.match("198.51.100.9")) == "block"
+    assert ACL.loaded > 0 and ACL.loading is None               # no retry storm: next refresh after ACL_REFRESH
+
+
+def test_corrupt_acl_entries_skipped_without_dropping_the_rest(monkeypatch):
+    from fortress.acl import ACL
+
+    class Store:
+        async def scan(self, prefix, n):
+            return [("acl:block:not-a-net", None), ("acl:weird:10.0.0.0/8", None), ("acl:block:203.0.113.0/24", None)]
+    patch(monkeypatch, "store", Store())
+    monkeypatch.setattr(ACL, "loaded", 0.0)
+    monkeypatch.setattr(ACL, "nets", {"block": [], "allow": []})
+    assert asyncio.run(ACL.match("203.0.113.5")) == "block"
+    assert asyncio.run(ACL.match("10.1.1.1")) is None
+
+
+GATEWAY_HEADERS_PROBE = r"""
+import http.server, json, os, sys, threading
+class App(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("x-powered-by", "PHP/5.2")
+        self.send_header("set-cookie", "zt_clearance=forged; Path=/")
+        self.send_header("set-cookie", "app=1; Path=/")
+        self.send_header("cache-control", "public, s-maxage=600")
+        if self.path.endswith("/own-hsts"):
+            self.send_header("strict-transport-security", "max-age=60")
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a):
+        pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+os.environ["UPSTREAM_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+import asyncio, httpx, fortress_app as F
+
+async def main():
+    out = {}
+    t = httpx.ASGITransport(app=F.app, client=("203.0.113.40", 5000))
+    async with httpx.AsyncClient(transport=t, base_url="https://127.0.0.1") as c:
+        for p in ("/hooks/plain", "/hooks/own-hsts"):
+            r = await c.get(p, headers={"user-agent": "Mozilla/5.0"})
+            out[p] = {"status": r.status_code, "hsts": r.headers.get_list("strict-transport-security"),
+                      "nosniff": r.headers.get("x-content-type-options"), "powered": r.headers.get("x-powered-by"),
+                      "server": r.headers.get("server"), "cookies": r.headers.get_list("set-cookie"),
+                      "cache": r.headers.get("cache-control")}
+    print(json.dumps(out))
+
+asyncio.run(main())
+"""
+
+
+def test_gateway_response_headers_hsts_and_stripping():
+    """Gateway mode with secure cookies: HSTS added unless your app sets its own; the app's leaks, its attempt to
+    set Fortress's cookie, and shared caching are removed."""
+    env = dict(os.environ, COOKIE_SECURE="true", GATEWAY_OPEN_PATHS="/hooks/", GATEWAY_SECRET="s" * 32,
+               STORE="memory", ALLOWED_HOSTS="127.0.0.1")
+    env.pop("UPSTREAM_URL", None)
+    p = subprocess.run([sys.executable, "-c", GATEWAY_HEADERS_PROBE], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-800:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    plain, own = out["/hooks/plain"], out["/hooks/own-hsts"]
+    assert plain["status"] == 200 and own["status"] == 200
+    assert plain["hsts"] == ["max-age=63072000; includeSubDomains"]
+    assert own["hsts"] == ["max-age=60"]                         # the app's own policy wins, never duplicated
+    assert plain["nosniff"] == "nosniff" and plain["powered"] is None and plain["server"] in (None, "")
+    assert plain["cookies"] == ["app=1; Path=/"]                 # the app can't plant Fortress's cookie
+    assert plain["cache"].startswith("private")

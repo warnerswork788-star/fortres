@@ -1,10 +1,30 @@
 Fortress is running in plug-in mode ({{ .Values.replicaCount }} cop{{ if gt (int .Values.replicaCount) 1 }}ies{{ else }}y{{ end }}, store: {{ .Values.fortress.store }}).
 {{- if .Values.ingress.enabled }}
-https://{{ .Values.ingress.host }}/ now reaches {{ .Values.ingress.app.service }} only after Fortress allows it.
+https://{{ .Values.ingress.host }}/{{ if eq .Values.ingress.api "gateway" }} (through your Gateway){{ end }} now reaches {{ .Values.ingress.app.service }} only after Fortress allows it.
 {{- end }}
 Your app sees X-Fortress-Verified (1 = passed the browser check) and, if you set a gateway secret,
 X-Fortress-Auth: refuse requests that don't carry it, so nothing can reach the app around Fortress.
-{{- if and .Values.networkPolicy.enabled (eq .Values.networkPolicy.ingressControllerNamespace "ingress-nginx") }}
-NetworkPolicy: only namespace "ingress-nginx" may reach Fortress. Change networkPolicy.ingressControllerNamespace
-if your controller runs elsewhere.
+{{- if .Values.networkPolicy.enabled }}
+NetworkPolicy: only namespace "{{ include "fortress.controllerNamespace" . }}" may reach Fortress. Change
+networkPolicy.ingressControllerNamespace if your controller runs elsewhere.
+{{- end }}
+{{- if eq .Values.ingress.controller "istio" }}
+Istio: register Fortress in istiod's meshConfig (e.g. helm upgrade istiod ... -f), named as ingress.istio.provider:
+  meshConfig:
+    extensionProviders:
+      - name: {{ .Values.ingress.istio.provider }}
+        envoyExtAuthzHttp:
+          service: {{ include "fortress.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
+          port: {{ .Values.service.port }}
+          pathPrefix: /.fortress/auth
+          includeRequestHeadersInCheck: [cookie, user-agent, "accept*", origin, referer, "sec-*", "x-*", "content-*",
+            authorization, cache-control, pragma, upgrade-insecure-requests, priority, dnt, "if-*", forwarded, via]
+          headersToUpstreamOnAllow: [x-fortress-verified, x-fortress-crawler, x-fortress-auth]
+          headersToDownstreamOnDeny: [content-type, retry-after, cache-control, set-cookie, content-security-policy,
+            x-frame-options, x-content-type-options, referrer-policy]
+Register it before sending traffic: the AuthorizationPolicy names it.
+{{- end }}
+{{- if eq .Values.ingress.controller "ingress-nginx" }}
+Note: ingress-nginx was retired upstream in March 2026 and gets no more security fixes. Consider
+ingress.controller=traefik.
 {{- end }}

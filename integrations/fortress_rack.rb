@@ -27,6 +27,7 @@ class FortressRack
   AUTH = '/.fortress/auth'
   SEC_BODY_MAX = 64 * 1024
   RESP_MAX = 2 * 1024 * 1024
+  RESP_MAX_HEADERS = 100 # a Fortress answer has a handful; more is a broken answer
   SKIP = %w[x-original-uri x-original-url x-original-method x-forwarded-uri x-forwarded-method x-forwarded-host
             x-forwarded-for x-forwarded-proto x-forwarded-port x-forwarded-prefix x-real-ip forwarded host
             connection keep-alive proxy-connection te trailer transfer-encoding content-length expect
@@ -103,15 +104,31 @@ class FortressRack
     http = Net::HTTP.new(@base.host, @base.port, nil)   # nil: never through an HTTP(S)_PROXY from the environment
     http.use_ssl = @base.scheme == 'https'
     http.open_timeout = http.read_timeout = http.write_timeout = @timeout
+    http.ignore_eof = false                             # an answer cut off early is an error, not a short body
     req = Net::HTTPGenericRequest.new(method, !body.nil? && !body.empty?, true, path)
     req.delete('accept-encoding')
     req.delete('user-agent')
     req.delete('accept')
     headers.each { |k, v| req[k] = v }
     req.body = body if body && !body.empty?
-    res = http.start { |h| h.request(req) }
-    b = res.body.to_s
-    raise IOError, 'answer too large' if b.bytesize > RESP_MAX
+    res = http.start do |h|
+      h.request(req) do |r|
+        raise IOError, 'too many headers' if r.to_hash.sum { |_k, vs| vs.size } > RESP_MAX_HEADERS
+
+        cl = r['content-length']
+        raise IOError, 'answer too large' if cl && (cl !~ /\A\d{1,18}\z/ || cl.to_i > RESP_MAX)
+
+        buf = +''
+        r.read_body do |chunk|
+          buf << chunk
+          raise IOError, 'answer too large' if buf.bytesize > RESP_MAX
+        end
+        raise IOError, 'answer cut off' if cl && method != 'HEAD' && r.class.body_permitted? && buf.bytesize != cl.to_i
+
+        r.instance_variable_set(:@fortress_body, buf)
+      end
+    end
+    b = res.instance_variable_get(:@fortress_body).to_s
 
     [res.code.to_i, res.to_hash, b]
   end

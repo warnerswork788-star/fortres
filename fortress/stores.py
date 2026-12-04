@@ -92,8 +92,21 @@ class MemoryStore(StoreBase):
 class RedisStore(StoreBase):
     def __init__(self, url):
         import redis.asyncio as redis  # optional dependency
-        self.r = redis.from_url(url, decode_responses=True, socket_timeout=STORE_TIMEOUT,
-                                socket_connect_timeout=STORE_TIMEOUT)
+        self._new = lambda: redis.from_url(url, decode_responses=True, socket_timeout=STORE_TIMEOUT,
+                                           socket_connect_timeout=STORE_TIMEOUT)
+        self._clients = {}
+
+    @property
+    def r(self):
+        """One client per event loop: a connection belongs to the loop that opened it, and one used from another
+        loop fails ("Event loop is closed"), which would make Fortress refuse everything with the store "down"."""
+        loop = asyncio.get_running_loop()
+        c = self._clients.get(loop)
+        if c is None:
+            for old in [k for k in self._clients if k.is_closed()]:
+                del self._clients[old]
+            c = self._clients[loop] = self._new()
+        return c
 
     async def incr(self, key, ttl, amount=1):
         return (await self.multi([("i", key, ttl, amount)]))[0]

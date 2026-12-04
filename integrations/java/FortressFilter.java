@@ -61,6 +61,7 @@ public class FortressFilter implements Filter {
     static final String AUTH = "/.fortress/auth";
     static final int SEC_BODY_MAX = 64 * 1024;
     static final int RESP_MAX = 2 * 1024 * 1024;
+    static final int RESP_MAX_HEADERS = 100;     // a Fortress answer has a handful; more is a broken answer
     static final Set<String> SKIP = Set.of("x-original-uri", "x-original-url", "x-original-method",
             "x-forwarded-uri", "x-forwarded-method", "x-forwarded-host", "x-forwarded-for", "x-forwarded-proto",
             "x-forwarded-port", "x-forwarded-prefix", "x-real-ip", "forwarded", "host", "connection", "keep-alive",
@@ -294,7 +295,11 @@ public class FortressFilter implements Filter {
             }
             int code = Integer.parseInt(sp[1]);
             Map<String, List<String>> h = new LinkedHashMap<>();
+            int count = 0;
             for (String l = line(in); !l.isEmpty(); l = line(in)) {
+                if (++count > RESP_MAX_HEADERS) {
+                    throw new IOException("too many headers");
+                }
                 int i = l.indexOf(':');
                 if (i > 0) {
                     h.computeIfAbsent(l.substring(0, i).trim().toLowerCase(Locale.ROOT), k -> new ArrayList<>())

@@ -34,7 +34,28 @@ fortress:
 
 ingress:
   enabled: true
-  className: nginx             # ingress-nginx (other controllers: see examples/ for Traefik and Caddy)
+  # Which controller asks Fortress: traefik (recommended), istio, envoy-gateway (Gateway API only), or ingress-nginx (retired upstream in March 2026:
+  # no more security fixes; supported here for existing clusters). All are tested on a real cluster in CI.
+  controller: ingress-nginx
+  # How routes are declared: ingress (Ingress objects) or gateway (Gateway API HTTPRoutes attached to your
+  # Gateway; controller traefik, whose Middlewares the routes use, or envoy-gateway, which asks Fortress through a
+  # SecurityPolicy). With gateway, TLS is the Gateway's.
+  api: ingress
+  gateway:
+    parentRefs: []             # required with api=gateway, e.g. [{name: web, namespace: gateways, sectionName: https}]
+  envoyGateway:
+    namespace: envoy-gateway-system   # where Envoy Gateway runs its proxies (for the NetworkPolicy)
+    # Largest upload, refused with 413 before your app (e.g. "10Mi"). Off by default: Envoy Gateway then buffers
+    # every request in full and turns WebSockets off on the route.
+    maxRequestBody: ""
+  # controller=istio: a VirtualService on your Istio Gateway and an AuthorizationPolicy (action CUSTOM) on the gateway
+  # pods, asking Fortress through a mesh extension provider you register in istiod (see NOTES after install).
+  istio:
+    gateways: []               # required with controller=istio, e.g. [istio-ingress/web]
+    gatewayNamespace: istio-ingress          # where the gateway pods run (the AuthorizationPolicy goes there)
+    gatewaySelector: {istio: ingress}        # their labels
+    provider: fortress         # the envoyExtAuthzHttp extension provider's name in istiod's meshConfig
+  className: ""                # default: the controller's usual class (nginx / traefik)
   host: ""                     # required when enabled: your domain
   tls: []                      # e.g. [{secretName: example-com-tls, hosts: [example.com]}]
   annotations: {}              # added to the protected Ingress (e.g. cert-manager)
@@ -47,7 +68,7 @@ service:
 
 networkPolicy:
   enabled: true                # only the ingress controller (and Prometheus, if set) may talk to Fortress
-  ingressControllerNamespace: ingress-nginx
+  ingressControllerNamespace: ""   # where the controller runs; default: ingress-nginx / traefik
   prometheusNamespace: ""
 
 podDisruptionBudget:

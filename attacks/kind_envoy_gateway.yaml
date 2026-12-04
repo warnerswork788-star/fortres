@@ -1,0 +1,38 @@
+# Envoy Gateway on CI's kind cluster (controller: envoy-gateway): its proxies get a NodePort Service on 30080/30443
+# (kind maps them to the runner's 80/443), and one Gateway in the app's namespace terminates TLS with the test
+# certificate. The chart's HTTPRoutes and SecurityPolicy attach to it (ingress.api=gateway).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata: {name: kind, namespace: envoy-gateway-system}
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: NodePort
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+                - {port: 443, nodePort: 30443}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: envoy}
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef: {group: gateway.envoyproxy.io, kind: EnvoyProxy, name: kind, namespace: envoy-gateway-system}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: web, namespace: web}
+spec:
+  gatewayClassName: envoy
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: fortress.test
+      tls: {mode: Terminate, certificateRefs: [{name: fortress-test-tls}]}
+      allowedRoutes: {namespaces: {from: Same}}

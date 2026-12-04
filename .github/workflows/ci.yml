@@ -5,7 +5,9 @@
 name: CI
 on:
   push:
+    branches: [main]              # other branches are tested through their pull request (once, not twice)
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: "17 4 * * 1"          # weekly: catches newly published vulnerabilities in pinned dependencies
 permissions:
@@ -21,14 +23,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.13"]
-        store: [memory, sqlite]
+        python: ["3.11", "3.13", "3.15"]
+        store: [memory, sqlite, redis]
+    services:
+      redis:
+        image: redis:8.2-alpine
+        ports: ["6379:6379"]
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "${{ matrix.python }}"}
-      - run: pip install -r requirements-dev.txt
+      - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: TEST_STORE=${{ matrix.store }} python -m pytest -q
       - name: Deep fuzzing
         if: matrix.python == '3.13' && matrix.store == 'sqlite'
@@ -50,6 +58,10 @@ jobs:
   coverage:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    services:
+      redis:
+        image: redis:8.2-alpine
+        ports: ["6379:6379"]
     env:
       COVERAGE_RCFILE: ${{ github.workspace }}/.coveragerc
     steps:
@@ -57,11 +69,12 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "3.13"}
-      - run: pip install -r requirements-dev.txt coverage==7.18.0
-      - name: Unit tests and the attack suite (sqlite), measured together
+      - run: pip install -r requirements-dev.txt coverage==7.18.0 redis==8.2.0
+      - name: Unit tests (each store) and the attack suite (sqlite), measured together
         run: |
           coverage run -m pytest -q tests
           TEST_STORE=sqlite coverage run -m pytest -q tests
+          TEST_STORE=redis REDIS_URL=redis://127.0.0.1:6379/15 coverage run -m pytest -q tests
           coverage run attacks/run_attacks.py sqlite
       - name: Report
         run: |
@@ -121,14 +134,30 @@ jobs:
       - run: python attacks/run_attacks.py ${{ matrix.store }}
 
   kind:
-    # The Helm chart on a real Kubernetes cluster: kind, the last ingress-nginx release, Fortress's own image.
+    # The Helm chart on a real Kubernetes cluster: kind, each supported ingress controller, Fortress's own image.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        controller: [traefik, traefik-gateway, envoy-gateway, istio, ingress-nginx]
     env:
       HELM_VERSION: v3.22.1
       KIND_VERSION: v0.33.0           # go install: checked against Go's checksum database
       INGRESS_NGINX: controller-v1.15.1
       INGRESS_NGINX_SHA256: 2a3ae008c8786431115502644e77ab398fdebfb721a5d1195ed3089cde3299df
+      TRAEFIK: v3.6.2                  # the image itself is pinned by digest in attacks/kind_traefik.yaml
+      TRAEFIK_CRD_SHA256: 132c57f044e82fdb157f9c83d25c798dabb75a76b63ea9f77b34902a642f87f8
+      TRAEFIK_RBAC_SHA256: 01e592c73d42c225351fe41b40162fc77ec5239773e7d7be81d40bba08f65f27
+      TRAEFIK_GATEWAY_RBAC_SHA256: 902f7c693f7b0328e9ef8455f30990e6222a1691bb53bde0e28b18abde41f5f9
+      GATEWAY_API: v1.4.0               # the version Traefik v3.6 is built against
+      ISTIO: 1.30.9                     # Helm charts checked against the digests in Istio's chart index
+      ISTIO_BASE_SHA256: 126d1089721879cf1e374ec6064c30afd625a44b7ab9a6bced6819a91cb61763
+      ISTIO_ISTIOD_SHA256: f69f9a534f5ceee98fefda0442e73ea349099a5868433c993717bd612f680709
+      ISTIO_GATEWAY_SHA256: a24a4bafa1cc59ad93fe6650afa36deffa534eda06b1331da861d757637be2b3
+      ENVOY_GATEWAY: v1.10.0            # its Helm chart (with the Gateway API CRDs), checked by sha256
+      ENVOY_GATEWAY_SHA256: 0f72c9050c33dbaab39b865e8cb5ed77f263720b22368eda4ce687077649e659
+      CONTROLLER: ${{ matrix.controller }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with: {persist-credentials: false}
@@ -147,7 +176,7 @@ jobs:
           printf '%s\n' 'FROM fortres:ci' 'COPY echo_upstream.py /app/echo_upstream.py' \
             'CMD ["python", "-c", "import uvicorn, echo_upstream; uvicorn.run(echo_upstream.app, host=\"0.0.0.0\", port=8080, log_level=\"warning\")"]' \
             | docker build -t echo:ci -f - attacks
-      - name: Cluster with ingress-nginx
+      - name: Cluster with ${{ matrix.controller }}
         run: |
           cat > kind.yaml <<'YAML'
           kind: Cluster
@@ -156,15 +185,74 @@ jobs:
             - role: control-plane
               labels: {ingress-ready: "true"}
               extraPortMappings:
-                - {containerPort: 80, hostPort: 80}
-                - {containerPort: 443, hostPort: 443}
+                - {containerPort: HTTP_PORT, hostPort: 80}
+                - {containerPort: HTTPS_PORT, hostPort: 443}
           YAML
+          # Istio's gateway is a NodePort Service; the other controllers bind the node's ports directly.
+          if [ "$CONTROLLER" = istio ] || [ "$CONTROLLER" = envoy-gateway ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
+          else sed -i 's/HTTP_PORT/80/; s/HTTPS_PORT/443/' kind.yaml; fi
           kind create cluster --config kind.yaml --wait 120s
           kind load docker-image fortres:ci echo:ci
-          curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
-          echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
-          kubectl apply -f ingress.yaml
-          kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+          if [ "$CONTROLLER" = istio ]; then
+            for c in base istiod gateway; do
+              curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
+            done
+            printf '%s  %s\n' "$ISTIO_BASE_SHA256" base-$ISTIO.tgz "$ISTIO_ISTIOD_SHA256" istiod-$ISTIO.tgz \
+              "$ISTIO_GATEWAY_SHA256" gateway-$ISTIO.tgz | sha256sum -c
+            # attacks/kind_istio.yaml: istiod values, gateway values, the Gateway (three YAML documents)
+            awk 'BEGIN{n=0} /^---$/{n++; next} {print > ("istio-part" n ".yaml")}' attacks/kind_istio.yaml
+            mv istio-part0.yaml istiod-values.yaml && mv istio-part1.yaml gateway-values.yaml
+            mv istio-part2.yaml istio-gateway.yaml
+            helm install istio-base base-$ISTIO.tgz -n istio-system --create-namespace --wait
+            helm install istiod istiod-$ISTIO.tgz -n istio-system -f istiod-values.yaml --wait --timeout 300s
+            kubectl create namespace istio-ingress
+            helm install istio-ingress gateway-$ISTIO.tgz -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
+          elif [ "$CONTROLLER" = envoy-gateway ]; then
+            helm pull oci://docker.io/envoyproxy/gateway-helm --version $ENVOY_GATEWAY
+            echo "$ENVOY_GATEWAY_SHA256  gateway-helm-$ENVOY_GATEWAY.tgz" | sha256sum -c
+            helm install eg gateway-helm-$ENVOY_GATEWAY.tgz -n envoy-gateway-system --create-namespace --wait --timeout 300s
+          elif [ "$CONTROLLER" != ingress-nginx ]; then
+            T=https://raw.githubusercontent.com/traefik/traefik/$TRAEFIK/docs/content/reference/dynamic-configuration
+            curl -fsSLo crd.yaml $T/kubernetes-crd-definition-v1.yml
+            curl -fsSLo rbac.yaml $T/kubernetes-crd-rbac.yml
+            curl -fsSLo gwrbac.yaml $T/kubernetes-gateway-rbac.yml
+            echo "$TRAEFIK_CRD_SHA256  crd.yaml" | sha256sum -c
+            echo "$TRAEFIK_RBAC_SHA256  rbac.yaml" | sha256sum -c
+            echo "$TRAEFIK_GATEWAY_RBAC_SHA256  gwrbac.yaml" | sha256sum -c
+            mkdir gwcrd
+            G=https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/$GATEWAY_API/config/crd/standard
+            for f in gatewayclasses gateways httproutes referencegrants grpcroutes backendtlspolicies; do
+              curl -fsSLo gwcrd/$f.yaml $G/gateway.networking.k8s.io_$f.yaml
+            done
+            (cd gwcrd && sha256sum -c) <<'SUMS'
+          2f61e8c8c2289843a61d7b1bba31f8a5a46dbf20a1c54359209d638d3bd899c9  gatewayclasses.yaml
+          b0e29566bbe07fbe4ede55c2eff73865bd566f3063736ec9046224d7e20d6f88  gateways.yaml
+          c2539410dec72b793ef840f484c19d13b48210074ec801b730e9fce2c5fc825c  httproutes.yaml
+          3a59dcc699c2d01b19f13233943597f69de25420495ab3d4af7de7997bd807cc  referencegrants.yaml
+          dc114a794b2bf2565489c3182d4b173590ea01348f986daf42c7bc0505521d26  grpcroutes.yaml
+          59d7cf1d99e1337e6d6a19c6306172d8f7ff2d9f920142a88ef9ba597d6d97bb  backendtlspolicies.yaml
+          SUMS
+            kubectl apply -f crd.yaml
+            kubectl apply --server-side -f gwcrd/
+            kubectl wait --for condition=established crd --all --timeout=60s
+            kubectl create namespace traefik
+            # Permissions before the controller starts. The upstream bindings name another account and namespace.
+            sed 's/namespace: default/namespace: traefik/' rbac.yaml | kubectl apply -f -
+            sed -e 's/namespace: default/namespace: traefik/' -e 's/name: traefik-controller/name: traefik-ingress-controller/' \
+              gwrbac.yaml | kubectl apply -f -
+            kubectl apply -f attacks/kind_traefik.yaml
+            kubectl -n traefik wait --for=condition=ready pod -l app=traefik --timeout=180s
+          else
+            curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
+            echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
+            kubectl apply -f ingress.yaml
+            kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+            # A ready controller pod isn't yet a listening admission webhook: wait until it accepts an Ingress.
+            for i in $(seq 60); do
+              kubectl create ingress probe --rule=probe.test/=probe:80 --dry-run=server -o name >/dev/null 2>&1 && break
+              sleep 2
+            done
+          fi
       - name: The app, a TLS certificate, and the chart
         run: |
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fortress.test \
@@ -176,13 +264,34 @@ jobs:
           kubectl -n web expose deployment echo --port 8080
           echo "GW_SECRET=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
           GW=$(grep GW_SECRET "$GITHUB_ENV" | tail -1 | cut -d= -f2)
-          helm install fortress charts/fortress --namespace web --wait --timeout 180s \
+          if [ "$CONTROLLER" = istio ]; then
+            # The Gateway's certificate lives next to the gateway pods.
+            kubectl -n istio-ingress create secret tls fortress-test-tls --cert tls.crt --key tls.key
+            kubectl apply -f istio-gateway.yaml
+            ROUTES=(--set ingress.controller=istio --set 'ingress.istio.gateways[0]=istio-ingress/web')
+          elif [ "$CONTROLLER" = envoy-gateway ]; then
+            kubectl apply -f attacks/kind_envoy_gateway.yaml
+            ROUTES=(--set ingress.controller=envoy-gateway --set ingress.api=gateway
+                    --set 'ingress.gateway.parentRefs[0].name=web' --set 'ingress.gateway.parentRefs[0].sectionName=https')
+          elif [ "$CONTROLLER" = traefik-gateway ]; then
+            kubectl apply -f attacks/kind_gateway.yaml
+            ROUTES=(--set ingress.controller=traefik --set ingress.api=gateway
+                    --set 'ingress.gateway.parentRefs[0].name=web' --set 'ingress.gateway.parentRefs[0].sectionName=https')
+          else
+            ROUTES=(--set ingress.controller=$CONTROLLER --set 'ingress.tls[0].secretName=fortress-test-tls'
+                    --set 'ingress.tls[0].hosts[0]=fortress.test')
+          fi
+          helm install fortress charts/fortress --namespace web --wait --timeout 180s "${ROUTES[@]}" \
             --set image.repository=fortres --set image.tag=ci \
             --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$GW \
             --set fortress.allowedHosts=fortress.test --set fortress.trustedProxies=10.244.0.0/16 \
-            --set ingress.host=fortress.test --set ingress.app.service=echo --set ingress.app.port=8080 \
-            --set 'ingress.tls[0].secretName=fortress-test-tls' --set 'ingress.tls[0].hosts[0]=fortress.test'
+            --set ingress.host=fortress.test --set ingress.app.service=echo --set ingress.app.port=8080
           kubectl -n web wait --for=condition=available deployment/echo --timeout=120s
+          # Ready pods aren't yet routes: the controller picks up endpoints and Middlewares a few seconds later.
+          for i in $(seq 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' --cacert tls.crt https://fortress.test/.fortress/challenge)" = 200 ] && break
+            sleep 2
+          done
       - run: pip install -r requirements-dev.txt
       - name: Attacks through the cluster
         run: python attacks/kind_smoke.py https://fortress.test tls.crt "$GW_SECRET"
@@ -200,6 +309,24 @@ jobs:
           kubectl get pods -A -o wide
           kubectl -n web logs deployment/fortress --tail=200 || true
           kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
+          kubectl -n traefik logs -l app=traefik --tail=300 || true
+          if [ "$CONTROLLER" = envoy-gateway ]; then
+            kubectl -n envoy-gateway-system logs deployment/envoy-gateway --tail=100 || true
+            kubectl -n envoy-gateway-system logs -l gateway.envoyproxy.io/owning-gateway-name=web --all-containers --tail=200 || true
+            kubectl get gateways,httproutes,securitypolicies -A -o yaml || true
+          fi
+          if [ "$CONTROLLER" = istio ]; then
+            kubectl -n istio-ingress logs -l istio=ingress --tail=200 || true
+            kubectl get virtualservices,authorizationpolicies,gateways.networking.istio.io -A -o yaml || true
+          fi
+          if [ "$CONTROLLER" != ingress-nginx ]; then
+            kubectl get middlewares.traefik.io -A -o yaml || true
+            kubectl get gateways,httproutes -A -o yaml || true
+            kubectl -n web get svc,endpointslices,ingress -o yaml || true
+            kubectl -n traefik port-forward deploy/traefik 9000:8080 >/dev/null 2>&1 &
+            sleep 3
+            curl -s http://127.0.0.1:9000/api/rawdata | python -m json.tool || true
+          fi
 
   helm:
     runs-on: ubuntu-24.04
@@ -221,11 +348,22 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -yq nginx
           sudo systemctl stop nginx || true
+      - name: Install Traefik (the chart's Traefik objects run on a real Traefik)
+        run: |
+          curl -fsSLo traefik.tgz https://github.com/traefik/traefik/releases/download/v3.6.2/traefik_v3.6.2_linux_amd64.tar.gz
+          echo "edc04e863795d741bdba8d70fbc1fd721b16edace829f8f25b0e13a9a34cb134  traefik.tgz" | sha256sum -c
+          sudo tar xzf traefik.tgz -C /usr/local/bin traefik && rm traefik.tgz
       - run: pip install -r requirements-dev.txt
       - name: Lint, hardening checks, unsafe values refused
-        run: python attacks/check_chart.py "$RUNNER_TEMP/chart.yaml"
+        run: python attacks/check_chart.py "$RUNNER_TEMP/chart.yaml" "$RUNNER_TEMP/chart-traefik.yaml" "$RUNNER_TEMP/chart-gateway.yaml"
       - name: The rendered chart, attacked through ingress-nginx
         run: K8S_MANIFEST="$RUNNER_TEMP/chart.yaml" PHASES=k8s-ingress-nginx python attacks/run_attacks.py memory
+      - name: The rendered chart, attacked through Traefik
+        env: {TRAEFIK_BIN: /usr/local/bin/traefik}
+        run: K8S_TRAEFIK_MANIFEST="$RUNNER_TEMP/chart-traefik.yaml" PHASES=k8s-traefik python attacks/run_attacks.py memory
+      - name: The rendered chart with Gateway API routes, attacked through Traefik
+        env: {TRAEFIK_BIN: /usr/local/bin/traefik}
+        run: K8S_TRAEFIK_MANIFEST="$RUNNER_TEMP/chart-gateway.yaml" PHASES=k8s-traefik python attacks/run_attacks.py memory
 
   docker:
     runs-on: ubuntu-24.04

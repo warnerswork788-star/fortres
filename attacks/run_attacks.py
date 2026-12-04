@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import httpx
@@ -2537,7 +2538,7 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
 
 
 MIDDLEWARE = ("asgi", "wsgi", "express", "go", "php", "ruby", "java")
-NO_WEBSOCKETS = ("wsgi", "php", "ruby", "java")     # these fixtures relay plain HTTP only (FA12 skipped)
+NO_WEBSOCKETS = ("wsgi", "php", "ruby", "java")     # these fixtures relay plain HTTP only (FA12b skipped)
 ENVOY_PINNED = "envoyproxy/envoy:v1.36-latest@sha256:93e25ef06d87a908a1114e8dff9a2b3a3046fbbfda7e644d448d752332633de6"
 ENVOY_IMAGE = os.getenv("ENVOY_IMAGE", ENVOY_PINNED)   # CI pulls ENVOY_PINNED (one line: the workflow greps it)
 
@@ -2592,14 +2593,73 @@ def _build(kind, workdir):
         _BUILT[kind] = [os.path.join(out, "mwgo")]
     elif kind == "java":
         cp = os.path.join(out, "cp.txt")
-        subprocess.run(["mvn", "-q", "-B", "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
-                        "dependency:build-classpath", "-Dmdep.outputFile=" + cp], check=True, capture_output=True)
+        for attempt in range(3):                   # Maven Central drops connections now and then
+            # The plugin by its full, pinned name: the short "dependency:" needs a metadata download, and Maven
+            # remembers a failed one ("No plugin found for prefix"); -U on a retry makes it ask again.
+            r = subprocess.run(["mvn", "-q", "-B"] + (["-U"] if attempt else []) + [
+                                "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
+                                "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath",
+                                "-Dmdep.outputFile=" + cp], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            time.sleep(5 * (attempt + 1))
+        else:
+            raise RuntimeError("maven could not resolve the Jetty classpath:\n" + (r.stdout + r.stderr)[-3000:])
         cls = os.path.join(out, "classes")
         subprocess.run(["javac", "-d", cls, "-cp", open(cp).read().strip(),
                         os.path.join(ROOT, "integrations", "java", "FortressFilter.java"),
                         os.path.join(ROOT, "attacks", "mw_java", "Relay.java")], check=True, capture_output=True)
         _BUILT[kind] = ["java", "-cp", cls + os.pathsep + open(cp).read().strip(), "Relay"]
     return _BUILT[kind]
+
+
+def _traefik_from_chart(manifest, fortress_port, app_port):
+    """What Traefik's Kubernetes providers make of the Helm chart's objects (ingress.controller=traefik), as a file-
+    provider configuration for a real Traefik: the chart's Middlewares as they are, each Ingress path as a router
+    (Prefix -> PathPrefix, Exact -> Path) with the middlewares its annotation names, in that order."""
+    import yaml
+    docs = [d for d in yaml.safe_load_all(open(manifest)) if d]
+    fortress_svc = next(d["metadata"]["name"] for d in docs if d["kind"] == "Service")
+    mws = {}
+    for d in docs:
+        if d["kind"] == "Middleware":
+            spec = json.loads(json.dumps(d["spec"]))
+            if "forwardAuth" in spec:
+                spec["forwardAuth"]["address"] = re.sub(r"^http://[^/]+", "http://127.0.0.1:%d" % fortress_port,
+                                                        spec["forwardAuth"]["address"])
+            mws[d["metadata"]["name"]] = spec
+    routers = {}
+    for d in docs:
+        if d["kind"] != "Ingress":
+            continue
+        ann = d["metadata"].get("annotations", {}).get("traefik.ingress.kubernetes.io/router.middlewares", "")
+        refs = [m.split("@")[0] for m in ann.split(",") if m]          # <namespace>-<name>@kubernetescrd
+        names = [next(n for n in mws if r.endswith("-" + n)) for r in refs]
+        for rule in d["spec"]["rules"]:
+            for i, path in enumerate(rule["http"]["paths"]):
+                match = ("PathPrefix(`%s`)" if path["pathType"] == "Prefix" else "Path(`%s`)") % path["path"]
+                svc = "fortress" if path["backend"]["service"]["name"] == fortress_svc else "app"
+                r = {"rule": "Host(`127.0.0.1`) && " + match, "service": svc}
+                if names:
+                    r["middlewares"] = names
+                routers["%s-%d" % (d["metadata"]["name"], i)] = r
+    for d in docs:                     # Gateway API: each HTTPRoute match as a router, ExtensionRef filters in order
+        if d["kind"] != "HTTPRoute":
+            continue
+        for ri, rule in enumerate(d["spec"]["rules"]):
+            names = [f["extensionRef"]["name"] for f in rule.get("filters", []) if f["type"] == "ExtensionRef"]
+            if any(f["type"] != "ExtensionRef" for f in rule.get("filters", [])):
+                raise ValueError("unexpected HTTPRoute filter: %r" % rule["filters"])
+            backend = rule["backendRefs"][0]["name"]
+            for mi, m in enumerate(rule["matches"]):
+                match = ("PathPrefix(`%s`)" if m["path"]["type"] == "PathPrefix" else "Path(`%s`)") % m["path"]["value"]
+                r = {"rule": "Host(`127.0.0.1`) && " + match, "service": "fortress" if backend == fortress_svc else "app"}
+                if names:
+                    r["middlewares"] = names
+                routers["%s-%d-%d" % (d["metadata"]["name"], ri, mi)] = r
+    return {"http": {"middlewares": mws, "routers": routers, "services": {
+        "fortress": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:%d" % fortress_port}]}},
+        "app": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:%d" % app_port}]}}}}}
 
 
 class Proxy:
@@ -2613,12 +2673,18 @@ class Proxy:
             return self._envoy(fortress_port, app_port)
         if kind == "haproxy":
             return self._haproxy(fortress_port, app_port)
+        dyn = None
+        if kind == "ktraefik":                     # the Helm chart's Traefik objects (see _traefik_from_chart)
+            import yaml
+            dyn = yaml.safe_dump(_traefik_from_chart(os.environ["K8S_TRAEFIK_MANIFEST"], fortress_port, app_port))
+            kind = self.kind = "traefik"
         src = None if kind == "traefik" else open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
         src = src and src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
             "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
         if kind == "traefik":
             # the shipped dynamic config; static config = one entry point whose load balancer is the harness
-            dyn = open(os.path.join(ROOT, "examples", "traefik.yml")).read()
+            if dyn is None:
+                dyn = open(os.path.join(ROOT, "examples", "traefik.yml")).read()
             dyn = dyn.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
                 "127.0.0.1:3000", "127.0.0.1:%d" % app_port).replace("example.com", "127.0.0.1")
             open(os.path.join(self.dir, "dynamic.yml"), "w").write(dyn)
@@ -2725,7 +2791,10 @@ class Proxy:
         elif kind == "express":
             cmd = ["node", os.path.join(ROOT, "attacks", "mw_express.js")]
         elif kind == "php":
-            cmd = ["php", "-S", "127.0.0.1:%d" % self.port, os.path.join(ROOT, "attacks", "mw_php_relay.php")]
+            # The relay reads php://input itself; PHP's own POST parsing of an oversized body (post_max_size) has
+            # crashed the development server (SIGSEGV) in CI, and a relay has no use for it.
+            cmd = ["php", "-d", "enable_post_data_reading=0", "-S", "127.0.0.1:%d" % self.port,
+                   os.path.join(ROOT, "attacks", "mw_php_relay.php")]
             env["PHP_CLI_SERVER_WORKERS"] = "8"
         elif kind == "ruby":
             cmd = ["ruby", "-S", "puma", "-q", "-b", "tcp://127.0.0.1:%d" % self.port, "-t", "8:16",
@@ -2798,7 +2867,8 @@ class FAStack:
     """What the attacks see as S: the proxy's port; stop() stops proxy and Fortress."""
     def __init__(self, store, kind, app_port):
         global FS
-        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
+        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else
+                 "traefik" if kind == "ktraefik" else kind, "GATEWAY_SECRET": GW_SECRET,
                  "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"}
         if kind == "envoy":
             # The attacks play "a load balancer in front of Envoy" by sending X-Forwarded-For. Envoy appends the
@@ -2964,13 +3034,17 @@ def _():
     codes = [code(c.get("/p", headers=NAV)) for _ in range(90)]
     expect(429 in codes or 403 in codes, "no rate limit through the proxy")
 
-@fa_attack("FA12 WebSockets: refused without session or from a foreign origin, work when verified")
+@fa_attack("FA12 WebSockets: refused without session or from a foreign origin")
 def _():
     m = tag()
     expect(ws_refused("/ws/" + m), "websocket without session accepted")
     ip, tok = ws_session()
     expect(ws_refused("/ws/" + m, ip=ip, tok=tok, origin="https://evil.example"), "foreign origin accepted")
     expect(not reached(m), "refused websocket reached the app")
+
+@fa_attack("FA12b WebSockets: work when verified")
+def _():
+    ip, tok = ws_session()
     with ws_open("/ws/ok", ip=ip, tok=tok) as w:
         w.send("hi")
         expect(w.recv(timeout=5) == "hi", "verified websocket broken")
@@ -3127,6 +3201,60 @@ def _():
     r = c.get("/p/" + m)
     expect(r.status_code == 503 and not reached(m), "with Fortress down: %s, reached=%s" % (r.status_code, bool(reached(m))))
     expect(client().get("/.fortress/page").status_code == 503, "check page served without Fortress")
+
+_OK_HEAD = b"HTTP/1.1 200 OK\r\nx-fortress-verified: 1\r\nx-fortress-crawler: none\r\n"
+BROKEN_ANSWERS = {                       # all would read as "let it through" if a port trusted a damaged answer
+    "garbage status line": b"SPDY/9 yes\r\n\r\n",
+    "non-numeric status": b"HTTP/1.1 OK fine\r\n\r\n",
+    "declared answer over 2 MiB": _OK_HEAD + b"content-length: 3000000\r\n\r\nok",
+    "chunked answer over 2 MiB": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\n2dc6c0\r\n" + b"x" * 4096,
+    "answer cut off": _OK_HEAD + b"content-length: 100\r\n\r\nshort",
+    "chunked answer cut off": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\n64\r\nshort",
+    "bad chunk size": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\nzz\r\n",
+    "150 headers": _OK_HEAD + b"x-pad: 1\r\n" * 150 + b"content-length: 0\r\n\r\n",
+}
+
+@mw_attack("MW06 a damaged or hostile answer from Fortress fails closed (runs after MW05: Fortress is down)")
+def _():
+    import socketserver
+
+    class Fake(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+    answer = [b""]
+
+    class H(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(3)
+            buf = b""
+            try:
+                while b"\r\n\r\n" not in buf:
+                    d = self.request.recv(65536)
+                    if not d:
+                        return
+                    buf += d
+                self.request.sendall(answer[0])
+            except OSError:
+                pass
+    FS.stop()                                              # MW05 normally did this already
+    srv = Fake(("127.0.0.1", FS.port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        c = client()
+        bad = []
+        for name, raw in BROKEN_ANSWERS.items():
+            answer[0] = raw
+            m = tag()
+            try:
+                st = c.get("/p/" + m).status_code
+            except httpx.HTTPError as e:
+                st = type(e).__name__
+            if st != 503 or reached(m):
+                bad.append("%s -> %s%s" % (name, st, ", reached the app" if reached(m) else ""))
+        expect(not bad, "; ".join(bad))
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 # ------------------------------------------------------------------ runner
@@ -3570,8 +3698,27 @@ def _():
     expect("admin from 10.1.2.3" in S.logtext(), "admin changes are not in the log")
 
 
+def _dead_processes():
+    """The stack's processes that have exited, with their exit code and the end of their log: a fixture that dies
+    mid-phase shows up as connection errors in every later attack, so say why once."""
+    out = []
+    proxy = getattr(S, "proxy", None)
+    for what, proc, log in (("fixture/proxy", getattr(proxy, "p", None), getattr(proxy, "log", None)),
+                            ("fortress", getattr(FS, "p", None) if FS is not None else None,
+                             getattr(FS, "log", None) if FS is not None else None)):
+        if proc is not None and proc.poll() is not None:
+            tail = ""
+            try:
+                tail = open(log.name, errors="replace").read()[-2000:] if log is not None else ""
+            except OSError:
+                pass
+            out.append("%s exited with code %s; its log ends:\n%s" % (what, proc.returncode, tail))
+    return out
+
+
 def _run_list(label, attacks):
     results = []
+    told = False
     try:
         for name, fn in attacks:
             t0 = time.time()
@@ -3580,6 +3727,10 @@ def _run_list(label, attacks):
                 results.append((label, name, True, ""))
             except Exception as e:                       # noqa: BLE001
                 results.append((label, name, False, "%s: %s" % (type(e).__name__, e)))
+                if not told:
+                    for d in _dead_processes():
+                        told = True
+                        print("DIAG [%s] %s" % (label, d), flush=True)
             print("%s [%s] %s (%.1fs)%s" % ("PASS" if results[-1][2] else "FAIL", label, name,
                                             time.time() - t0, "" if results[-1][2] else "  <-- " + results[-1][3]),
                   flush=True)
@@ -3603,18 +3754,19 @@ def run(store):
                                           (store + "+caddy", False, FORWARD + FA_LAST, "caddy"),
                                           (store + "+k8s-ingress-nginx", False, FORWARD + FA_LAST, "ingress"),
                                           (store + "+traefik", False, FORWARD + FA_LAST, "traefik"),
+                                          (store + "+k8s-traefik", False, FORWARD + FA_LAST, "ktraefik"),
                                           (store + "+envoy", False, FORWARD + FA_LAST, "envoy"),
                                           (store + "+haproxy", False, FORWARD + FA_LAST, "haproxy"),
                                           (store + "+asgi", False, FORWARD + MIDDLEWARE_ATTACKS, "asgi"),
-                                          (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "wsgi"),
                                           (store + "+express", False, FORWARD + MIDDLEWARE_ATTACKS, "express"),
                                           (store + "+go", False, FORWARD + MIDDLEWARE_ATTACKS, "go"),
-                                          (store + "+php", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+php", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "php"),
-                                          (store + "+ruby", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+ruby", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "ruby"),
-                                          (store + "+java", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+java", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "java"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
                                           (store + "+observe", False, OBSERVE, "observe"),
@@ -3624,19 +3776,22 @@ def run(store):
                                             "GATEWAY_SECRET": GW_SECRET})):
         if not attacks or (os.getenv("PHASES") and label.split("+")[-1] not in os.getenv("PHASES").split(",")):
             continue
-        if extra in ("nginx", "caddy", "ingress", "traefik", "envoy", "haproxy") + MIDDLEWARE:
+        if extra in ("nginx", "caddy", "ingress", "traefik", "ktraefik", "envoy", "haproxy") + MIDDLEWARE:
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
             if extra in NO_WEBSOCKETS:
-                print("SKIP [%s] FA12 WebSockets: not relayed by the %s fixture" % (label, extra))
+                print("SKIP [%s] FA12b WebSockets: not relayed by the %s fixture (FA12, refusals, still runs)" % (label, extra))
             if extra in MIDDLEWARE and not middleware_available(extra):
                 print("SKIP [%s] %s not installed" % (label, extra))
+                continue
+            if extra == "ktraefik" and not os.getenv("K8S_TRAEFIK_MANIFEST"):
+                print("SKIP [%s] needs K8S_TRAEFIK_MANIFEST (the chart rendered by attacks/check_chart.py)" % label)
                 continue
             if extra == "envoy" and not envoy_available():
                 print("SKIP [%s] envoy image not available (docker pull %s)" % (label, ENVOY_IMAGE))
                 continue
             if extra not in MIDDLEWARE + ("envoy",) and not shutil.which(
-                    {"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
+                    {"ingress": "nginx", "traefik": TRAEFIK_BIN, "ktraefik": TRAEFIK_BIN}.get(extra, extra)):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
             UP = UP or echo_upstream.start()
