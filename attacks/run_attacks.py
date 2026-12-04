@@ -10,6 +10,7 @@ For test isolation every attack uses its own client IP, sent through X-Forwarded
 Passing every attack is evidence, not proof: it only shows these specific attacks fail.
 """
 import base64
+import collections
 import concurrent.futures as cf
 import hashlib
 import hmac
@@ -2817,7 +2818,8 @@ def _():
     c = client()
     gw_login(c)
     codes = [code(c.get("/page/%d" % i, headers=NAV)) for i in range(60)]
-    expect(any(x in (403, 429) for x in codes), "60 page loads in seconds all served")
+    expect(any(x in (403, 429) for x in codes), "60 page loads in seconds not paced: %s"
+           % sorted(collections.Counter(codes).items()))
 
 @fa_attack("FA16 banned visitor still gets the check page (appeal), with a harder challenge")
 def _():
