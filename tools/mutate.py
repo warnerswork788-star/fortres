@@ -11,7 +11,8 @@ import ast
 import concurrent.futures as cf
 import os
 import shutil
-import subprocess
+# A developer tool: it runs the test command on copies of this repo.
+import subprocess  # nosec B404
 import sys
 import tempfile
 
