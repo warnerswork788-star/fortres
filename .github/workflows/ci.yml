@@ -120,6 +120,86 @@ jobs:
       - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: python attacks/run_attacks.py ${{ matrix.store }}
 
+  kind:
+    # The Helm chart on a real Kubernetes cluster: kind, the last ingress-nginx release, Fortress's own image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HELM_VERSION: v3.22.1
+      KIND_VERSION: v0.33.0           # go install: checked against Go's checksum database
+      INGRESS_NGINX: controller-v1.15.1
+      INGRESS_NGINX_SHA256: 2a3ae008c8786431115502644e77ab398fdebfb721a5d1195ed3089cde3299df
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: kind and helm
+        run: |
+          go install sigs.k8s.io/kind@$KIND_VERSION && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          sha256sum -c helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          tar xzf helm-$HELM_VERSION-linux-amd64.tar.gz && sudo mv linux-amd64/helm /usr/local/bin/helm
+      - name: Images (Fortress, and the echo app standing in for yours)
+        run: |
+          docker build -t fortres:ci .
+          printf '%s\n' 'FROM fortres:ci' 'COPY echo_upstream.py /app/echo_upstream.py' \
+            'CMD ["python", "-c", "import uvicorn, echo_upstream; uvicorn.run(echo_upstream.app, host=\"0.0.0.0\", port=8080, log_level=\"warning\")"]' \
+            | docker build -t echo:ci -f - attacks
+      - name: Cluster with ingress-nginx
+        run: |
+          cat > kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              labels: {ingress-ready: "true"}
+              extraPortMappings:
+                - {containerPort: 80, hostPort: 80}
+                - {containerPort: 443, hostPort: 443}
+          YAML
+          kind create cluster --config kind.yaml --wait 120s
+          kind load docker-image fortres:ci echo:ci
+          curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
+          echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
+          kubectl apply -f ingress.yaml
+          kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+      - name: The app, a TLS certificate, and the chart
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fortress.test \
+            -addext subjectAltName=DNS:fortress.test -keyout tls.key -out tls.crt
+          echo "127.0.0.1 fortress.test" | sudo tee -a /etc/hosts
+          kubectl create namespace web
+          kubectl -n web create secret tls fortress-test-tls --cert tls.crt --key tls.key
+          kubectl -n web create deployment echo --image echo:ci --port 8080
+          kubectl -n web expose deployment echo --port 8080
+          echo "GW_SECRET=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          GW=$(grep GW_SECRET "$GITHUB_ENV" | tail -1 | cut -d= -f2)
+          helm install fortress charts/fortress --namespace web --wait --timeout 180s \
+            --set image.repository=fortres --set image.tag=ci \
+            --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$GW \
+            --set fortress.allowedHosts=fortress.test --set fortress.trustedProxies=10.244.0.0/16 \
+            --set ingress.host=fortress.test --set ingress.app.service=echo --set ingress.app.port=8080 \
+            --set 'ingress.tls[0].secretName=fortress-test-tls' --set 'ingress.tls[0].hosts[0]=fortress.test'
+          kubectl -n web wait --for=condition=available deployment/echo --timeout=120s
+      - run: pip install -r requirements-dev.txt
+      - name: Attacks through the cluster
+        run: python attacks/kind_smoke.py https://fortress.test tls.crt "$GW_SECRET"
+      - name: NetworkPolicy - other pods in the cluster can't reach Fortress
+        run: |
+          out=$(kubectl -n web run netpol-probe --rm -i --restart=Never --image fortres:ci --command -- \
+            python -c "import socket; socket.create_connection(('fortress.web.svc.cluster.local', 8000), 5); print('reached')" 2>&1) || true
+          echo "$out"
+          if echo "$out" | grep -q reached; then echo "a random pod reached Fortress"; exit 1; fi
+          echo "$out" | grep -qiE "timed out|timeout" || { echo "probe failed for another reason"; exit 1; }
+      - name: Logs
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl -n web logs deployment/fortress --tail=200 || true
+          kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
+
   helm:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
