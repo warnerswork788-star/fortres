@@ -1,5 +1,5 @@
 # Every push and pull request: unit tests, static analysis, dependency audit, the full attack suite (through real
-# nginx, Caddy and Traefik, through the drop-in middleware for ASGI, WSGI and Express, and against Redis with several
+# nginx, Caddy, Traefik, Envoy, HAProxy and Apache, through the drop-in middleware for ASGI, WSGI and Express, and against Redis with several
 # Fortress copies) and the Docker image.
 name: CI
 on:
