@@ -69,6 +69,11 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "3.13"}
+      - name: Maven downloads (the Java middleware's Jetty), cached so jobs don't all hit Maven Central at once
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ hashFiles('attacks/mw_java/pom.xml') }}
       - run: pip install -r requirements-dev.txt coverage==7.18.0 redis==8.2.0
       - name: Unit tests (each store) and the attack suite (sqlite), measured together
         run: |
@@ -130,6 +135,11 @@ jobs:
         run: npm install --prefix ../node --no-save --ignore-scripts express@5.3.0
       - name: Puma, for the Rack middleware (Go, PHP, Java and Maven come with the runner image)
         run: sudo gem install --no-document puma:8.1.4 rack:3.2.9 rackup:2.3.1
+      - name: Maven downloads (the Java middleware's Jetty), cached so jobs don't all hit Maven Central at once
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ hashFiles('attacks/mw_java/pom.xml') }}
       - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: python attacks/run_attacks.py ${{ matrix.store }}
 
