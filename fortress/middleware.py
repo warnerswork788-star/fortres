@@ -144,6 +144,7 @@ class Fortress:
         add("rl_prev", ("g", "%s:%s:%d" % (rkey, ip, b - 1)))
         if public:
             add("gl", ("i", "gl:%d" % int(now), 3, 1))
+            add("gl_prev", ("g", "gl:%d" % (int(now) - 1)))
             add("ok", ("x", "ok:" + ip))
             if not forced:              # forced traffic can't use up the visitor's overload share
                 add("ov", ("i", "ov:%s:%d" % (ip, b), 2 * W, 1))
@@ -151,6 +152,7 @@ class Fortress:
         # Challenge GETs are free to serve and can be embedded by any page, so they never touch this counter.
         if path == SEC + "/verify" and method == "POST" and not forced:
             add("rs", ("i", "rs:%s:%d" % (ip, int(now // 60)), 120, 1))
+            add("rs_prev", ("g", "rs:%s:%d" % (ip, int(now // 60) - 1)))
         if sid and upstream and nav:    # page loads: pace (people read pages) and budget (re-verify)
             add("nv", ("i", "nv:%s:%d" % (sid, int(now // 60)), 120, 1))
             add("nv_prev", ("g", "nv:%s:%d" % (sid, int(now // 60) - 1)))
@@ -191,11 +193,15 @@ class Fortress:
 
         # fair load shedding: when overloaded, every unknown IP gets a small fixed share instead of
         # everyone being locked out. IPs that completed verification recently keep full service.
-        if public and g("gl") > GLOBAL_RATE_MAX and not g("ok", False):
-            if forced or g("gl") > OVERLOAD_CEILING * GLOBAL_RATE_MAX or g("ov") > OVERLOAD_IP_MAX:
+        # Sliding estimate here too: a per-second count restarts at zero each second, so a flood would let the
+        # first requests of every second through as if there were no overload.
+        gl = g("gl_prev") * (1 - now % 1) + g("gl") if public else 0
+        if public and gl > GLOBAL_RATE_MAX and not g("ok", False):
+            if forced or gl > OVERLOAD_CEILING * GLOBAL_RATE_MAX or g("ov") > OVERLOAD_IP_MAX:
                 return 503, "Busy, retry shortly.", 5
 
-        if g("rs") > AUTH_RATE_MAX:
+        # Sliding window: with fixed minutes a bot timing the boundary could mint 2x AUTH_RATE_MAX sessions.
+        if g("rs_prev") * (1 - (now % 60) / 60) + g("rs") > AUTH_RATE_MAX:
             await hit(1, "auth-rate-limit")
             return 429, "Too many requests."
 

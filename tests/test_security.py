@@ -971,3 +971,40 @@ def test_gateway_response_headers_hsts_and_stripping():
     assert plain["nosniff"] == "nosniff" and plain["powered"] is None and plain["server"] in (None, "")
     assert plain["cookies"] == ["app=1; Path=/"]                 # the app can't plant Fortress's cookie
     assert plain["cache"].startswith("private")
+
+
+# ---------------------------------------------------------------- limits hold across window boundaries
+def _clock(monkeypatch, start):
+    t = [start]
+    monkeypatch.setattr(F.time, "time", lambda: t[0])
+    return t
+
+
+def test_session_minting_cap_holds_across_minute_boundary(monkeypatch):
+    """A bot that times the minute boundary must not mint 2x AUTH_RATE_MAX sessions (found by attack B17)."""
+    patch(monkeypatch, "RATE_LIMIT_MAX", 10_000)                         # isolate the session cap under test
+    t = _clock(monkeypatch, (int(time.time()) // 60 + 1) * 60 - 0.5)    # half a second before a new minute
+    ip = "10.77.%d.%d" % divmod(_ip[0] % 60000 + 1, 250)
+    _ip[0] += 1
+    minted = 0
+    for i in range(2 * F.AUTH_RATE_MAX):
+        if i == F.AUTH_RATE_MAX - 2:
+            t[0] += 1.0                                                     # 0.5 s into the next minute
+        minted += login(client(ip=ip))[0] is not None
+    assert minted <= F.AUTH_RATE_MAX, minted
+
+
+def test_overload_detected_just_after_a_second_boundary(monkeypatch):
+    """Overload is judged on a sliding second: a flood can't slip forced requests in at the start of each second
+    (found by attack O03)."""
+    t = _clock(monkeypatch, int(time.time()) + 0.9)
+
+    async def run():
+        for _ in range(F.GLOBAL_RATE_MAX + 50):
+            await F.store.incr("gl:%d" % int(t[0]), 3)
+        t[0] += 0.15                                                         # 0.05 s into the next second
+        h = {"host": "127.0.0.1", "user-agent": "pytest", "sec-fetch-site": "cross-site", "accept": "text/html"}
+        ctx = {"upstream": F.GATEWAY, "open": False, "addr": "10.78.0.1"}
+        return await F.Fortress(None).gate("10.78.0.1", "/", "GET", h, set(), ctx)
+    v = asyncio.run(run())
+    assert v is not None and v[0] == 503, v

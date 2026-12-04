@@ -492,14 +492,19 @@ jobs:
           # Fortress's port is on this machine only; the app publishes none.
           test "$(docker port "$fortress")" = "8000/tcp -> 127.0.0.1:8000"
           test -z "$(docker port "$app")"
+          # Requests arrive as the guide's HTTPS proxy sends them: from Docker's network, naming the visitor.
+          px=(-H "Host: example.com" -H "X-Forwarded-For: 203.0.113.9")
           # 1. A bot gets the check page, not the app.
-          code=$(curl -s -o "$RUNNER_TEMP/page.html" -w "%{http_code}" -H "Host: example.com" -H "Accept: text/html" http://127.0.0.1:8000/)
+          code=$(curl -s -o "$RUNNER_TEMP/page.html" -w "%{http_code}" "${px[@]}" -H "Accept: text/html" http://127.0.0.1:8000/)
           test "$code" = 401
           ! grep -qi "nginx" "$RUNNER_TEMP/page.html"
           # 3. A scanner probe is answered 404 and banned.
-          test "$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" http://127.0.0.1:8000/.env)" = 404
+          test "$(curl -s -o /dev/null -w "%{http_code}" "${px[@]}" http://127.0.0.1:8000/.env)" = 404
           sleep 1
-          docker logs "$fortress" 2>&1 | grep -q "temporary ban"
+          docker logs "$fortress" 2>&1 | grep -q "temporary ban who=203.0.113.9"
+          # ...and only that visitor: another visitor is still served the check page, not refused.
+          test "$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" -H "X-Forwarded-For: 198.51.100.7" \
+                  -H "Accept: text/html" http://127.0.0.1:8000/)" = 401
           # Started cleanly and is still running.
           ! docker logs "$fortress" 2>&1 | grep -q Traceback
           test "$(docker inspect -f '{{.State.Running}}' "$fortress")" = true
