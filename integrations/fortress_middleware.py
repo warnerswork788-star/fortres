@@ -371,9 +371,13 @@ class _SyncClient:
                     conn.putheader("content-length", str(len(body)))
                 conn.endheaders(body or None)
                 resp = conn.getresponse()
+                if resp.length is not None and resp.length > RESP_MAX:
+                    raise FortressUnavailable("answer too large")
                 data = resp.read(RESP_MAX + 1)
                 if len(data) > RESP_MAX:
                     raise FortressUnavailable("answer too large")
+                if resp.length:                       # read(n) returns short instead of raising when the answer is cut off
+                    raise FortressUnavailable("answer cut off")
                 hdrs = [(k.lower(), v) for k, v in resp.getheaders()]
                 if resp.will_close:
                     conn.close()
