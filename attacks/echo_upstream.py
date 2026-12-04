@@ -31,7 +31,8 @@ def _record(scope, method, body=b""):
         target += "?" + scope["query_string"].decode("latin1")
     rec = {"method": method, "target": target,
            "headers": [[k.decode("latin1").lower(), v.decode("latin1")] for k, v in scope["headers"]],
-           "body_len": len(body), "body_sha": hashlib.sha256(body).hexdigest()}
+           "body_len": len(body), "body_sha": hashlib.sha256(body).hexdigest(),
+           "body": body[:20000].decode("utf-8", "replace")}
     with Echo.lock:
         Echo.hits.append(rec)
     return rec

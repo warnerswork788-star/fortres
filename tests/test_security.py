@@ -433,3 +433,35 @@ def test_hung_store_fails_closed_fast():
     with pytest.raises(F.StoreDown):
         asyncio.run(F.Guarded(Slow()).get("k"))
     assert time.time() - t0 < F.STORE_TIMEOUT + 1
+
+
+@pytest.mark.parametrize("extra,ok", [
+    ({"ALERT_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/x"}, True),
+    ({"ALERT_WEBHOOK_URL": "http://127.0.0.1:9000/hook"}, True),
+    ({"ALERT_WEBHOOK_URL": "http://hooks.example.com/x"}, False),                # secret sent in clear text
+    ({"ALERT_WEBHOOK_URL": "https://user:pw@hooks.example.com/x"}, False),
+    ({"ALERT_WEBHOOK_URL": "file:///etc/passwd"}, False),
+    ({"METRICS_TOKEN": "short"}, False),
+    ({"METRICS_TOKEN": "m" * 32}, True),
+    ({"LOG_FORMAT": "json"}, True),
+    ({"LOG_FORMAT": "xml"}, False),
+])
+def test_observability_settings_validated(extra, ok):
+    env = dict(os.environ, **extra)
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) == ok, p.stderr[-300:]
+
+
+@pytest.mark.parametrize("evil", ["<!channel>", "<!here>", "@here", "@channel", "<https://evil.example|click>",
+                                  "[click](https://evil.example)", "\u202e", "\x1b[31m", "\n*bold*", "`code`"])
+def test_alert_text_is_inert(evil):
+    out = F._alert_text("/x/" + evil)
+    for bad in ("<", ">", "@", "[", "](", "\u202e", "\x1b", "\n", "*", "`"):
+        assert bad not in out, (evil, out)
+
+
+def test_metrics_labels_come_from_code_not_requests():
+    m = F.Metrics()
+    m.inc("fortress_strikes_total", reason='quote" and \\ slash')
+    line = [l for l in m.render({}).splitlines() if l.startswith("fortress_strikes_total{")][0]
+    assert line == 'fortress_strikes_total{reason="quote\\" and \\\\ slash"} 1'

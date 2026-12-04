@@ -152,6 +152,23 @@ In this mode your proxy carries the traffic, so its own limits apply to upload s
 example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
 CSRF, page pacing, search engines, automation, Host checks and attack patterns.
 
+## Monitoring and alerts
+
+| Setting | What it does |
+|---|---|
+| `ALERT_WEBHOOK_URL` | Sends alerts to Slack, Microsoft Teams (workflow webhook), Discord (`.../slack` URL) or any service accepting JSON `{"text": ..., "event": ...}`: each ban, attack bursts (`ALERT_BURST` refusals in a minute, default 300), store outages and your app being unreachable. At most `ALERT_MAX` (default 10) alerts a minute; text from attackers is made harmless (no `@channel`, links or formatting). Must be `https://`. |
+| `METRICS_TOKEN` | Serves Prometheus metrics at `/.fortress/metrics` (`/security/metrics` without gateway or plug-in mode) to a scraper sending `Authorization: Bearer <token>` (32+ characters). Without the token the page doesn't exist. Counters are per instance; Prometheus adds them up. |
+| `LOG_FORMAT=json` | One JSON object per log line (for Loki, ELK, CloudWatch, Datadog); security events carry fields such as `type`, `ip`, `reason`, `path`. |
+
+Prometheus example:
+```yaml
+scrape_configs:
+  - job_name: fortress
+    metrics_path: /.fortress/metrics
+    authorization: {credentials: "<METRICS_TOKEN>"}
+    static_configs: [{targets: ["fortress:8000"]}]
+```
+
 ## Docker
 
 ```bash

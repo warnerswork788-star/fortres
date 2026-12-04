@@ -223,7 +223,34 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from starlette.datastructures import MutableHeaders
 
 log = logging.getLogger("fortress")
+
+
+class JsonFormatter(logging.Formatter):
+    converter = time.gmtime
+    """LOG_FORMAT=json: one JSON object per line for log pipelines (Loki, ELK, CloudWatch, Datadog...).
+    Security events carry their fields under "event"; attacker-controlled text is just a JSON string value."""
+    def format(self, record):
+        out = {"ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S") + ".%03dZ" % record.msecs,
+               "level": record.levelname, "logger": record.name, "msg": record.getMessage()}
+        if isinstance(getattr(record, "ev", None), dict):
+            out["event"] = record.ev
+        if record.exc_info:
+            out["exc"] = self.formatException(record.exc_info)
+        return json.dumps(out, default=str)
+
+
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+# httpx logs every request URL at INFO: alert webhook URLs are secrets (Slack, Teams) and upstream URLs can carry
+# credentials, so keep it to warnings, before any client exists
+logging.getLogger("httpx").setLevel(logging.WARNING)
+if os.getenv("LOG_FORMAT", "text").lower() == "json":
+    # uvicorn has configured its own loggers by the time it imports the app: its access lines (which carry the
+    # client-chosen path) become JSON too, so a path with a newline can't forge a log line
+    for _name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        for _h in logging.getLogger(_name).handlers:
+            _h.setFormatter(JsonFormatter())
+elif os.getenv("LOG_FORMAT", "text").lower() != "text":
+    sys.exit("LOG_FORMAT must be text or json.")
 
 # ---------------------------------------------------------------- config
 def _int(name, default, lo=None, hi=None):
@@ -394,6 +421,7 @@ HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
 # The gate's own endpoints. In gateway mode they move under /.fortress/ so they can't clash with your app.
 SEC = "/.fortress" if EDGE else "/security"
 HEALTH = SEC + "/healthz" if EDGE else "/healthz"
+METRICS_PATH = SEC + "/metrics"           # served only with METRICS_TOKEN, to a scraper presenting it
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
 PUBLIC = _OWN | {HEALTH} | (set() if EDGE else {"/", "/robots.txt"})
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
@@ -464,7 +492,171 @@ for _p in GATEWAY_OPEN_PATHS:
 _PLAIN_PATH = re.compile(rb"/[A-Za-z0-9_~./-]*")
 NO_DUPLICATES = {"host", "content-length", "content-type", "x-csrf-token", "transfer-encoding"}
 CTRL = re.compile(r"[\x00-\x1f\x7f]")
+CTRL_ALL = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")   # incl. bidi tricks
 CL_RE = re.compile(r"[0-9]{1,12}")          # ASCII digits only (str.isdigit() accepts '²' etc.)
+
+# ---------------------------------------------------------------- observability (metrics, alerts)
+METRICS_TOKEN = os.getenv("METRICS_TOKEN", "")
+if METRICS_TOKEN and len(METRICS_TOKEN) < 32:
+    sys.exit("METRICS_TOKEN must be at least 32 characters (it guards the metrics page).")
+ALERT_WEBHOOK_URL = os.getenv("ALERT_WEBHOOK_URL", "")
+ALERT_BURST = _int("ALERT_BURST", 300, 1)         # refusals per minute (per process) that count as an attack burst
+ALERT_MAX = _int("ALERT_MAX", 10, 1, 1000)        # alerts per minute (per process); the rest are counted, not sent
+if ALERT_WEBHOOK_URL:
+    _au = urlsplit(ALERT_WEBHOOK_URL)
+    if not (_au.scheme == "https" or (_au.scheme == "http" and _au.hostname in ("127.0.0.1", "localhost", "::1"))) \
+            or not _au.hostname or _au.username or _au.password is not None:
+        sys.exit("ALERT_WEBHOOK_URL must be an https:// URL (plain http only for localhost).")
+
+
+class Metrics:
+    """Prometheus counters for THIS process (Prometheus scrapes every instance/pod and adds them up).
+    Label values come from code, never from the request, so a client can't create unbounded series."""
+    def __init__(self):
+        self.c = collections.Counter()
+        self.started = time.time()
+
+    def inc(self, name, n=1, **labels):
+        self.c[(name, tuple(sorted(labels.items())))] += n
+
+    def render(self, gauges):
+        help_ = {"fortress_requests_total": "Requests judged by Fortress, by outcome and HTTP status.",
+                 "fortress_strikes_total": "Offences recorded, by reason.",
+                 "fortress_bans_total": "Temporary bans issued (address or session).",
+                 "fortress_sessions_total": "Sessions created by solving the browser check.",
+                 "fortress_store_errors_total": "Security store failures (requests refused with 503).",
+                 "fortress_upstream_errors_total": "Failures reaching your app (gateway mode).",
+                 "fortress_alerts_total": "Alerts sent to ALERT_WEBHOOK_URL, by result."}
+        lines, seen = [], set()
+        for (name, labels), v in sorted(self.c.items()):
+            if name not in seen:
+                seen.add(name)
+                lines += ["# HELP %s %s" % (name, help_.get(name, name)), "# TYPE %s counter" % name]
+            lab = ",".join('%s="%s"' % (k, str(x).replace("\\", "\\\\").replace('"', '\\"')) for k, x in labels)
+            lines.append("%s%s %d" % (name, "{%s}" % lab if lab else "", v))
+        for name, (doc, v) in sorted(gauges.items()):
+            lines += ["# HELP %s %s" % (name, doc), "# TYPE %s gauge" % name, "%s %s" % (name, v)]
+        return "\n".join(lines) + "\n"
+
+
+METRICS = Metrics()
+_SLACK_ESC = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
+
+
+def _alert_text(v, limit=200):
+    """Attacker-controlled text (paths, reasons) made inert for Slack/Teams/Discord: no <!channel>/@here pings,
+    no fake links, no markdown, no control characters, bounded length."""
+    v = CTRL_ALL.sub("?", str(v))[:limit].translate(_SLACK_ESC)
+    return re.sub(r"[@*_~`|\[\]]", lambda m: "\u02bc" if m.group() == "`" else "\u2024" if m.group() == "@" else " ", v)
+
+
+class Alerts:
+    """Sends security alerts to ALERT_WEBHOOK_URL (Slack-compatible JSON: {"text": ..., "event": ...}).
+    Bounded: at most ALERT_MAX per minute per process, one burst alert per 10 minutes, one outage alert per
+    kind per 5 minutes. Delivery never delays or fails a visitor's request."""
+    def __init__(self):
+        self.minute, self.sent, self.dropped = 0, 0, 0
+        self.refusals = [0, 0]                  # [minute, count]
+        self.last = {}                          # kind -> last alert time (for throttled kinds)
+        self.tasks = set()
+        self.client = None
+
+    def _allowed(self, now):
+        m = int(now // 60)
+        if m != self.minute:
+            self.minute, self.sent = m, 0
+        if self.sent >= ALERT_MAX:
+            self.dropped += 1
+            METRICS.inc("fortress_alerts_total", result="suppressed")
+            return False
+        self.sent += 1
+        return True
+
+    def notify(self, kind, summary, every=0, **fields):
+        if not ALERT_WEBHOOK_URL:
+            return
+        now = time.time()
+        if every and now - self.last.get(kind, 0) < every:
+            return
+        if not self._allowed(now):
+            return
+        self.last[kind] = now
+        fields = {k: _alert_text(v) for k, v in fields.items()}
+        text = ":rotating_light: Fortress %s: %s" % (kind, _alert_text(summary, 400))
+        if self.dropped:
+            text += " (%d earlier alerts suppressed by ALERT_MAX)" % self.dropped
+            self.dropped = 0
+        payload = {"text": text, "event": kind, "time": int(now), **fields}
+        try:
+            t = asyncio.get_running_loop().create_task(self._post(payload))
+        except RuntimeError:                    # no event loop (e.g. called at import): skip
+            return
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+
+    async def _post(self, payload):
+        import httpx
+        self.client = self.client or httpx.AsyncClient(timeout=5, follow_redirects=False, trust_env=False)
+        try:
+            r = await self.client.post(ALERT_WEBHOOK_URL, json=payload)
+            ok = 200 <= r.status_code < 300
+            if not ok:
+                log.warning("alert webhook answered %s", r.status_code)
+        except Exception as e:   # noqa: BLE001 - an unreachable webhook must never affect traffic
+            ok = False
+            log.warning("alert webhook unreachable (%s)", type(e).__name__)
+        METRICS.inc("fortress_alerts_total", result="sent" if ok else "failed")
+
+    def refused(self):
+        """Count a refusal; a burst over ALERT_BURST in one minute raises one alert (at most every 10 min)."""
+        m = int(time.time() // 60)
+        if self.refusals[0] != m:
+            self.refusals[:] = [m, 0]
+        self.refusals[1] += 1
+        if self.refusals[1] == ALERT_BURST:
+            self.notify("attack-burst", "%d requests refused in the last minute (this instance)" % ALERT_BURST,
+                        every=600, refused_per_minute=ALERT_BURST)
+
+
+ALERTS = Alerts()
+
+
+def _gauges():
+    now = time.time()
+    return {"fortress_websockets_open": ("WebSockets currently relayed (gateway mode).",
+                                         sum(v for k, v in _ws_open.items() if k.startswith("ip:"))),
+            "fortress_banned_cached": ("Banned addresses/sessions this instance currently remembers.",
+                                       sum(1 for e in BAN_CACHE.values() if e > now)),
+            "fortress_uptime_seconds": ("Seconds since this instance started.", int(now - METRICS.started))}
+
+
+def record_verdict(status):
+    """One judged request: allowed (200), challenged (shown the check page) or refused (any other status)."""
+    if status == "challenge":
+        METRICS.inc("fortress_requests_total", outcome="challenged", status="401")
+    elif status in (None, 200):
+        METRICS.inc("fortress_requests_total", outcome="allowed", status="200")
+    else:
+        METRICS.inc("fortress_requests_total", outcome="refused", status=str(status))
+        ALERTS.refused()
+
+
+def store_down():
+    METRICS.inc("fortress_store_errors_total")
+    security_event("store-down", logging.ERROR, "security store unavailable (FAIL_OPEN=%s)", FAIL_OPEN)
+    ALERTS.notify("store-down", "security store unavailable: requests are refused with 503", every=300)
+
+
+def upstream_down(why):
+    METRICS.inc("fortress_upstream_errors_total")
+    security_event("upstream-down", logging.ERROR, "upstream unreachable (%s): %s", why, UPSTREAM_URL, why=why)
+    ALERTS.notify("upstream-down", "your app can't be reached (%s)" % why, every=300)
+
+
+def security_event(kind, level, msg, *args, **fields):
+    """Log line with structured fields (LOG_FORMAT=json puts them under "event")."""
+    log.log(level, msg, *args, extra={"ev": dict(fields, type=kind)})
+
 
 # ---------------------------------------------------------------- stores
 class StoreDown(Exception):
@@ -977,11 +1169,19 @@ async def strike(ip, weight, reason, path, who=None):
                       "TRUSTED_PROXIES and that the proxy sets X-Forwarded-For.", who)
         return
     n = await store.incr("st:" + who, STRIKE_TTL, weight)
-    log.warning("strike who=%s weight=%s total=%s reason=%s path=%.80r", who, weight, n, reason, path)
+    METRICS.inc("fortress_strikes_total", reason=reason)
+    security_event("strike", logging.WARNING, "strike who=%s weight=%s total=%s reason=%s path=%.80r",
+                   who, weight, n, reason, path, who=who, ip=ip, weight=weight, total=n, reason=reason,
+                   path=path[:200])
     if n >= STRIKE_LIMIT:
         await store.set("ban:" + who, BAN_TTL)
         cache_ban(who)
-        log.error("temporary ban who=%s ttl=%ss", who, BAN_TTL)
+        METRICS.inc("fortress_bans_total", kind="session" if who != ip else "address")
+        security_event("ban", logging.ERROR, "temporary ban who=%s ttl=%ss", who, BAN_TTL, who=who, ip=ip,
+                       ttl=BAN_TTL, reason=reason)
+        ALERTS.notify("ban", "%s banned for %d min (last offence: %s on %s)"
+                      % ("session from " + ip if who != ip else ip, BAN_TTL // 60, reason, path[:80]),
+                      ip=ip, reason=reason, path=path[:200], ttl_seconds=BAN_TTL)
         if who != ip:
             await strike(ip, 5, "session-banned", path)
 
@@ -1241,10 +1441,10 @@ async def proxy(scope, receive, send, reject, ctx):
     try:
         resp = await client.send(req, stream=True)
     except httpx.TimeoutException:
-        log.warning("upstream timed out: %s", UPSTREAM_URL)
+        upstream_down("timed out")
         return await reject(504, "Upstream timed out.")
     except httpx.HTTPError as e:
-        log.error("upstream unreachable (%s): %s", type(e).__name__, UPSTREAM_URL)
+        upstream_down(type(e).__name__)
         return await reject(502, "Upstream unavailable.")
     try:
         headers = []
@@ -1636,6 +1836,7 @@ class Fortress:
         peer = (scope.get("client") or ("",))[0]
         if not (_trusted(peer) if peer else TRUST_UNIX):
             log.error("forward-auth request from %r refused: not in TRUSTED_PROXIES", peer)
+            record_verdict(403)
             return await answer(403, "Forbidden.")
         names = {"nginx": ("x-original-uri", "x-original-url", "x-original-method"),
                  "traefik": ("x-forwarded-uri", "x-forwarded-method"), "caddy": ("x-forwarded-uri", "x-forwarded-method")}
@@ -1647,6 +1848,7 @@ class Fortress:
         # request gets judged (e.g. claiming an open webhook path while really asking for /admin).
         if any(seen[n] for n in theirs) or any(seen[n] > 1 for n in mine | {"x-forwarded-host"}):
             log.warning("forward-auth: conflicting request description refused")
+            record_verdict(400)
             return await answer(400, "Bad request.")
         if nginx:
             method = hv.get("x-original-method", "GET")
@@ -1690,10 +1892,12 @@ class Fortress:
             if not verdict and ws and foreign_ws_origin(h, ctx):
                 verdict = (403, "Cross-site WebSocket refused.")
         except StoreDown:
+            store_down()
             verdict = (503, "Service unavailable.")
         except Exception:
             log.exception("gate error (forward-auth)")
             verdict = (400, "Bad request.")
+        record_verdict(verdict[0] if verdict else None)
         if verdict and verdict[0] == "challenge":
             if nginx:
                 return await answer(401)
@@ -1745,10 +1949,12 @@ class Fortress:
             ctx["open"] = _is_open(scope["path"], raw_path)
             verdict = await self.gate(ip, scope["path"], "GET", h, dup, ctx)
         except StoreDown:
+            store_down()
             verdict = (503, "Service unavailable.")
         except Exception:
             log.exception("gate error (websocket)")
             verdict = (400, "Bad request.")
+        record_verdict(verdict[0] if verdict else None)
         if verdict or ctx.get("crawler"):
             return await deny()
         if foreign_ws_origin(h, ctx):
@@ -1822,6 +2028,12 @@ class Fortress:
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
         if not raw_path.startswith(b"/"):       # absolute-form or '*' targets: never routed or forwarded
             return await reject(400, "Bad request.")
+        if METRICS_TOKEN and scope["path"] == METRICS_PATH and scope["method"] == "GET":
+            auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
+            if hmac.compare_digest(auth, ("Bearer " + METRICS_TOKEN).encode()):
+                return await PlainTextResponse(METRICS.render(_gauges()), headers={"Cache-Control": "no-store"},
+                                               media_type="text/plain; version=0.0.4")(scope, receive, send_w)
+            # wrong or missing token: an ordinary request, judged by the gate like any other (strikes, bans)
         if FORWARD_AUTH:
             if scope["path"] == SEC + "/auth":
                 return await self.forward_auth(scope, send_w, reject)
@@ -1840,11 +2052,12 @@ class Fortress:
             h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
             verdict = await self.gate(ip, scope["path"], scope["method"], h, dup, ctx)
         except StoreDown:
-            log.error("security store unavailable (FAIL_OPEN=%s)", FAIL_OPEN)
+            store_down()
             verdict = (503, "Service unavailable.")  # reached only when FAIL_OPEN is off
         except Exception:                   # a bug or malformed input must NEVER skip the gate
             log.exception("gate error")
             verdict = (400, "Bad request.")
+        record_verdict(verdict[0] if verdict else None)
         if verdict and verdict[0] == "challenge":
             return await gate_page(scope, send_w)
         if verdict:
@@ -2120,6 +2333,7 @@ async def verify(request: Request):
     except StoreDown:
         pass
     token, csrf = issue_session(ua, ip)
+    METRICS.inc("fortress_sessions_total", appeal=str(bool(appeal)).lower())
     resp = JSONResponse({"csrf": csrf})
     resp.set_cookie(COOKIE_NAME, token, max_age=SESSION_TTL, httponly=True,
                     secure=COOKIE_SECURE, samesite="strict", path="/")

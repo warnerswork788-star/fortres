@@ -3014,6 +3014,120 @@ def _():
     expect(r.status_code == 403, "cross-site POST allowed: %s" % r.status_code)
 
 
+OBSERVE = []           # alerts, metrics and logs: must be truthful and not themselves attackable
+METRICS_TOKEN = "metrics-token-" + "m" * 32
+
+def observe_attack(name):
+    def deco(fn):
+        OBSERVE.append((name, fn))
+        return fn
+    return deco
+
+def alerts(after=0.0, wait=3.0, want=lambda a: True):
+    """Alerts the webhook receiver (the echo app at /hooks/alert) got that match `want`, waiting up to `wait` s."""
+    deadline = time.time() + wait
+    while True:
+        got = [json.loads(h["body"]) for h in list(echo_upstream.Echo.hits)
+               if h["target"].startswith("/hooks/alert") and h["method"] == "POST"]
+        got = [g for g in got if g.get("time", 0) >= int(after) and want(g)]
+        if got or time.time() > deadline:
+            return got
+        time.sleep(0.2)
+
+def metrics(token=METRICS_TOKEN):
+    return httpx.get("http://127.0.0.1:%d/security/metrics" % S.port,
+                     headers={"authorization": "Bearer " + token, "x-forwarded-for": new_ip(), "user-agent": UA})
+
+@observe_attack("O01 metrics page refused without the token, with a wrong one, or a near miss")
+def _():
+    for t in (None, "wrong", METRICS_TOKEN[:-1], METRICS_TOKEN + "x", METRICS_TOKEN.upper()):
+        r = httpx.get("http://127.0.0.1:%d/security/metrics" % S.port,
+                      headers={"x-forwarded-for": new_ip(), "user-agent": UA,
+                               **({"authorization": "Bearer " + t} if t else {})})
+        expect(r.status_code != 200 and "fortress_" not in r.text, "metrics exposed with token %r" % t)
+    r = httpx.post("http://127.0.0.1:%d/security/metrics" % S.port,
+                   headers={"authorization": "Bearer " + METRICS_TOKEN, "x-forwarded-for": new_ip()})
+    expect("fortress_" not in r.text, "metrics answered a POST")
+
+@observe_attack("O02 metrics count bans and refusals truthfully")
+def _():
+    def val(text, line):
+        return sum(int(l.rsplit(" ", 1)[1]) for l in text.splitlines() if l.startswith(line))
+    before = metrics().text
+    for _ in range(3):
+        client().get("/.env")
+    after = metrics()
+    expect(after.status_code == 200 and after.headers.get("cache-control") == "no-store", "metrics unusable")
+    expect(val(after.text, "fortress_bans_total") - val(before, "fortress_bans_total") >= 3, "bans not counted")
+    expect(val(after.text, 'fortress_requests_total{outcome="refused"') >
+           val(before, 'fortress_requests_total{outcome="refused"'), "refusals not counted")
+
+@observe_attack("O03 a ban sends an alert naming the address and the offence")
+def _():
+    t0 = time.time()
+    ip = new_ip()
+    client(ip=ip).get("/backup.sql")
+    got = alerts(t0, want=lambda a: a.get("event") == "ban" and a.get("ip") == ip)
+    expect(got and "backup.sql" in got[0]["text"] and got[0].get("reason"), "no usable ban alert: %s" % got[:1])
+    expect("hooks/alert" not in S.logtext(), "the webhook URL (a secret for Slack/Teams) was written to the log")
+
+@observe_attack("O04 attacker text in alerts can't ping @channel, add links or break formatting")
+def _():
+    t0 = time.time()
+    ip = new_ip()
+    raw(req("GET", "/.env/<!channel>@here<https://evil.example|click>%E2%80%AEx", {"X-Forwarded-For": ip}))
+    got = alerts(t0, want=lambda a: a.get("ip") == ip)
+    expect(got, "no alert for the honeypot hit")
+    blob = json.dumps(got)
+    for bad in ("<!channel", "@here", "<https://", "\\u202e"):
+        expect(bad not in blob, "alert carries %r: %s" % (bad, blob[:300]))
+
+@observe_attack("O05 an alert flood is capped (many bans, at most ALERT_MAX alerts a minute)")
+def _():
+    global S
+    keep = S
+    S = Server(STORE, extra={"ALERT_WEBHOOK_URL": "http://127.0.0.1:%d/hooks/alert?flood" % UP.server_address[1],
+                             "ALERT_MAX": "5"})
+    try:
+        t0 = time.time()
+        for _ in range(30):
+            client().get("/.git/config")
+        time.sleep(2)
+        n = len(alerts(t0, want=lambda a: a.get("event") == "ban" and "/.git/config" in a.get("path", "")))
+        expect(1 <= n <= 5, "%d ban alerts sent for 30 bans with ALERT_MAX=5" % n)
+    finally:
+        S.stop()
+        S = keep
+
+@observe_attack("O06 every log line is JSON; a path with a newline can't forge a log entry")
+def _():
+    raw(req("GET", "/x%0d%0a{\"level\":\"INFO\",\"msg\":\"forged\"}", {"X-Forwarded-For": new_ip()}))
+    raw(b"GET /y\r\n{\"forged\": 1} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    client().get("/.env/%0a{\"msg\":\"forged\"}")
+    time.sleep(0.5)
+    lines = [l for l in S.logtext().splitlines() if l.strip()]
+    bad = [l for l in lines if not l.startswith("{")]
+    expect(not bad, "non-JSON log lines: %r" % bad[:3])
+    parsed = [json.loads(l) for l in lines]
+    expect(not any(p.get("msg") == "forged" or p.get("forged") for p in parsed), "forged log entry")
+
+@observe_attack("O07 a slow or dead webhook never slows visitors down")
+def _():
+    global S
+    keep = S
+    S = Server(STORE, extra={"ALERT_WEBHOOK_URL": "http://127.0.0.1:%d/slow/hook" % UP.server_address[1],
+                             "LOG_LEVEL": "WARNING"})
+    try:
+        t0 = time.time()
+        for _ in range(10):
+            client().get("/.env")
+        took = time.time() - t0
+        expect(took < 3, "10 banned requests took %.1fs with a slow webhook" % took)
+    finally:
+        S.stop()
+        S = keep
+
+
 def _run_list(label, attacks):
     results = []
     try:
@@ -3035,7 +3149,8 @@ def _run_list(label, attacks):
 
 
 def run(store):
-    global S, UP
+    global S, UP, STORE
+    STORE = store
     results = []
     for label, secure, attacks, extra in ((store, False, ATTACKS, None), (store + "+secure", True, SECURE, None),
                                           (store + "+overload", False, OVERLOAD,
@@ -3046,6 +3161,7 @@ def run(store):
                                           (store + "+k8s-ingress-nginx", False, FORWARD, "ingress"),
                                           (store + "+traefik", False, FORWARD, "traefik"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
+                                          (store + "+observe", False, OBSERVE, "observe"),
                                           (store + "+traefik-shaped", False, TRAEFIK,
                                            {"FORWARD_AUTH": "traefik", "TRUSTED_PROXIES": "127.0.0.1/32,10.0.0.0/8",
                                             "GATEWAY_SECRET": GW_SECRET})):
@@ -3062,6 +3178,10 @@ def run(store):
             results += _run_list(label, attacks)
             SOURCE_FROM_IP = False
             continue
+        if extra == "observe":
+            UP = UP or echo_upstream.start()
+            extra = {"ALERT_WEBHOOK_URL": "http://127.0.0.1:%d/hooks/alert" % UP.server_address[1],
+                     "METRICS_TOKEN": METRICS_TOKEN, "ALERT_MAX": "5", "LOG_FORMAT": "json", "LOG_LEVEL": "INFO"}
         if extra in ("gateway", "replicas"):
             UP = UP or echo_upstream.start()
             if extra == "replicas":
