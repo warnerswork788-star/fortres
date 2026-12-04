@@ -2602,7 +2602,7 @@ def _build(kind, workdir):
                                 "-Dmdep.outputFile=" + cp], capture_output=True, text=True)
             if r.returncode == 0:
                 break
-            time.sleep(5 * (attempt + 1))
+            time.sleep(30 * (attempt + 1))       # Maven Central rate-limits (HTTP 429): give it time
         else:
             raise RuntimeError("maven could not resolve the Jetty classpath:\n" + (r.stdout + r.stderr)[-3000:])
         cls = os.path.join(out, "classes")
