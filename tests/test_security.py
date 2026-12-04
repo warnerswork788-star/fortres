@@ -4,6 +4,7 @@ Run:  pip install -r requirements-dev.txt && pytest -q
 Each test sends requests from its own client IP so bans/limits in one test never affect another.
 """
 import asyncio
+import json
 import os
 import stat
 import time
@@ -29,6 +30,14 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import fortress_app as F  # noqa: E402
+
+
+def patch(monkeypatch, name, value):
+    """Replace a name wherever Fortress's modules use it (the code lives in the fortress/ package; fortress_app
+    only re-exports it)."""
+    for m in (F,) + F.MODULES:
+        if hasattr(m, name):
+            monkeypatch.setattr(m, name, value)
 
 _ip = [0]
 
@@ -318,10 +327,10 @@ def _fake_dns(monkeypatch, ptr, fwd):
         if addr not in ptr:
             raise OSError("no ptr")
         return ptr[addr]
-    monkeypatch.setattr(F, "_resolve_ptr", p)
-    monkeypatch.setattr(F, "_resolve_fwd", lambda name: set(fwd.get(name, ())))
-    monkeypatch.setattr(F, "_crawl_cache", {})
-    monkeypatch.setattr(F, "_crawl_budget", [0, 0])
+    patch(monkeypatch, "_resolve_ptr", p)
+    patch(monkeypatch, "_resolve_fwd", lambda name: set(fwd.get(name, ())))
+    patch(monkeypatch, "_crawl_cache", {})
+    patch(monkeypatch, "_crawl_budget", [0, 0])
     return calls
 
 
@@ -361,6 +370,8 @@ def test_crawler_cache_is_per_claim(monkeypatch):
 
 def test_crawler_lookups_cached_and_capped(monkeypatch):
     calls = _fake_dns(monkeypatch, {}, {})
+    now = (int(time.time()) // 60) * 60 + 1.0          # one fixed moment: the cap is per clock minute
+    monkeypatch.setattr(F.time, "time", lambda: now)
     for i in range(500):
         asyncio.run(F.verified_crawler("8.8.%d.%d" % (i // 250, i % 250 + 1), GBOT))
     for _ in range(50):
@@ -369,7 +380,7 @@ def test_crawler_lookups_cached_and_capped(monkeypatch):
 
 
 def test_verified_crawler_reads_pages_but_cannot_write(monkeypatch):
-    monkeypatch.setattr(F, "verified_crawler", lambda addr, ua: asyncio.sleep(0, "googlebot"))
+    patch(monkeypatch, "verified_crawler", lambda addr, ua: asyncio.sleep(0, "googlebot"))
     h = {"host": "127.0.0.1", "user-agent": GBOT, "accept": "text/html"}
 
     async def gate(method):
@@ -384,6 +395,8 @@ def test_verified_crawler_reads_pages_but_cannot_write(monkeypatch):
 @pytest.mark.parametrize("extra,ok", [
     ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": "127.0.0.1"}, True),
     ({"FORWARD_AUTH": "caddy", "TRUSTED_PROXIES": "10.0.0.0/8"}, True),
+    ({"FORWARD_AUTH": "envoy", "TRUSTED_PROXIES": "10.0.0.0/8"}, True),
+    ({"FORWARD_AUTH": "envoy", "TRUSTED_PROXIES": ""}, False),
     ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": ""}, False),                       # anyone could ask
     ({"FORWARD_AUTH": "apache", "TRUSTED_PROXIES": "127.0.0.1"}, False),
     ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": "127.0.0.1", "UPSTREAM_URL": "http://app"}, False),
@@ -433,3 +446,93 @@ def test_hung_store_fails_closed_fast():
     with pytest.raises(F.StoreDown):
         asyncio.run(F.Guarded(Slow()).get("k"))
     assert time.time() - t0 < F.STORE_TIMEOUT + 1
+
+
+@pytest.mark.parametrize("extra,ok", [
+    ({"ALERT_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/x"}, True),
+    ({"ALERT_WEBHOOK_URL": "http://127.0.0.1:9000/hook"}, True),
+    ({"ALERT_WEBHOOK_URL": "http://hooks.example.com/x"}, False),                # secret sent in clear text
+    ({"ALERT_WEBHOOK_URL": "https://user:pw@hooks.example.com/x"}, False),
+    ({"ALERT_WEBHOOK_URL": "file:///etc/passwd"}, False),
+    ({"METRICS_TOKEN": "short"}, False),
+    ({"METRICS_TOKEN": "m" * 32}, True),
+    ({"LOG_FORMAT": "json"}, True),
+    ({"LOG_FORMAT": "xml"}, False),
+    ({"ADMIN_TOKEN": "short"}, False),
+    ({"ADMIN_TOKEN": "a" * 32}, True),
+    ({"ALLOW_IPS": "192.0.2.0/24,2001:db8::/48"}, True),
+    ({"ALLOW_IPS": "0.0.0.0/0"}, False),                     # would switch Fortress off for everyone
+    ({"ALLOW_IPS": "not-an-ip"}, False),
+    ({"BLOCK_IPS": "198.51.100.0/24"}, True),
+    ({"ADMIN_NETWORKS": "10.0.0.0/8"}, True),
+    ({"ADMIN_NETWORKS": "nope"}, False),
+])
+def test_observability_settings_validated(extra, ok):
+    env = dict(os.environ, **extra)
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) == ok, p.stderr[-300:]
+
+
+@pytest.mark.parametrize("evil", ["<!channel>", "<!here>", "@here", "@channel", "<https://evil.example|click>",
+                                  "[click](https://evil.example)", "\u202e", "\x1b[31m", "\n*bold*", "`code`"])
+def test_alert_text_is_inert(evil):
+    out = F._alert_text("/x/" + evil)
+    for bad in ("<", ">", "@", "[", "](", "\u202e", "\x1b", "\n", "*", "`"):
+        assert bad not in out, (evil, out)
+
+
+def test_metrics_labels_come_from_code_not_requests():
+    m = F.Metrics()
+    m.inc("fortress_strikes_total", reason='quote" and \\ slash')
+    line = [l for l in m.render({}).splitlines() if l.startswith("fortress_strikes_total{")][0]
+    assert line == 'fortress_strikes_total{reason="quote\\" and \\\\ slash"} 1'
+
+
+@pytest.mark.parametrize("name,extra", [("user-agent", "curl/8"), ("sec-fetch-site", "cross-site"),
+                                        ("origin", "https://evil.example"), ("referer", "https://evil.example/")])
+def test_decision_headers_may_not_repeat(name, extra):
+    """Found by fuzzing: a second User-Agent rode along with a valid session. With two copies the gate judges one
+    and the app may read the other, so a repeated decision header is refused even with a valid session."""
+    c = client()
+    csrf, _, _ = login(c)
+    assert c.get("/api/notes").status_code == 200
+    first = c.headers.get(name) or ("https://127.0.0.1" if name in ("origin", "referer") else "x")
+    r = c.get("/api/notes", headers=[(name, first), (name, extra)])
+    assert r.status_code == 400
+
+
+ENVOY_PROBE = r"""
+import asyncio, json, httpx, fortress_app as F
+
+async def main():
+    out = {}
+    async def ask(path, client="127.0.0.1", method="GET", **h):
+        t = httpx.ASGITransport(app=F.app, client=(client, 5000))
+        async with httpx.AsyncClient(transport=t, base_url="http://127.0.0.1") as c:
+            hh = {"x-forwarded-for": "198.51.100.7", "user-agent": "Mozilla/5.0", "accept": "text/html"}
+            hh.update(h)
+            return (await c.request(method, path, headers=hh)).status_code
+    out["no_session"] = await ask("/.fortress/auth/page")
+    out["open_path"] = await ask("/.fortress/auth/hooks/in", method="POST", **{"content-type": "application/json"})
+    out["bare"] = await ask("/.fortress/auth")
+    out["gate_path"] = await ask("/.fortress/auth/.fortress/verify")
+    out["stranger"] = await ask("/.fortress/auth/hooks/in", client="203.0.113.9", method="POST")
+    print(json.dumps(out))
+
+asyncio.run(main())
+"""
+
+
+def test_envoy_forward_auth_reads_the_request_from_the_path():
+    """Envoy's ext_authz keeps the method and puts the visitor's path after /.fortress/auth."""
+    env = dict(os.environ, FORWARD_AUTH="envoy", TRUSTED_PROXIES="127.0.0.1", GATEWAY_SECRET="s" * 32,
+               GATEWAY_OPEN_PATHS="/hooks/", STORE="memory", ALLOWED_HOSTS="127.0.0.1", COOKIE_SECURE="false")
+    env.pop("UPSTREAM_URL", None)
+    p = subprocess.run([sys.executable, "-c", ENVOY_PROBE], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-500:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    assert out["no_session"] == 401          # check page for a visitor without a session
+    assert out["open_path"] == 200           # the open path is let through as the POST it is
+    assert out["bare"] != 200                # no described request: no verdict
+    assert out["gate_path"] != 200           # Fortress's own paths are never "your app"
+    assert out["stranger"] == 403            # only the proxy may ask

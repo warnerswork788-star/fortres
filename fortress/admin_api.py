@@ -1,0 +1,103 @@
+"""Fortress: admin_api. Part of the fortress package; see fortress_app.py for the documentation."""
+from __future__ import annotations
+import ipaddress
+import json
+import logging
+import re
+from fastapi.responses import JSONResponse
+from .config import (ADMIN_PATH)
+from .observability import (ALERTS, security_event)
+from .stores import (StoreDown, store)
+from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, _too_broad)
+from .helpers import (BAN_CACHE)
+
+def _in_nets(ip, nets):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in nets)
+
+
+_WHO_RE = re.compile(r"s:[0-9a-f]{16}")
+ADMIN_FOREVER = 10 * 365 * 86400
+
+
+async def admin(scope, receive, send, admin_ip):
+    """GET  status                      -> bans, blocked and allowed ranges (from the shared store)
+       POST unban  {"who": ip | "s:<session id>"}
+       POST block  {"cidr": "...", "ttl": seconds (0 or absent = until removed)}
+       POST allow  {"cidr": "...", "ttl": ...}
+       POST remove {"list": "block"|"allow", "cidr": "..."}"""
+    action, method = scope["path"][len(ADMIN_PATH):], scope["method"]
+
+    async def reply(status, body):
+        await JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})(scope, receive, send)
+
+    body = b""
+    while True:
+        m = await receive()
+        body += m.get("body", b"")
+        if len(body) > 4096:
+            return await reply(413, {"detail": "Payload too large."})
+        if not m.get("more_body"):
+            break
+    try:
+        data = json.loads(body or b"{}") if method == "POST" else {}
+        if not isinstance(data, dict):
+            raise ValueError
+    except ValueError:
+        return await reply(400, {"detail": "JSON object expected."})
+    try:
+        if action == "status" and method == "GET":
+            bans = [{"who": k[4:], "seconds_left": t} for k, t in await store.scan("ban:", 1000)]
+            lists = {"block": [], "allow": []}
+            for k, t in await store.scan("acl:", 10000):
+                _, kind, net = k.split(":", 2)
+                if kind in lists:
+                    lists[kind].append({"cidr": net, "seconds_left": None if t > ADMIN_FOREVER // 2 else t})
+            return await reply(200, {"bans": bans, "blocked": lists["block"], "allowed": lists["allow"],
+                                     "static_blocked": [str(n) for n in BLOCK_IPS],
+                                     "static_allowed": [str(n) for n in ALLOW_IPS]})
+        if method != "POST":
+            return await reply(405, {"detail": "Method not allowed."})
+        if action == "unban":
+            who = str(data.get("who", ""))
+            if not _WHO_RE.fullmatch(who):
+                try:
+                    who = str(ipaddress.ip_address(who))
+                except ValueError:
+                    return await reply(400, {"detail": "who must be an IP address or s:<session id>."})
+            for k in ("ban:" + who, "st:" + who):
+                await store.delete(k)
+            BAN_CACHE.pop(who, None)
+            done = "unbanned %s" % who
+        elif action in ("block", "allow", "remove"):
+            kind = action if action != "remove" else str(data.get("list", ""))
+            if kind not in ("block", "allow"):
+                return await reply(400, {"detail": "list must be block or allow."})
+            try:
+                net = ipaddress.ip_network(str(data.get("cidr", "")), strict=False)
+            except ValueError:
+                return await reply(400, {"detail": "cidr must be an address or range like 203.0.113.0/24."})
+            key = "acl:%s:%s" % (kind, net)
+            if action == "remove":
+                await store.delete(key)
+                done = "removed %s from the %s list" % (net, kind)
+            else:
+                if _too_broad(net, kind):
+                    return await reply(400, {"detail": "Range too broad for the %s list." % kind})
+                ttl = data.get("ttl", 0)
+                if not isinstance(ttl, int) or isinstance(ttl, bool) or not 0 <= ttl <= ADMIN_FOREVER:
+                    return await reply(400, {"detail": "ttl must be whole seconds (0 = until removed)."})
+                await store.set(key, ttl or ADMIN_FOREVER)
+                done = "%s %s%s" % ("blocked" if kind == "block" else "allowlisted", net,
+                                    " for %d s" % ttl if ttl else "")
+            ACL.loaded = 0                     # this instance applies the change at once; others within seconds
+        else:
+            return await reply(404, {"detail": "Unknown admin action."})
+    except StoreDown:
+        return await reply(503, {"detail": "Security store unavailable."})
+    security_event("admin", logging.WARNING, "admin from %s: %s", admin_ip, done, admin=admin_ip, action=done)
+    ALERTS.notify("admin-change", "%s (by %s)" % (done, admin_ip), admin=admin_ip)
+    return await reply(200, {"ok": True, "done": done})

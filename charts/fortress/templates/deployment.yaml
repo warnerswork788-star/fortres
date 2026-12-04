@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fortress.fullname" . }}
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels: {{- include "fortress.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "fortress.selector" . | nindent 8 }}
+      annotations:
+        # restart when the settings or secrets change
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      automountServiceAccountToken: false     # Fortress never talks to the Kubernetes API
+      enableServiceLinks: false               # no service addresses in its environment
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: fortress
+          image: {{ include "fortress.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - {name: http, containerPort: 8000}
+          env:
+            - {name: FORWARD_AUTH, value: nginx}
+            - {name: ALLOWED_HOSTS, value: {{ .Values.fortress.allowedHosts | quote }}}
+            - {name: TRUSTED_PROXIES, value: {{ .Values.fortress.trustedProxies | quote }}}
+            - {name: STORE, value: {{ .Values.fortress.store | quote }}}
+            - {name: LOG_FORMAT, value: {{ .Values.fortress.logFormat | quote }}}
+            {{- with .Values.fortress.gatewayOpenPaths }}
+            - {name: GATEWAY_OPEN_PATHS, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.fortress.adminNetworks }}
+            - {name: ADMIN_NETWORKS, value: {{ . | quote }}}
+            {{- end }}
+            - name: SERVER_SECRET
+              valueFrom: {secretKeyRef: {name: {{ include "fortress.secretName" . }}, key: SERVER_SECRET}}
+            {{- range list "GATEWAY_SECRET" "REDIS_URL" "METRICS_TOKEN" "ADMIN_TOKEN" "ALERT_WEBHOOK_URL" }}
+            - name: {{ . }}
+              valueFrom: {secretKeyRef: {name: {{ include "fortress.secretName" $ }}, key: {{ . }}, optional: true}}
+            {{- end }}
+            {{- with .Values.fortress.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

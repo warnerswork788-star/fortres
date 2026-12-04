@@ -1,0 +1,247 @@
+# Every push and pull request: unit tests, static analysis, dependency audit, the full attack suite (through real
+# nginx, Caddy, Traefik, Envoy, HAProxy and Apache, through the drop-in middleware for ASGI, WSGI, Express, Go,
+# PHP, Rack and Servlets, and against Redis with several
+# Fortress copies) and the Docker image.
+name: CI
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"          # weekly: catches newly published vulnerabilities in pinned dependencies
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+        store: [memory, sqlite]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "${{ matrix.python }}"}
+      - run: pip install -r requirements-dev.txt
+      - run: TEST_STORE=${{ matrix.store }} python -m pytest -q
+      - name: Deep fuzzing
+        if: matrix.python == '3.13' && matrix.store == 'sqlite'
+        run: HYPOTHESIS_PROFILE=deep python -m pytest -q tests/test_fuzz.py
+
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install bandit==1.9.4 pip-audit==2.10.1 ruff==0.17.6
+      - run: ruff check --select E9,F,B --output-format concise .
+      - run: bandit -q -r fortress_app.py fortress/ tools/ integrations/
+      - run: pip-audit -r requirements.txt
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COVERAGE_RCFILE: ${{ github.workspace }}/.coveragerc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements-dev.txt coverage==7.18.0
+      - name: Unit tests and the attack suite (sqlite), measured together
+        run: |
+          coverage run -m pytest -q tests
+          TEST_STORE=sqlite coverage run -m pytest -q tests
+          coverage run attacks/run_attacks.py sqlite
+      - name: Report
+        run: |
+          coverage combine -q
+          coverage report -m --skip-covered | tee -a "$GITHUB_STEP_SUMMARY"
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements.txt atheris==3.1.0
+      - name: Coverage-guided fuzzing of whole requests (10 minutes, from the saved corpus)
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus" && cp fuzz/corpus/* "$RUNNER_TEMP/corpus/"
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/fuzz/fuzz_requests.py" -dict="$GITHUB_WORKSPACE/fuzz/fortress.dict" \
+            -max_total_time=600 -print_final_stats=1 corpus || { for f in crash-*; do echo "== $f"; xxd "$f"; done; exit 1; }
+
+  attacks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [memory, sqlite, redis]
+    services:
+      redis:
+        image: redis:8.2-alpine
+        ports: ["6379:6379"]
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/15
+      TRAEFIK_BIN: /usr/local/bin/traefik
+      EXPRESS_PATH: ${{ github.workspace }}/../node/node_modules/express
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Real proxies (nginx, Caddy, HAProxy, Apache, Traefik)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq nginx caddy haproxy apache2
+          sudo systemctl stop nginx caddy haproxy apache2 || true
+          curl -fsSLo traefik.tgz https://github.com/traefik/traefik/releases/download/v3.6.2/traefik_v3.6.2_linux_amd64.tar.gz
+          echo "edc04e863795d741bdba8d70fbc1fd721b16edace829f8f25b0e13a9a34cb134  traefik.tgz" | sha256sum -c
+          sudo tar xzf traefik.tgz -C /usr/local/bin traefik && rm traefik.tgz
+      - name: Envoy (the image pinned by digest in attacks/run_attacks.py)
+        run: docker pull "$(grep -oP '^ENVOY_PINNED = "\K[^"]+' attacks/run_attacks.py)"
+      - name: Express, for the Node middleware (integrations/fortress.js has no dependencies itself)
+        run: npm install --prefix ../node --no-save --ignore-scripts express@5.3.0
+      - name: Puma, for the Rack middleware (Go, PHP, Java and Maven come with the runner image)
+        run: sudo gem install --no-document puma:8.1.4 rack:3.2.9 rackup:2.3.1
+      - run: pip install -r requirements-dev.txt redis==8.2.0
+      - run: python attacks/run_attacks.py ${{ matrix.store }}
+
+  kind:
+    # The Helm chart on a real Kubernetes cluster: kind, the last ingress-nginx release, Fortress's own image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HELM_VERSION: v3.22.1
+      KIND_VERSION: v0.33.0           # go install: checked against Go's checksum database
+      INGRESS_NGINX: controller-v1.15.1
+      INGRESS_NGINX_SHA256: 2a3ae008c8786431115502644e77ab398fdebfb721a5d1195ed3089cde3299df
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: kind and helm
+        run: |
+          go install sigs.k8s.io/kind@$KIND_VERSION && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          sha256sum -c helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          tar xzf helm-$HELM_VERSION-linux-amd64.tar.gz && sudo mv linux-amd64/helm /usr/local/bin/helm
+      - name: Images (Fortress, and the echo app standing in for yours)
+        run: |
+          docker build -t fortres:ci .
+          printf '%s\n' 'FROM fortres:ci' 'COPY echo_upstream.py /app/echo_upstream.py' \
+            'CMD ["python", "-c", "import uvicorn, echo_upstream; uvicorn.run(echo_upstream.app, host=\"0.0.0.0\", port=8080, log_level=\"warning\")"]' \
+            | docker build -t echo:ci -f - attacks
+      - name: Cluster with ingress-nginx
+        run: |
+          cat > kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              labels: {ingress-ready: "true"}
+              extraPortMappings:
+                - {containerPort: 80, hostPort: 80}
+                - {containerPort: 443, hostPort: 443}
+          YAML
+          kind create cluster --config kind.yaml --wait 120s
+          kind load docker-image fortres:ci echo:ci
+          curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
+          echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
+          kubectl apply -f ingress.yaml
+          kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+      - name: The app, a TLS certificate, and the chart
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fortress.test \
+            -addext subjectAltName=DNS:fortress.test -keyout tls.key -out tls.crt
+          echo "127.0.0.1 fortress.test" | sudo tee -a /etc/hosts
+          kubectl create namespace web
+          kubectl -n web create secret tls fortress-test-tls --cert tls.crt --key tls.key
+          kubectl -n web create deployment echo --image echo:ci --port 8080
+          kubectl -n web expose deployment echo --port 8080
+          echo "GW_SECRET=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          GW=$(grep GW_SECRET "$GITHUB_ENV" | tail -1 | cut -d= -f2)
+          helm install fortress charts/fortress --namespace web --wait --timeout 180s \
+            --set image.repository=fortres --set image.tag=ci \
+            --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$GW \
+            --set fortress.allowedHosts=fortress.test --set fortress.trustedProxies=10.244.0.0/16 \
+            --set ingress.host=fortress.test --set ingress.app.service=echo --set ingress.app.port=8080 \
+            --set 'ingress.tls[0].secretName=fortress-test-tls' --set 'ingress.tls[0].hosts[0]=fortress.test'
+          kubectl -n web wait --for=condition=available deployment/echo --timeout=120s
+      - run: pip install -r requirements-dev.txt
+      - name: Attacks through the cluster
+        run: python attacks/kind_smoke.py https://fortress.test tls.crt "$GW_SECRET"
+      - name: NetworkPolicy - other pods in the cluster can't reach Fortress
+        run: |
+          out=$(kubectl -n web run netpol-probe --rm -i --restart=Never --image fortres:ci --command -- \
+            python -c "import socket; socket.create_connection(('fortress.web.svc.cluster.local', 8000), 5); print('CONNECTED' + '-TO-FORTRESS')" 2>&1) || true
+          echo "$out"
+          # The marker is assembled at run time, so a traceback quoting the code can't contain it.
+          if echo "$out" | grep -q CONNECTED-TO-FORTRESS; then echo "a random pod reached Fortress"; exit 1; fi
+          echo "$out" | grep -qiE "timed out|timeout" || { echo "probe failed for another reason"; exit 1; }
+      - name: Logs
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl -n web logs deployment/fortress --tail=200 || true
+          kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
+
+  helm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HELM_VERSION: v3.22.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: helm (checked against the checksum the Helm project publishes with each release)
+        run: |
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          sha256sum -c helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          tar xzf helm-$HELM_VERSION-linux-amd64.tar.gz && sudo mv linux-amd64/helm /usr/local/bin/helm
+      - name: Install nginx (the ingress-nginx emulation runs the chart's Ingresses on real nginx)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq nginx
+          sudo systemctl stop nginx || true
+      - run: pip install -r requirements-dev.txt
+      - name: Lint, hardening checks, unsafe values refused
+        run: python attacks/check_chart.py "$RUNNER_TEMP/chart.yaml"
+      - name: The rendered chart, attacked through ingress-nginx
+        run: K8S_MANIFEST="$RUNNER_TEMP/chart.yaml" PHASES=k8s-ingress-nginx python attacks/run_attacks.py memory
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - run: docker build -t fortres:ci .
+      - name: Starts under Kubernetes-style restrictions and answers
+        run: |
+          docker run -d --name fortress -p 127.0.0.1:8000:8000 --read-only --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges --mount type=tmpfs,destination=/data,tmpfs-mode=1777 \
+            -e FORWARD_AUTH=nginx -e ALLOWED_HOSTS=example.com -e TRUSTED_PROXIES=172.16.0.0/12 \
+            -e SERVER_SECRET=ci-only-secret-ci-only-secret-ci-only-secret-0123456789 fortres:ci
+          for i in $(seq 30); do curl -fs -o /dev/null -H "Host: example.com" http://127.0.0.1:8000/.fortress/healthz && break; sleep 1; done
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" -H "X-Original-URI: /" \
+                 -H "X-Original-Method: GET" -H "X-Forwarded-For: 203.0.113.9" http://127.0.0.1:8000/.fortress/auth)
+          docker logs fortress
+          test "$code" = 401

@@ -93,6 +93,14 @@ session; page loads per session are paced (`SESSION_NAV_MAX`, a person rarely op
 and every `SESSION_NAV_BUDGET` pages the visitor must pass the check again. Agents that hide their automation
 still pay the proof-of-work, are slowed to human speed, and are banned the moment they trip a trap.
 
+### Behind Apache (or another TLS terminator)
+
+Keep Apache for TLS and put Fortress behind it: `examples/apache.conf` forwards everything to Fortress
+(`TRUSTED_PROXIES=127.0.0.1`), which forwards what it allows to your app. It caps uploads and slow clients,
+removes spoofing headers, passes WebSockets and forwards paths byte-exact (`nocanon`), so Fortress checks exactly
+what your app receives. Tested: all 58 gateway attacks through real Apache 2.4.58 (`PHASES=apache`). Apache still
+answers with `Server: Apache` (set `ServerTokens Prod`); your app's own banners are removed.
+
 ### Make sure nobody can go around Fortress
 
 Anyone who can reach your app directly skips every check. Use one of these, strongest first:
@@ -123,14 +131,14 @@ if (!hash_equals(getenv('GATEWAY_SECRET'), $_SERVER['HTTP_X_FORTRESS_AUTH'] ?? '
 if ($http_x_fortress_auth != "your-gateway-secret") { return 403; }
 ```
 
-## Plug into the proxy you already have (nginx, Traefik, Caddy, Kubernetes)
+## Plug into the proxy you already have (nginx, Traefik, Caddy, Envoy, HAProxy, Kubernetes)
 
-If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it asks Fortress about every request
+If you already run nginx, Traefik, Caddy, Envoy (or Istio), HAProxy or a Kubernetes ingress, keep it: it asks Fortress about every request
 ("forward auth") and only passes the ones Fortress allows. Your routing, TLS and app stay as they are.
 
 1. Run Fortress next to your proxy (not reachable from the internet):
    ```bash
-   FORWARD_AUTH=nginx            # or traefik / caddy (Kubernetes ingress-nginx: nginx)
+   FORWARD_AUTH=nginx            # or traefik / caddy / envoy (ingress-nginx and HAProxy: nginx; Istio: envoy)
    TRUSTED_PROXIES=127.0.0.1     # the address your proxy connects from (required)
    ALLOWED_HOSTS=example.com SERVER_SECRET=... GATEWAY_SECRET=...   # as usual
    uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 127.0.0.1 --port 8000 --no-proxy-headers --no-server-header
@@ -139,18 +147,147 @@ If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it as
 
 | Your proxy | Config | Tested here |
 |---|---|---|
-| nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (19 attacks + browser test) |
-| Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
-| Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (19 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
-| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
+| nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (20 attacks + browser test) |
+| Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (20 attacks) |
+| Envoy | `examples/envoy.yaml` | yes, with real Envoy 1.36 (20 attacks, plus spellings of the decision path from outside) |
+| HAProxy 2.6+ (with Lua) | `examples/haproxy/` (`haproxy.cfg` + `fortress.lua`; Fortress runs with `FORWARD_AUTH=nginx`) | yes, with real HAProxy 2.8 (20 attacks). Chunked uploads are refused (411): HAProxy can't cap a body it streams |
+| Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (20 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
+| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (20 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
+| Kubernetes with Helm | `charts/fortress` | in CI only (helm can't run in this workspace): `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`), then the rendered chart through the same 20 ingress-nginx attacks |
 
-The configs also remove headers a client could use to fool your app, pass WebSockets, and show the
+Each one is also checked to fail closed: with Fortress stopped, nothing reaches your app. The configs also
+remove headers a client could use to fool your app, pass WebSockets, and show the
 "Checking your browser" page to new visitors. Your app receives `X-Fortress-Verified`, `X-Fortress-Crawler`
 (`none` for people) and, with `GATEWAY_SECRET`, `X-Fortress-Auth`.
 
 In this mode your proxy carries the traffic, so its own limits apply to upload size and slow clients (the
 example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
 CSRF, page pacing, search engines, automation, Host checks and attack patterns.
+
+### Envoy and Istio
+
+Envoy's `ext_authz` filter keeps the visitor's method and puts their path after `/.fortress/auth`, so Fortress
+reads the request from there (`FORWARD_AUTH=envoy`). `examples/envoy.yaml` also keeps `/.fortress/auth` itself
+unreachable from outside, fails closed if Fortress is down, and gives WebSockets the same checks.
+In Istio, register Fortress as an `envoyExtAuthzHttp` extension provider in the mesh config, with the same
+`pathPrefix: /.fortress/auth`, `includeRequestHeadersInCheck` and `headersToUpstreamOnAllow: [x-fortress-*]`,
+then attach it with an `AuthorizationPolicy` (`action: CUSTOM`). Only the plain Envoy config is tested here.
+
+### Helm
+
+```bash
+helm install fortress charts/fortress --namespace web \
+  --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$(openssl rand -hex 24) \
+  --set fortress.allowedHosts=example.com --set ingress.host=example.com \
+  --set ingress.app.service=your-app --set ingress.app.port=80
+```
+
+The chart creates Fortress, its Secret and Service, and the two Ingresses: your app behind the check, and the
+check pages. It also adds a NetworkPolicy so only the ingress controller's namespace can reach Fortress. Pods run
+non-root, read-only, with no capabilities and no Kubernetes API token.
+
+The chart refuses unsafe settings: a missing or short secret, several copies without Redis, or no host. Set
+`image.digest` to pin the image. Every setting is in `charts/fortress/values.yaml`.
+
+## No proxy? Drop it into your app (Python, Node, Go, PHP, Ruby, Java)
+
+If your app is served straight by uvicorn, gunicorn, Node or a PaaS, with nothing in front to plug into, the
+`integrations/` folder has one-file middleware that does what nginx's `auth_request` does. None has dependencies
+beyond the language's standard library (PHP: the curl extension; Java: the Servlet API), so copy the file into your
+project.
+
+Run Fortress next to your app; it never needs a public port:
+
+```bash
+FORWARD_AUTH=nginx TRUSTED_PROXIES=127.0.0.1 SERVER_SECRET=... ALLOWED_HOSTS=example.com \
+    uvicorn fortress_app:app --host 127.0.0.1 --port 8000
+```
+
+Then wrap your app, as the first (outermost) middleware:
+
+```python
+from fortress_middleware import FortressASGI, FortressWSGI
+app = FortressASGI(app)                          # FastAPI, Starlette, Django ASGI, Quart, Litestar
+app.wsgi_app = FortressWSGI(app.wsgi_app)        # Flask
+application = FortressWSGI(get_wsgi_application())   # Django WSGI
+```
+
+```js
+const guard = require('./fortress')({ url: 'http://127.0.0.1:8000' });
+app.use(guard);                                  // Express/Connect: before body parsers, static files and routes
+server.on('upgrade', (req, socket, head) => guard.upgrade(req, socket, () => wss.handleUpgrade(req, socket, head, cb)));
+```
+
+```go
+guard, err := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})   // integrations/go/fortress.go
+http.ListenAndServe(":3000", guard(router))      // net/http, Gin, Echo, chi: wrap the outermost handler
+```
+
+```php
+require __DIR__ . '/fortress.php';               // first lines of index.php (Laravel: public/index.php)
+fortress_guard(['url' => 'http://127.0.0.1:8000']);
+```
+
+```ruby
+require_relative 'fortress_rack'
+use FortressRack, url: 'http://127.0.0.1:8000'   # config.ru; Rails: config.middleware.insert_before 0, FortressRack, url: ...
+```
+
+```java
+// integrations/java/FortressFilter.java (Jakarta Servlet: Spring Boot 3, Tomcat 10+, Jetty 11+), registered first
+var reg = new FilterRegistrationBean<>(new FortressFilter("http://127.0.0.1:8000", List.of(), 10L << 20));
+reg.setOrder(Ordered.HIGHEST_PRECEDENCE);              // return reg from a @Bean method
+```
+
+Every request is judged by Fortress before your code runs:
+- **Allowed:** your app runs. `X-Fortress-Verified`, `X-Fortress-Crawler` and `X-Fortress-Auth` come from Fortress, never
+  from the client. `X-Forwarded-For`, `X-Real-IP` and (WSGI) `REMOTE_ADDR` are set to the real client.
+- **No session yet:** the visitor gets the check page.
+- **Refused:** the visitor gets 403, 429 and so on.
+- **Fortress unreachable:** the visitor gets 503. The middleware fails closed and never lets a request through unjudged.
+
+Uploads over `max_body` (default 10 MB) get 413, including chunked ones. Headers that could make your app see a
+different path, method or client are removed.
+
+If your app sits behind a load balancer or CDN, pass its address ranges as `trusted_proxies=[...]` (Python) or
+`trustedProxies: [...]` (Node, Java), `TrustedProxies` (Go), `trusted_proxies` (PHP, Ruby). Only then is
+`X-Forwarded-For` believed, and only the address your own proxy saw. WSGI has no WebSockets: serve those through
+`FortressASGI` or a proxy. In Go, Ruby and Java a WebSocket handshake is an ordinary request, so it is judged too.
+
+The attack suite runs all forward-auth attacks, plus five aimed at the middleware itself, through each one in a real
+server: an ASGI app under uvicorn, gunicorn, Express, Go `net/http`, PHP's server (8 workers), Rack under Puma and a
+Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). The PHP, Rack and Servlet fixtures relay
+plain HTTP only, so their WebSocket attack is skipped.
+
+## Monitoring, alerts and admin
+
+| Setting | What it does |
+|---|---|
+| `ALERT_WEBHOOK_URL` | Sends alerts to Slack, Microsoft Teams (workflow webhook), Discord (`.../slack` URL) or any service accepting JSON `{"text": ..., "event": ...}`: each ban, attack bursts (`ALERT_BURST` refusals in a minute, default 300), store outages and your app being unreachable. At most `ALERT_MAX` (default 10) alerts a minute; text from attackers is made harmless (no `@channel`, links or formatting). Must be `https://`. |
+| `METRICS_TOKEN` | Serves Prometheus metrics at `/.fortress/metrics` (`/security/metrics` without gateway or plug-in mode) to a scraper sending `Authorization: Bearer <token>` (32+ characters). Without the token the page doesn't exist. Counters are per instance; Prometheus adds them up. |
+| `LOG_FORMAT=json` | One JSON object per log line (for Loki, ELK, CloudWatch, Datadog); security events carry fields such as `type`, `ip`, `reason`, `path`. |
+
+| `ADMIN_TOKEN` | Turns on the admin API (32+ characters): list bans, unban, block or allowlist addresses and ranges. Only answers requests carrying the token from `ADMIN_NETWORKS` (default: private networks; `*` = anywhere). Changes reach every instance within 5 seconds and are logged and alerted. |
+| `BLOCK_IPS` / `ALLOW_IPS` | Fixed lists (comma-separated addresses/ranges). Blocked: always refused. Allowlisted (your own machines, e.g. uptime monitors): no check, bans or rate limits, but still subject to the Host, request-smuggling and cross-site checks; your app sees `X-Fortress-Verified: allowlist`. |
+
+Admin from the command line (standard library only):
+```bash
+export FORTRESS_URL=https://example.com FORTRESS_ADMIN_TOKEN=...
+python tools/fortress_admin.py status
+python tools/fortress_admin.py unban 203.0.113.7
+python tools/fortress_admin.py block 198.51.100.0/24 --ttl 86400
+python tools/fortress_admin.py allow 192.0.2.10          # your uptime monitor
+python tools/fortress_admin.py remove block 198.51.100.0/24
+```
+
+Prometheus example:
+```yaml
+scrape_configs:
+  - job_name: fortress
+    metrics_path: /.fortress/metrics
+    authorization: {credentials: "<METRICS_TOKEN>"}
+    static_configs: [{targets: ["fortress:8000"]}]
+```
 
 ## Docker
 
@@ -197,6 +334,22 @@ visitor gets their own bans and limits. If it says `chosen=cloudflare-edge`, tel
 | One or several workers, one machine | default (`STORE=sqlite`, nothing to set) |
 | Several machines | `STORE=redis` + `REDIS_URL=redis://...` (and `pip install redis`) |
 
+## Performance
+
+Measured with `attacks/benchmark.py` (wrk, 64 connections, one worker process, every request from a different address so
+nothing is served from a ban cache). Numbers are one 4-core cloud container; yours will differ.
+
+| scenario | memory | sqlite | redis |
+|---|---|---|---|
+| app alone, no Fortress | 5688 req/s | | |
+| gateway, visitor with a session | 1476 | 674 | 971 |
+| gateway, new visitor (gets the check page) | 2721 | 936 | 1412 |
+| plug-in mode, visitor with a session | 2180 | 901 | 1146 |
+
+No request failed or got an unexpected answer in any run. For more traffic, run more worker processes or more copies
+with `REDIS_URL` (see "Several workers or servers"): limits and bans stay shared. Re-run it yourself with
+`python attacks/benchmark.py memory sqlite redis` (needs `wrk`; set `REDIS_URL` for the Redis rows).
+
 ## Important settings
 
 | Variable | Default | Meaning |
@@ -219,6 +372,35 @@ visitor gets their own bans and limits. If it says `chosen=cloudflare-edge`, tel
 
 The full list is in the docstring at the top of `fortress_app.py`.
 
+## Supply chain
+
+- **Docker image:** installs only from `requirements.lock`, with `--require-hashes`. Every file of every dependency
+  is pinned by SHA-256, so a package changed on PyPI after it was pinned fails the build. The base image is pinned by
+  digest.
+- **GitHub Actions:** every action is pinned to a full commit SHA. Tool downloads in CI (Traefik, helm) are
+  checksum-verified.
+- **Updates and audits:** Dependabot proposes weekly updates for pip packages, the base image and the actions. CI
+  runs `pip-audit` on every push and weekly. Unit tests fail if any of these pins is dropped or the lock goes stale.
+- **Releases:** pushing a tag `v...` runs `.github/workflows/release.yml`. It publishes the image to `ghcr.io` with
+  an SBOM and build provenance, signs it with Sigstore, and verifies the signature. Keyless signing means there is no
+  signing key to steal. The workflow file has the `cosign verify` command for checking an image yourself.
+
+After changing `requirements.txt`, regenerate the lock:
+`pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o requirements.lock requirements.txt`
+(the comment header is kept by hand).
+
+## Code layout
+
+`fortress_app.py` is the entry point (`uvicorn fortress_app:app`) and holds the full changelog. The code is in
+`fortress/`, one module per concern:
+
+- `config` (settings, checked at startup), `observability` (metrics, alerts), `stores` (memory, SQLite, Redis)
+- `acl` (block and allow lists), `helpers` (client address, sessions, strikes and bans), `crawlers` (search engines)
+- `gateway` (forwarding to your app), `admin_api`, `middleware` (the gate), `protocol` (slowloris guard), `routes`
+
+`integrations/` is the drop-in middleware, `charts/` the Helm chart, `examples/` the proxy configs, `attacks/` the
+attack suite and benchmark, `fuzz/` the coverage-guided fuzzer and `tools/` the admin CLI.
+
 ## Tests
 
 ```bash
@@ -232,7 +414,7 @@ TEST_STORE=sqlite pytest -q     # sqlite store
 ```bash
 pip install -r requirements-dev.txt bandit pip-audit
 HYPOTHESIS_PROFILE=deep pytest -q tests/test_fuzz.py   # 20,000 random inputs per parser
-bandit -r fortress_app.py                             # static security analysis
+bandit -r fortress_app.py fortress/                   # static security analysis
 pip-audit -r requirements.txt                         # known vulnerabilities in dependencies
 ```
 
@@ -242,19 +424,35 @@ if the internals it needs are missing).
 
 ### Attack harness
 
-`attacks/run_attacks.py` starts the real server and runs 400+ attacks against it over HTTP and raw
-sockets (session forgery, CSRF, proof-of-work bypass, replay races, ban evasion, request smuggling,
-slowloris, injection, header policy, overload, proxy/Cloudflare address spoofing, gateway mode, WebSockets, bots,
-and plug-in mode through real nginx, Caddy and Traefik, an ingress-nginx emulation and Traefik-shaped requests). Each attack passes
-when the app defends correctly.
+`attacks/run_attacks.py` starts the real server and runs about 410 attacks per store (418 with Redis) over HTTP
+and raw sockets. They cover:
+- session forgery, CSRF, proof-of-work bypass and replay races
+- ban evasion, request smuggling, slowloris, injection and header policy
+- overload, and proxy or Cloudflare address spoofing
+- gateway mode, WebSockets and bots
+- plug-in mode through real nginx, Caddy, Traefik, Envoy and HAProxy, gateway mode behind real Apache, an ingress-nginx emulation and Traefik-shaped requests
+- the drop-in middleware (ASGI, WSGI under gunicorn, Express, Go, PHP, Rack under Puma, Servlet filter in Jetty)
+- metrics, alerts and the admin API
+
+Each attack passes when the app defends correctly.
 
 ```bash
 python attacks/run_attacks.py            # memory + sqlite stores
 REDIS_URL=redis://127.0.0.1:6379/15 python attacks/run_attacks.py redis   # also: several copies sharing Redis
 PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # only some phases
+EXPRESS_PATH=/path/to/node_modules/express PHASES=asgi,wsgi,express python attacks/run_attacks.py memory
 ```
 The Redis run empties the given Redis database before each test server: use a spare one. Each proxy phase
-runs only if that proxy is installed (`TRAEFIK_BIN` can point at a Traefik binary).
+runs only if that proxy is installed (`TRAEFIK_BIN` can point at a Traefik binary; Envoy runs from its
+pinned Docker image: `docker pull` the `ENVOY_IMAGE` named in `attacks/run_attacks.py`).
+
+**Coverage-guided fuzzing.** `fuzz/fuzz_requests.py` uses atheris (libFuzzer) to send whole requests through
+Fortress in plug-in mode: decision requests describing any method, URI and headers, and direct requests to the check
+pages. For every input, Fortress must never crash or answer 500, must never put CR/LF in a header, and must never
+allow a request without a session unless its path really is an open path. CI runs it for 10 minutes on every push,
+starting from the saved corpus in `fuzz/corpus`. When tested here with a bug planted on purpose (the open-path check
+accepting `//` and `..`), it found the bypass within seconds.
+`pip install atheris==3.1.0 && python fuzz/fuzz_requests.py -dict=fuzz/fortress.dict -max_total_time=300 fuzz/corpus`
 
 ## Disclaimer
 

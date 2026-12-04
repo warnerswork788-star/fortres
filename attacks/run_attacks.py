@@ -10,6 +10,7 @@ For test isolation every attack uses its own client IP, sent through X-Forwarded
 Passing every attack is evidence, not proof: it only shows these specific attacks fail.
 """
 import base64
+import collections
 import concurrent.futures as cf
 import hashlib
 import hmac
@@ -1856,7 +1857,9 @@ def _():
     sc = r.headers.get_list("set-cookie")
     expect(not any("zt_clearance" in x for x in sc), "app overwrote the gate cookie: %s" % sc)
     expect(any(x.startswith("app_session=") for x in sc), "app's own cookie dropped")
-    expect("server" not in r.headers and "x-powered-by" not in r.headers, "banner headers leaked")
+    # Apache always names itself (ServerTokens Prod: just "Apache"); your app's banners must still be gone
+    own = "Apache" if isinstance(S, ApacheStack) else None
+    expect(r.headers.get("server") == own and "x-powered-by" not in r.headers, "banner headers leaked")
     cc = r.headers.get("cache-control", "")
     expect(cc.startswith("private") and "public" not in cc and "s-maxage" not in cc, "cacheable by a CDN: " + cc)
     expect(r.headers.get("content-security-policy") == "default-src 'self'", "app CSP was altered")
@@ -1921,7 +1924,13 @@ def _():
                         ({"Transfer-Encoding": "chunked, identity"}, b"0\r\n\r\n"),
                         ({"Transfer-Encoding": "xchunked"}, b"0\r\n\r\n")):
         raw(req("POST", "/sm/" + m, {"Cookie": ck, **extra}, body, ip=c.headers["x-forwarded-for"]))
-    expect(not reached(m), "smuggling attempt reached the app: %s" % [g["target"] for g in reached(m)])
+    got = reached(m)
+    if isinstance(S, ApacheStack):
+        # Apache (RFC 9112) drops Content-Length from a chunked request and forwards it once, cleanly framed: the
+        # POST may arrive, but never the request hidden in its body, and never with two framings.
+        got = [g for g in got if "smug" in g["target"] or g.get("body_len") or
+               len([h for h in g["headers"] if h[0] in ("content-length", "transfer-encoding")]) > 1]
+    expect(not got, "smuggling attempt reached the app: %s" % [g["target"] for g in got])
 
 @gw_attack("W16 chunked upload forwarded intact")
 def _():
@@ -2449,13 +2458,16 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
     settings. Annotations, paths and the auth URL's Host are read from the shipped manifest; only addresses are
     substituted. Approximation: stock nginx has no set_escape_uri, so the sign-in rd= carries the raw request URI."""
     import yaml
-    docs = [d for d in yaml.safe_load_all(open(os.path.join(ROOT, "examples", "kubernetes.yaml"))) if d]
+    # K8S_MANIFEST: another manifest to test the same way, e.g. the Helm chart rendered by `helm template`
+    docs = [d for d in yaml.safe_load_all(open(os.getenv("K8S_MANIFEST") or os.path.join(ROOT, "examples", "kubernetes.yaml")))
+            if d]
     ings = [d for d in docs if d["kind"] == "Ingress"]
     gated = [i for i in ings if "nginx.ingress.kubernetes.io/auth-url" in (i["metadata"].get("annotations") or {})]
     assert len(gated) == 1, "expected one protected Ingress"
     ann = gated[0]["metadata"]["annotations"]
     auth = urlsplit(ann["nginx.ingress.kubernetes.io/auth-url"])
     signin = ann["nginx.ingress.kubernetes.io/auth-signin"].replace("https://$host", "http://$http_host")
+    fsvc = auth.hostname.split(".")[0]                  # the Service the decision requests go to: Fortress
     resp_hdrs = [h.strip() for h in ann.get("nginx.ingress.kubernetes.io/auth-response-headers", "").split(",") if h.strip()]
     std = """
         proxy_set_header Host $http_host;
@@ -2486,7 +2498,7 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
         for rule in ing["spec"]["rules"]:
             for pth in rule["http"]["paths"]:
                 svc = pth["backend"]["service"]["name"]
-                up = "127.0.0.1:%d" % (fortress_port if svc == "fortress" else app_port)
+                up = "127.0.0.1:%d" % (fortress_port if svc == fsvc else app_port)
                 loc = ("location = %s" if pth["pathType"] == "Exact" else "location %s") % pth["path"]
                 if pth["pathType"] == "Prefix" and pth["path"] != "/":
                     loc = "location %s" % pth["path"].rstrip("/") + "/"
@@ -2524,10 +2536,83 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
     return "\n".join(out) + "\n"
 
 
+MIDDLEWARE = ("asgi", "wsgi", "express", "go", "php", "ruby", "java")
+NO_WEBSOCKETS = ("wsgi", "php", "ruby", "java")     # these fixtures relay plain HTTP only (FA12 skipped)
+ENVOY_PINNED = "envoyproxy/envoy:v1.36-latest@sha256:93e25ef06d87a908a1114e8dff9a2b3a3046fbbfda7e644d448d752332633de6"
+ENVOY_IMAGE = os.getenv("ENVOY_IMAGE", ENVOY_PINNED)   # CI pulls ENVOY_PINNED (one line: the workflow greps it)
+
+
+def envoy_available():
+    return shutil.which("docker") is not None and subprocess.run(
+        ["docker", "image", "inspect", ENVOY_IMAGE], capture_output=True).returncode == 0
+EXPRESS_PATH = os.getenv("EXPRESS_PATH", "express")
+
+
+class _InProcess:
+    """Looks like a Popen to FAStack.stop(): the ASGI middleware runs in a thread of this process."""
+    def __init__(self, handle):
+        self.h = handle
+
+    def terminate(self):
+        self.h.shutdown()
+
+    def wait(self, timeout=None):
+        time.sleep(0.3)
+
+
+def middleware_available(kind):
+    if kind == "wsgi":
+        return shutil.which("gunicorn") is not None
+    if kind == "express":
+        return shutil.which("node") is not None and subprocess.run(
+            ["node", "-e", "require(process.argv[1])", EXPRESS_PATH], capture_output=True).returncode == 0
+    if kind == "go":
+        return shutil.which("go") is not None
+    if kind == "php":
+        return shutil.which("php") is not None and subprocess.run(
+            ["php", "-r", "exit(function_exists('curl_init') ? 0 : 1);"], capture_output=True).returncode == 0
+    if kind == "ruby":
+        return shutil.which("ruby") is not None and subprocess.run(
+            ["ruby", "-e", "require 'rack'; require 'puma'"], capture_output=True).returncode == 0
+    if kind == "java":
+        return all(shutil.which(x) for x in ("java", "javac", "mvn"))
+    return True
+
+
+_BUILT = {}
+
+def _build(kind, workdir):
+    """Compile a fixture once per run: Go binary, or Java classes + Jetty classpath (from Maven)."""
+    if kind in _BUILT:
+        return _BUILT[kind]
+    out = tempfile.mkdtemp()
+    if kind == "go":
+        subprocess.run(["go", "build", "-o", os.path.join(out, "mwgo"), "."], cwd=os.path.join(ROOT, "attacks", "mw_go"),
+                       check=True, capture_output=True)
+        _BUILT[kind] = [os.path.join(out, "mwgo")]
+    elif kind == "java":
+        cp = os.path.join(out, "cp.txt")
+        subprocess.run(["mvn", "-q", "-B", "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
+                        "dependency:build-classpath", "-Dmdep.outputFile=" + cp], check=True, capture_output=True)
+        cls = os.path.join(out, "classes")
+        subprocess.run(["javac", "-d", cls, "-cp", open(cp).read().strip(),
+                        os.path.join(ROOT, "integrations", "java", "FortressFilter.java"),
+                        os.path.join(ROOT, "attacks", "mw_java", "Relay.java")], check=True, capture_output=True)
+        _BUILT[kind] = ["java", "-cp", cls + os.pathsep + open(cp).read().strip(), "Relay"]
+    return _BUILT[kind]
+
+
 class Proxy:
-    """nginx or Caddy loaded with the shipped example config (only addresses and ports substituted)."""
+    """nginx or Caddy loaded with the shipped example config (only addresses and ports substituted), or your app
+    with the drop-in middleware from integrations/ (kind asgi, wsgi or express) relaying to the echo upstream."""
     def __init__(self, kind, fortress_port, app_port):
         self.kind, self.port, self.dir = kind, free_port(), tempfile.mkdtemp()
+        if kind in MIDDLEWARE:
+            return self._middleware(kind, fortress_port, app_port)
+        if kind == "envoy":
+            return self._envoy(fortress_port, app_port)
+        if kind == "haproxy":
+            return self._haproxy(fortress_port, app_port)
         src = None if kind == "traefik" else open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
         src = src and src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
             "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
@@ -2581,16 +2666,151 @@ class Proxy:
         raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
 
 
+    def _haproxy(self, fortress_port, app_port):
+        """The shipped examples/haproxy/ config and Lua script; only ports and the script's path substituted."""
+        cfg = open(os.path.join(ROOT, "examples", "haproxy", "haproxy.cfg")).read()
+        cfg = cfg.replace("bind 127.0.0.1:8080", "bind 127.0.0.1:%d" % self.port).replace(
+            "127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace("127.0.0.1:3000", "127.0.0.1:%d" % app_port).replace(
+            "/etc/haproxy/fortress.lua", os.path.join(ROOT, "examples", "haproxy", "fortress.lua"))
+        path = os.path.join(self.dir, "haproxy.cfg")
+        open(path, "w").write(cfg)
+        self.log = open(os.path.join(self.dir, "proxy.log"), "w")
+        self.p = subprocess.Popen(["haproxy", "-db", "-f", path], stdout=self.log, stderr=subprocess.STDOUT,
+                                  env=dict(os.environ, FORTRESS_URL="http://127.0.0.1:%d" % fortress_port))
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("haproxy did not start: %s" % open(self.log.name).read())
+
+    def _envoy(self, fortress_port, app_port):
+        """The shipped examples/envoy.yaml in the real Envoy image (host network); only ports substituted."""
+        cfg = open(os.path.join(ROOT, "examples", "envoy.yaml")).read()
+        cfg = cfg.replace("port_value: 8080", "port_value: %d" % self.port).replace(
+            "port_value: 8000", "port_value: %d" % fortress_port).replace(
+            "127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace("port_value: 3000", "port_value: %d" % app_port)
+        path = os.path.join(self.dir, "envoy.yaml")
+        open(path, "w").write(cfg)
+        os.chmod(self.dir, 0o755)
+        os.chmod(path, 0o644)
+        self.name = "fortress-envoy-%d" % self.port
+        self.log = open(os.path.join(self.dir, "proxy.log"), "w")
+        self.p = subprocess.Popen(["docker", "run", "--rm", "--name", self.name, "--network", "host",
+                                   "-v", "%s:/etc/envoy/envoy.yaml:ro" % path, ENVOY_IMAGE,
+                                   "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn", "--disable-hot-restart"],
+                                  stdout=self.log, stderr=subprocess.STDOUT)
+        for _ in range(150):
+            try:
+                if httpx.get("http://127.0.0.1:%d/.fortress/page" % self.port, timeout=2).status_code != 503:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.2)
+        raise RuntimeError("envoy did not start: %s" % open(self.log.name).read())
+
+    def _middleware(self, kind, fortress_port, app_port):
+        url = "http://127.0.0.1:%d" % fortress_port
+        if kind == "asgi":
+            sys.path.insert(0, os.path.join(ROOT, "integrations"))
+            from fortress_middleware import FortressASGI
+            h = echo_upstream.start(self.port, wrap=lambda a: FortressASGI(a, url, trusted_proxies=["127.0.0.1/32"]))
+            self.p = _InProcess(h)
+            return
+        env = dict(os.environ, ECHO_PORT=str(app_port), FORTRESS_URL=url, PORT=str(self.port), EXPRESS_PATH=EXPRESS_PATH)
+        if kind == "wsgi":
+            cmd = ["gunicorn", "-k", "gthread", "--threads", "16", "-w", "1", "-b", "127.0.0.1:%d" % self.port,
+                   "--chdir", os.path.join(ROOT, "attacks"), "--log-level", "warning", "mw_wsgi_relay:app"]
+        elif kind == "express":
+            cmd = ["node", os.path.join(ROOT, "attacks", "mw_express.js")]
+        elif kind == "php":
+            cmd = ["php", "-S", "127.0.0.1:%d" % self.port, os.path.join(ROOT, "attacks", "mw_php_relay.php")]
+            env["PHP_CLI_SERVER_WORKERS"] = "8"
+        elif kind == "ruby":
+            cmd = ["ruby", "-S", "puma", "-q", "-b", "tcp://127.0.0.1:%d" % self.port, "-t", "8:16",
+                   os.path.join(ROOT, "attacks", "mw_rack", "config.ru")]
+        else:
+            cmd = _build(kind, self.dir)
+        self.log = open(os.path.join(self.dir, "app.log"), "w")
+        self.p = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=env)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
+
+
+APACHE_MODULES = ("mpm_event", "proxy", "proxy_http", "headers", "reqtimeout", "authz_core")
+
+
+def apache_available():
+    return shutil.which("apache2") is not None and all(
+        os.path.exists("/usr/lib/apache2/modules/mod_%s.so" % m) for m in APACHE_MODULES)
+
+
+class ApacheStack:
+    """Apache (the shipped examples/apache.conf) in front of Fortress in gateway mode: what the attacks see as S."""
+    def __init__(self, store, up_port):
+        self.fs = Server(store, extra=gw_extra(up_port))
+        self.port = free_port()
+        self.dir = tempfile.mkdtemp()
+        site = open(os.path.join(ROOT, "examples", "apache.conf")).read()
+        site = site.replace("<VirtualHost *:80>", "<VirtualHost 127.0.0.1:%d>" % self.port).replace(
+            "ServerName example.com", "ServerName 127.0.0.1").replace("127.0.0.1:8000", "127.0.0.1:%d" % self.fs.port)
+        main = "".join("LoadModule %s_module /usr/lib/apache2/modules/mod_%s.so\n" % (m, m) for m in APACHE_MODULES)
+        main += ("ServerRoot %s\nPidFile %s/httpd.pid\nErrorLog %s/error.log\nLogLevel warn\nListen 127.0.0.1:%d\n"
+                 "ServerName 127.0.0.1\nServerTokens Prod\nServerSignature Off\nMutex file:%s default\n%s\n" % (self.dir, self.dir, self.dir, self.port, self.dir, site))
+        open(os.path.join(self.dir, "httpd.conf"), "w").write(main)
+        self.log = open(os.path.join(self.dir, "out.log"), "w")
+        self.p = subprocess.Popen(["apache2", "-X", "-f", os.path.join(self.dir, "httpd.conf")], stdout=self.log,
+                                  stderr=subprocess.STDOUT, env=dict(os.environ, APACHE_RUN_DIR=self.dir))
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("apache did not start: %s %s" % (open(self.log.name).read(),
+                                                             open(os.path.join(self.dir, "error.log")).read()))
+
+    def stop(self):
+        self.p.terminate()
+        self.p.wait(10)
+        self.fs.stop()
+
+    def logtext(self):
+        return self.fs.logtext()
+
+
+def _local_addresses():
+    """This machine's own IPv4 addresses (never 127.0.0.2, which FA07 uses as the stranger)."""
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [a for a in out if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", a) and not a.startswith("127.")]
+
+
 class FAStack:
     """What the attacks see as S: the proxy's port; stop() stops proxy and Fortress."""
     def __init__(self, store, kind, app_port):
         global FS
-        FS = Server(store, extra={"FORWARD_AUTH": "nginx" if kind == "ingress" else kind, "GATEWAY_SECRET": GW_SECRET,
-                                  "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"})
+        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
+                 "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"}
+        if kind == "envoy":
+            # The attacks play "a load balancer in front of Envoy" by sending X-Forwarded-For. Envoy appends the
+            # address it saw, which under some Docker setups is this machine's own address rather than 127.0.0.1.
+            extra["TRUSTED_PROXIES"] = ",".join(["127.0.0.1/32"] + [a + "/32" for a in _local_addresses()])
+        FS = Server(store, extra=extra)
         self.proxy = Proxy(kind, FS.port, app_port)
         self.port = self.proxy.port
 
     def stop(self):
+        if getattr(self.proxy, "name", None):
+            subprocess.run(["docker", "rm", "-f", self.proxy.name], capture_output=True)
         self.proxy.p.terminate()
         self.proxy.p.wait(10)
         FS.stop()
@@ -2600,6 +2820,13 @@ class FAStack:
 
 
 FORWARD = []
+FA_LAST = []           # stops Fortress: proxy phases only, after everything else (middleware phases have MW05)
+
+def fa_last(name):
+    def deco(fn):
+        FA_LAST.append((name, fn))
+        return fn
+    return deco
 
 def fa_attack(name):
     def deco(fn):
@@ -2684,6 +2911,15 @@ def _():
                {"x-forwarded-uri": "/x", "x-forwarded-method": "GET", "x-forwarded-host": "127.0.0.1"}):
         r = c.get("/.fortress/auth", headers=hh)
         expect(r.status_code != 200, "/.fortress/auth gave an outside client a verdict (%s)" % sorted(hh))
+    # Envoy describes the request in the path (/.fortress/auth/<path>): spellings of that from outside get nothing
+    tok = c.cookies.get("zt_clearance") or ""
+    for p in ("/.fortress/auth/x", "/.fortress//auth/x", "/.fortress/./auth/x", "/%2Efortress/auth/x",
+              "/.fortress/%61uth/x", "/.fortress/auth%2Fx", "/.fortress/x/../auth/x", "//.fortress/auth/x",
+              "/.fortress/%2e/auth/x", "/x/%2e%2e/.fortress/auth/x"):
+        out = raw(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: zt_clearance=%s\r\nX-Forwarded-For: %s\r\n"
+                   "Connection: close\r\n\r\n" % (p, tok, c.headers["x-forwarded-for"])).encode())
+        verdict = " 200 " in out.split("\r\n")[0] + " " and '"target"' not in out   # a 200 not from your app
+        expect(not verdict, "decision endpoint answered %s from outside" % p)
 
 @fa_attack("FA07 Fortress reached directly by a stranger can't use the decision endpoint")
 def _():
@@ -2761,7 +2997,9 @@ def _():
     c = client()
     gw_login(c)
     codes = [code(c.get("/page/%d" % i, headers=NAV)) for i in range(60)]
-    expect(any(x in (403, 429) for x in codes), "60 page loads in seconds all served")
+    seen = sorted(collections.Counter(codes).items())
+    expect(any(x in (403, 429) for x in codes), "60 page loads in seconds not paced: %s" % seen)
+    expect(not any(x >= 500 for x in codes), "pacing answered with a server error: %s" % seen)
 
 @fa_attack("FA16 banned visitor still gets the check page (appeal), with a harder challenge")
 def _():
@@ -2796,6 +3034,99 @@ def _():
     m = tag()
     client(ua="Googlebot/2.1 (+http://www.google.com/bot.html)").get("/p/" + m, headers=NAV)
     expect(not reached(m), "fake Googlebot reached the app")
+
+@fa_last("FA20 Fortress down: the proxy refuses instead of letting everyone in (fail closed; runs last)")
+def _():
+    c = client()
+    gw_login(c)
+    FS.stop()                                   # the stack is torn down after this attack anyway
+    m, m2 = tag(), tag()
+    try:
+        st = code(c.get("/p/" + m, headers=NAV))
+        st2 = code(httpx.post("http://127.0.0.1:%d/webhooks/stripe?id=%s" % (S.port, m2), content=b"{}",
+                              headers={"content-type": "application/json"}, timeout=10))
+    except httpx.HTTPError:
+        st = st2 = None
+    expect(not reached(m) and not reached(m2), "requests reached the app while Fortress was down")
+    expect(st != 200 and st2 != 200, "answered 200 while Fortress was down: %s %s" % (st, st2))
+
+
+# Only for the drop-in middleware (integrations/): things nginx/Traefik/Caddy do for the other phases.
+MIDDLEWARE_ATTACKS = []
+
+def mw_attack(name):
+    def deco(fn):
+        MIDDLEWARE_ATTACKS.append((name, fn))
+        return fn
+    return deco
+
+@mw_attack("MW01 decision endpoint can't be reached through any spelling of its path")
+def _():
+    c = client()
+    gw_login(c)
+    for p in ("/.fortress/auth", "/.FORTRESS/auth", "/%2efortress/auth", "/.fortress/%61uth", "/.fortress/auth/",
+              "/.fortress//auth", "/.fortress/auth?x=1", "/.fortress/./auth", "/x/../.fortress/auth"):
+        r = c.get(p, headers={"x-original-uri": "/admin", "x-original-method": "GET"})
+        verdict = r.status_code == 200 and "x-fortress-verified" in r.headers and not r.content
+        expect(not verdict, "%s gave an outside client a verdict" % p)
+
+@mw_attack("MW02 forged X-Forwarded-For chain: only the address the trusted proxy saw counts")
+def _():
+    real, innocent = new_ip(), new_ip()
+    bad = client(ip=real)
+    bad.headers["x-forwarded-for"] = "%s, %s" % (innocent, real)     # the attacker prepends; the CDN appends
+    bad.get("/.env")
+    m = tag()
+    r = client(ip=real).get("/p/" + m)
+    expect(blocked(r) and not reached(m), "attacker not banned under its real address: %s" % r.status_code)
+    good = client(ip=innocent)
+    gw_login(good)
+    m2 = tag()
+    expect(good.get("/p/" + m2).status_code == 200 and reached(m2), "innocent address named in a forged chain banned")
+
+@mw_attack("MW03 headers that make an app see another path, method or client never reach it")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    m = tag()
+    c.get("/p/" + m, headers={"x-original-url": "/admin", "x-original-uri": "/admin", "x-rewrite-url": "/admin",
+                              "x-http-method-override": "DELETE", "x-method-override": "DELETE",
+                              "x-real-ip": "1.1.1.1", "true-client-ip": "1.1.1.1", "x-client-ip": "1.1.1.1",
+                              "forwarded": "for=1.1.1.1"})
+    hit = reached(m)[0]
+    names = {k for k, _ in hit["headers"]}
+    bad = names & {"x-original-url", "x-original-uri", "x-rewrite-url", "x-http-method-override", "x-method-override",
+                   "true-client-ip", "x-client-ip", "forwarded"}
+    expect(not bad, "reached the app: %s" % sorted(bad))
+    expect(hdrs(hit, "x-real-ip") == [ip] and hdrs(hit, "x-forwarded-for") == [ip],
+           "client address wrong: %s %s" % (hdrs(hit, "x-real-ip"), hdrs(hit, "x-forwarded-for")))
+
+@mw_attack("MW04 oversized upload without Content-Length (chunked) never reaches the app whole")
+def _():
+    c = client()
+    gw_login(c)
+    m = tag()
+
+    def body():
+        for _ in range(11 * 16):
+            yield b"x" * 65536
+    try:
+        c.post("/up/" + m, content=body(), headers={"content-type": "text/plain"})
+    except httpx.HTTPError:
+        pass
+    big = [g for g in reached(m) if g["body_len"] > 10 * 1024 * 1024]
+    expect(not big, "11 MB chunked upload reached the app")
+
+@mw_attack("MW05 Fortress down: everything refused (fail closed), app never reached")
+def _():
+    c = client()
+    gw_login(c)
+    FS.stop()
+    m = tag()
+    r = c.get("/p/" + m)
+    expect(r.status_code == 503 and not reached(m), "with Fortress down: %s, reached=%s" % (r.status_code, bool(reached(m))))
+    expect(client().get("/.fortress/page").status_code == 503, "check page served without Fortress")
 
 
 # ------------------------------------------------------------------ runner
@@ -2865,6 +3196,19 @@ def _():
     m = tag()
     r = d.get("/p/" + m)
     expect(not reached(m), "logged-out session still worked on copy B: %s" % r.status_code)
+
+@replica_attack("R08 an admin block or unban on one copy applies on every copy within seconds")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    expect(adm("block", {"cidr": ip}, server=S).status_code == 200, "block failed on copy A")
+    time.sleep(6)                                          # ACL_REFRESH
+    m = tag()
+    expect(on(B, c).get("/p/" + m).status_code == 403 and not reached(m), "copy B ignored the block")
+    adm("remove", {"list": "block", "cidr": ip}, server=S)
+    time.sleep(6)
+    expect(on(B, c).get("/p/" + m).status_code == 200, "copy B kept blocking after removal")
 
 @replica_attack("R06 Redis down: every copy fails closed (nothing reaches the app)")
 def _():
@@ -3014,6 +3358,218 @@ def _():
     expect(r.status_code == 403, "cross-site POST allowed: %s" % r.status_code)
 
 
+OBSERVE = []           # alerts, metrics and logs: must be truthful and not themselves attackable
+METRICS_TOKEN = "metrics-token-" + "m" * 32
+
+def observe_attack(name):
+    def deco(fn):
+        OBSERVE.append((name, fn))
+        return fn
+    return deco
+
+def alerts(after=0.0, wait=3.0, want=lambda a: True):
+    """Alerts the webhook receiver (the echo app at /hooks/alert) got that match `want`, waiting up to `wait` s."""
+    deadline = time.time() + wait
+    while True:
+        got = [json.loads(h["body"]) for h in list(echo_upstream.Echo.hits)
+               if h["target"].startswith("/hooks/alert") and h["method"] == "POST"]
+        got = [g for g in got if g.get("time", 0) >= int(after) and want(g)]
+        if got or time.time() > deadline:
+            return got
+        time.sleep(0.2)
+
+def metrics(token=METRICS_TOKEN):
+    return httpx.get("http://127.0.0.1:%d/security/metrics" % S.port,
+                     headers={"authorization": "Bearer " + token, "x-forwarded-for": new_ip(), "user-agent": UA})
+
+@observe_attack("O01 metrics page refused without the token, with a wrong one, or a near miss")
+def _():
+    for t in (None, "wrong", METRICS_TOKEN[:-1], METRICS_TOKEN + "x", METRICS_TOKEN.upper()):
+        r = httpx.get("http://127.0.0.1:%d/security/metrics" % S.port,
+                      headers={"x-forwarded-for": new_ip(), "user-agent": UA,
+                               **({"authorization": "Bearer " + t} if t else {})})
+        expect(r.status_code != 200 and "fortress_" not in r.text, "metrics exposed with token %r" % t)
+    r = httpx.post("http://127.0.0.1:%d/security/metrics" % S.port,
+                   headers={"authorization": "Bearer " + METRICS_TOKEN, "x-forwarded-for": new_ip()})
+    expect("fortress_" not in r.text, "metrics answered a POST")
+
+@observe_attack("O02 metrics count bans and refusals truthfully")
+def _():
+    def val(text, line):
+        return sum(int(l.rsplit(" ", 1)[1]) for l in text.splitlines() if l.startswith(line))
+    before = metrics().text
+    for _ in range(3):
+        client().get("/.env")
+    after = metrics()
+    expect(after.status_code == 200 and after.headers.get("cache-control") == "no-store", "metrics unusable")
+    expect(val(after.text, "fortress_bans_total") - val(before, "fortress_bans_total") >= 3, "bans not counted")
+    expect(val(after.text, 'fortress_requests_total{outcome="refused"') >
+           val(before, 'fortress_requests_total{outcome="refused"'), "refusals not counted")
+
+@observe_attack("O03 a ban sends an alert naming the address and the offence")
+def _():
+    t0 = time.time()
+    ip = new_ip()
+    client(ip=ip).get("/backup.sql")
+    got = alerts(t0, want=lambda a: a.get("event") == "ban" and a.get("ip") == ip)
+    expect(got and "backup.sql" in got[0]["text"] and got[0].get("reason"), "no usable ban alert: %s" % got[:1])
+    expect("hooks/alert" not in S.logtext(), "the webhook URL (a secret for Slack/Teams) was written to the log")
+
+@observe_attack("O04 attacker text in alerts can't ping @channel, add links or break formatting")
+def _():
+    t0 = time.time()
+    ip = new_ip()
+    raw(req("GET", "/.env/<!channel>@here<https://evil.example|click>%E2%80%AEx", {"X-Forwarded-For": ip}))
+    got = alerts(t0, want=lambda a: a.get("ip") == ip)
+    expect(got, "no alert for the honeypot hit")
+    blob = json.dumps(got)
+    for bad in ("<!channel", "@here", "<https://", "\\u202e"):
+        expect(bad not in blob, "alert carries %r: %s" % (bad, blob[:300]))
+
+@observe_attack("O05 an alert flood is capped (many bans, at most ALERT_MAX alerts a minute)")
+def _():
+    global S
+    keep = S
+    S = Server(STORE, extra={"ALERT_WEBHOOK_URL": "http://127.0.0.1:%d/hooks/alert?flood" % UP.server_address[1],
+                             "ALERT_MAX": "5"})
+    try:
+        t0 = time.time()
+        for _ in range(30):
+            client().get("/.git/config")
+        time.sleep(2)
+        n = len(alerts(t0, want=lambda a: a.get("event") == "ban" and "/.git/config" in a.get("path", "")))
+        expect(1 <= n <= 5, "%d ban alerts sent for 30 bans with ALERT_MAX=5" % n)
+    finally:
+        S.stop()
+        S = keep
+
+@observe_attack("O06 every log line is JSON; a path with a newline can't forge a log entry")
+def _():
+    raw(req("GET", "/x%0d%0a{\"level\":\"INFO\",\"msg\":\"forged\"}", {"X-Forwarded-For": new_ip()}))
+    raw(b"GET /y\r\n{\"forged\": 1} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    client().get("/.env/%0a{\"msg\":\"forged\"}")
+    time.sleep(0.5)
+    lines = [l for l in S.logtext().splitlines() if l.strip()]
+    bad = [l for l in lines if not l.startswith("{")]
+    expect(not bad, "non-JSON log lines: %r" % bad[:3])
+    parsed = [json.loads(l) for l in lines]
+    expect(not any(p.get("msg") == "forged" or p.get("forged") for p in parsed), "forged log entry")
+
+@observe_attack("O07 a slow or dead webhook never slows visitors down")
+def _():
+    global S
+    keep = S
+    S = Server(STORE, extra={"ALERT_WEBHOOK_URL": "http://127.0.0.1:%d/slow/hook" % UP.server_address[1],
+                             "LOG_LEVEL": "WARNING"})
+    try:
+        t0 = time.time()
+        for _ in range(10):
+            client().get("/.env")
+        took = time.time() - t0
+        expect(took < 3, "10 banned requests took %.1fs with a slow webhook" % took)
+    finally:
+        S.stop()
+        S = keep
+
+
+ADMIN = []             # admin API and allow/block lists (gateway mode)
+ADMIN_TOKEN = "admin-token-" + "a" * 32
+
+def admin_attack(name):
+    def deco(fn):
+        ADMIN.append((name, fn))
+        return fn
+    return deco
+
+def adm(action, data=None, token=ADMIN_TOKEN, ip="10.1.2.3", server=None):
+    url = "http://127.0.0.1:%d/.fortress/admin/%s" % ((server or S).port, action)
+    h = {"x-forwarded-for": ip, "user-agent": UA, "sec-fetch-site": "same-origin"}
+    if token:
+        h["authorization"] = "Bearer " + token
+    return httpx.post(url, json=data, headers=h) if data is not None else httpx.get(url, headers=h)
+
+@admin_attack("D01 admin API refused without the token, with a wrong one, or from outside ADMIN_NETWORKS")
+def _():
+    for t in ("", "wrong", ADMIN_TOKEN[:-1], ADMIN_TOKEN + "x"):
+        r = adm("status", token=t)
+        expect(r.status_code != 200 and "bans" not in r.text, "status with token %r: %s" % (t, r.status_code))
+    r = adm("status", ip=new_ip())                         # right token, public address
+    expect(r.status_code == 403 and "bans" not in r.text, "admin from a public address: %s" % r.status_code)
+    r = adm("allow", {"cidr": new_ip()}, ip=new_ip())
+    expect(r.status_code == 403, "allowlisting from a public address: %s" % r.status_code)
+    with httpx.Client(timeout=5, transport=httpx.HTTPTransport(local_address="127.0.0.2")) as d:   # untrusted peer
+        r = d.get("http://127.0.0.1:%d/.fortress/admin/status" % S.port,
+                  headers={"authorization": "Bearer " + ADMIN_TOKEN, "x-forwarded-for": "10.1.2.3"})
+    expect(r.status_code == 403, "untrusted peer claiming a private address got admin: %s" % r.status_code)
+
+@admin_attack("D02 a ban shows in status and unban lets the visitor back in")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    c.get("/.env")
+    m = tag()
+    expect(c.get("/p/" + m).status_code == 403, "not banned")
+    st = adm("status").json()
+    who = [b["who"] for b in st["bans"]]
+    expect(any(w.startswith("s:") for w in who) or ip in who, "ban not listed: %s" % who[:5])
+    for w in who:
+        if w.startswith("s:") or w == ip:
+            expect(adm("unban", {"who": w}).status_code == 200, "unban failed")
+    r = c.get("/p/" + m)
+    expect(r.status_code == 200 and reached(m), "still refused after unban: %s" % r.status_code)
+
+@admin_attack("D03 blocking a range refuses it at once (even verified visitors); removing it restores access")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    net = ip.rsplit(".", 1)[0] + ".0/24"
+    expect(adm("block", {"cidr": net}).status_code == 200, "block failed")
+    m = tag()
+    expect(c.get("/p/" + m).status_code == 403 and not reached(m), "blocked range reached the app")
+    expect(adm("remove", {"list": "block", "cidr": net}).status_code == 200, "remove failed")
+    expect(c.get("/p/" + m).status_code == 200, "access not restored")
+
+@admin_attack("D04 allowlisted monitor reaches the app without a check, but stays inside the other rules")
+def _():
+    mon = new_ip()
+    expect(adm("allow", {"cidr": mon, "ttl": 600}).status_code == 200, "allow failed")
+    m = tag()
+    r = httpx.get("http://127.0.0.1:%d/health/%s" % (S.port, m), headers={"x-forwarded-for": mon, "user-agent": "uptime"})
+    expect(r.status_code == 200 and reached(m), "allowlisted monitor refused: %s" % r.status_code)
+    expect(hdrs(reached(m)[0], "x-fortress-verified") == ["allowlist"], "app can't tell it's the allowlist")
+    m2 = tag()
+    r = httpx.post("http://127.0.0.1:%d/x/%s" % (S.port, m2), content=b"a=1",
+                   headers={"x-forwarded-for": mon, "sec-fetch-site": "cross-site",
+                            "content-type": "application/x-www-form-urlencoded"})
+    expect(r.status_code == 403 and not reached(m2), "allowlisted address made a cross-site POST")
+    m3 = tag()
+    r = httpx.get("http://127.0.0.1:%d/x/%s" % (S.port, m3), headers={"x-forwarded-for": mon, "host": "evil.example"})
+    expect(r.status_code == 400 and not reached(m3), "allowlist skipped the Host check")
+    with httpx.Client(timeout=5, transport=httpx.HTTPTransport(local_address="127.0.0.2")) as d:   # spoofing it
+        m4 = tag()
+        d.get("http://127.0.0.1:%d/x/%s" % (S.port, m4), headers={"x-forwarded-for": mon})
+    expect(not reached(m4), "a stranger borrowed the allowlisted address")
+    adm("remove", {"list": "allow", "cidr": mon})
+
+@admin_attack("D05 dangerous or malformed admin input refused")
+def _():
+    for action, data in (("allow", {"cidr": "0.0.0.0/0"}), ("allow", {"cidr": "10.0.0.0/4"}),
+                         ("allow", {"cidr": "::/16"}), ("block", {"cidr": "0.0.0.0/0"}),
+                         ("block", {"cidr": "not-an-ip"}), ("block", {"cidr": new_ip(), "ttl": -5}),
+                         ("block", {"cidr": new_ip(), "ttl": True}), ("block", {"cidr": new_ip(), "ttl": "9"}),
+                         ("unban", {"who": "s:../../x"}), ("unban", {"who": "*"}), ("remove", {"list": "ban"}),
+                         ("nuke", {}), ("block", ["x"])):
+        r = adm(action, data)
+        expect(r.status_code in (400, 404), "%s %s accepted: %s" % (action, data, r.status_code))
+    r = httpx.post("http://127.0.0.1:%d/.fortress/admin/block" % S.port, content=b"{" + b" " * 10000 + b"}",
+                   headers={"authorization": "Bearer " + ADMIN_TOKEN, "x-forwarded-for": "10.1.2.3",
+                            "content-type": "application/json"})
+    expect(r.status_code == 413, "oversized admin body: %s" % r.status_code)
+    expect("admin from 10.1.2.3" in S.logtext(), "admin changes are not in the log")
+
+
 def _run_list(label, attacks):
     results = []
     try:
@@ -3035,26 +3591,52 @@ def _run_list(label, attacks):
 
 
 def run(store):
-    global S, UP
+    global S, UP, STORE
+    STORE = store
     results = []
     for label, secure, attacks, extra in ((store, False, ATTACKS, None), (store + "+secure", True, SECURE, None),
                                           (store + "+overload", False, OVERLOAD,
                                            {"GLOBAL_RATE_MAX": "20", "OVERLOAD_IP_MAX": "2"}),
                                           (store + "+gateway", False, GATEWAY, "gateway"),
-                                          (store + "+nginx", False, FORWARD, "nginx"),
-                                          (store + "+caddy", False, FORWARD, "caddy"),
-                                          (store + "+k8s-ingress-nginx", False, FORWARD, "ingress"),
-                                          (store + "+traefik", False, FORWARD, "traefik"),
+                                          (store + "+apache", False, GATEWAY, "apache"),
+                                          (store + "+nginx", False, FORWARD + FA_LAST, "nginx"),
+                                          (store + "+caddy", False, FORWARD + FA_LAST, "caddy"),
+                                          (store + "+k8s-ingress-nginx", False, FORWARD + FA_LAST, "ingress"),
+                                          (store + "+traefik", False, FORWARD + FA_LAST, "traefik"),
+                                          (store + "+envoy", False, FORWARD + FA_LAST, "envoy"),
+                                          (store + "+haproxy", False, FORWARD + FA_LAST, "haproxy"),
+                                          (store + "+asgi", False, FORWARD + MIDDLEWARE_ATTACKS, "asgi"),
+                                          (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "wsgi"),
+                                          (store + "+express", False, FORWARD + MIDDLEWARE_ATTACKS, "express"),
+                                          (store + "+go", False, FORWARD + MIDDLEWARE_ATTACKS, "go"),
+                                          (store + "+php", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "php"),
+                                          (store + "+ruby", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "ruby"),
+                                          (store + "+java", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "java"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
+                                          (store + "+observe", False, OBSERVE, "observe"),
+                                          (store + "+admin", False, ADMIN, "admin"),
                                           (store + "+traefik-shaped", False, TRAEFIK,
                                            {"FORWARD_AUTH": "traefik", "TRUSTED_PROXIES": "127.0.0.1/32,10.0.0.0/8",
                                             "GATEWAY_SECRET": GW_SECRET})):
         if not attacks or (os.getenv("PHASES") and label.split("+")[-1] not in os.getenv("PHASES").split(",")):
             continue
-        if extra in ("nginx", "caddy", "ingress", "traefik"):
+        if extra in ("nginx", "caddy", "ingress", "traefik", "envoy", "haproxy") + MIDDLEWARE:
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
-            if not shutil.which({"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
+            if extra in NO_WEBSOCKETS:
+                print("SKIP [%s] FA12 WebSockets: not relayed by the %s fixture" % (label, extra))
+            if extra in MIDDLEWARE and not middleware_available(extra):
+                print("SKIP [%s] %s not installed" % (label, extra))
+                continue
+            if extra == "envoy" and not envoy_available():
+                print("SKIP [%s] envoy image not available (docker pull %s)" % (label, ENVOY_IMAGE))
+                continue
+            if extra not in MIDDLEWARE + ("envoy",) and not shutil.which(
+                    {"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
             UP = UP or echo_upstream.start()
@@ -3062,11 +3644,27 @@ def run(store):
             results += _run_list(label, attacks)
             SOURCE_FROM_IP = False
             continue
+        if extra == "observe":
+            UP = UP or echo_upstream.start()
+            extra = {"ALERT_WEBHOOK_URL": "http://127.0.0.1:%d/hooks/alert" % UP.server_address[1],
+                     "METRICS_TOKEN": METRICS_TOKEN, "ALERT_MAX": "5", "LOG_FORMAT": "json", "LOG_LEVEL": "INFO"}
+        if extra == "admin":
+            UP = UP or echo_upstream.start()
+            extra = dict(gw_extra(UP.server_address[1]), ADMIN_TOKEN=ADMIN_TOKEN, LOG_LEVEL="INFO",
+                         ADMIN_NETWORKS="10.0.0.0/8")
+        if extra == "apache":
+            if not apache_available():
+                print("SKIP [%s] apache2 (with mod_proxy, mod_headers, mod_reqtimeout) not installed" % label)
+                continue
+            UP = UP or echo_upstream.start()
+            S = ApacheStack(store, UP.server_address[1])
+            results += _run_list(label, attacks)
+            continue
         if extra in ("gateway", "replicas"):
             UP = UP or echo_upstream.start()
             if extra == "replicas":
                 global B
-                ex = gw_extra(UP.server_address[1])
+                ex = dict(gw_extra(UP.server_address[1]), ADMIN_TOKEN=ADMIN_TOKEN)
                 S = Server(store, extra=ex)
                 B = Server(store, extra=ex, flush=False)
                 results += _run_list(label, attacks)

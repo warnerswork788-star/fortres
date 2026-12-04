@@ -1,0 +1,305 @@
+"""Fortress: helpers. Part of the fortress package; see fortress_app.py for the documentation."""
+from __future__ import annotations
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import posixpath
+import secrets
+import time
+from urllib.parse import unquote, unquote_plus, urlsplit
+from .config import (ALLOWED_HOSTS, BAN_TTL, BIND_IP, CLOUDFLARE, COOKIE_SECURE, SECRET, SESSION_TTL, STRIKE_LIMIT,
+    STRIKE_TTL, TRUSTED, TRUST_CLOUDFLARE, TRUST_UNIX, log)
+from .observability import (ALERTS, METRICS, gauge, security_event)
+from .stores import (StoreDown, store)
+
+def _b(x):
+    """Lossless text->bytes. 'ignore' would silently drop lone surrogates and let two different
+    inputs produce the same bytes (and so the same MAC)."""
+    return str(x).encode("utf-8", "surrogatepass")
+
+def _h(*parts):
+    """HMAC over a length-prefixed encoding (length in BYTES), so field boundaries can never be shifted."""
+    msg = b"".join(b"%d:%s" % (len(_b(x)), _b(x)) for x in parts)
+    return hmac.new(SECRET, msg, hashlib.sha256).hexdigest()
+
+def _eq(a, b):
+    """Constant-time compare that never raises on non-ASCII input."""
+    return hmac.compare_digest(_b(a), _b(b))
+
+def _ua_hash(ua):
+    return hashlib.sha256(_b(ua)).hexdigest()[:16]
+
+def _trusted(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in TRUSTED)
+
+def normalize_ip(raw):
+    """Validate; map IPv4-in-IPv6 to IPv4; collapse IPv6 to its /64 so one host
+    can't dodge bans and rate limits by rotating addresses inside its prefix."""
+    try:
+        a = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if a.version == 6:
+        if a.ipv4_mapped:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network("%s/64" % a, strict=False))
+    return str(a)
+
+_warned_noxff = False
+
+def client_ip(scope):
+    return normalize_ip(client_addr(scope)) or "unknown"
+
+def client_addr(scope):
+    """The client's address as sent (not collapsed to a /64), or '' when there is none."""
+    c = scope.get("client")
+    peer = c[0] if c else ""
+    peer_trusted = _trusted(peer) if peer else TRUST_UNIX   # unix-socket peers have no address
+    chosen = peer
+    if peer_trusted:
+        global _warned_noxff
+        if not _warned_noxff and not any(k == b"x-forwarded-for" for k, _ in scope["headers"]):
+            _warned_noxff = True
+            log.error("trusted proxy %r sent no X-Forwarded-For: clients can't be told apart. Fix the proxy.", peer)
+        # Several X-Forwarded-For lines are one comma-separated list (RFC 9110 5.3), in order.
+        xff = ",".join(v.decode("latin1") for k, v in scope["headers"] if k == b"x-forwarded-for")
+        hops = [x.strip() for x in xff.split(",") if x.strip()]
+        for hop in reversed(hops):          # rightmost entry not added by our proxies
+            if not _trusted(hop):
+                if normalize_ip(hop):
+                    chosen = hop
+                break
+        # A host that puts Cloudflare in front (Render does) appends Cloudflare's edge address, shared by
+        # thousands of visitors: banning it would lock them all out. When - and only when - the hop our
+        # proxy saw IS a Cloudflare edge, use the one address Cloudflare itself sets (CF-Connecting-IP;
+        # Cloudflare overwrites any client-sent copy). Never read from XFF: a Cloudflare Worker can forward
+        # any XFF it likes. A direct client can't fake a Cloudflare TCP source, so it can't reach this path.
+        if TRUST_CLOUDFLARE and chosen != peer and _in(chosen, CLOUDFLARE):
+            cf = [v.decode("latin1").strip() for k, v in scope["headers"] if k == b"cf-connecting-ip"]
+            if len(cf) == 1 and normalize_ip(cf[0]):
+                chosen = cf[0]      # may itself be a Cloudflare address: Worker traffic, bannable like any other
+        _diag(peer, hops, chosen, scope)
+    return chosen
+
+def _in(ip, nets):
+    """Is this address (or normalised IPv6 /64) inside one of `nets`?"""
+    try:
+        if "/" in ip:
+            net = ipaddress.ip_network(ip, strict=False)
+            return any(net.version == n.version and net.subnet_of(n) for n in nets)
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return any(a in n for n in nets)
+
+_diag_done = False
+
+def _diag(peer, hops, chosen, scope):
+    """Log once how client addresses arrive, so a deployment can confirm its proxy settings."""
+    global _diag_done
+    if _diag_done:
+        return
+    _diag_done = True
+    kinds = ["trusted" if _trusted(x) else "cloudflare" if _in(x, CLOUDFLARE) else "other" for x in hops[-4:]]
+    has_cf = any(k == b"cf-connecting-ip" for k, _ in scope["headers"])
+    log.warning("client-ip check: last X-Forwarded-For hops=%s cf-connecting-ip=%s chosen=%s",
+                kinds, "present" if has_cf else "absent",
+                "cloudflare-edge" if _in(chosen, CLOUDFLARE) else "visitor")
+    if _in(chosen, CLOUDFLARE):
+        log.error("client IP resolves to a Cloudflare edge: visitors share bans and limits. "
+                  "Set TRUST_CLOUDFLARE=true." if not TRUST_CLOUDFLARE else
+                  "Cloudflare hop without a usable CF-Connecting-IP header: visitors share bans and limits.")
+
+def parse_headers(scope):
+    h, dup = {}, set()
+    for k, v in scope["headers"]:
+        k, v = k.decode("latin1").lower(), v.decode("latin1")
+        if k == "cookie" and k in h:
+            h[k] += "; " + v
+        elif k in h:
+            dup.add(k)
+        else:
+            h[k] = v
+    return h, dup
+
+def hostname(value):
+    value = value.lower()
+    if value.startswith("[") and "]" in value:
+        return value[:value.index("]") + 1]
+    return value.split(":")[0].rstrip(".")       # "example.com." is the same host
+
+def canon(path):
+    """Canonical form for trap matching: decode twice, collapse // . .. and case."""
+    for _ in range(2):
+        path = unquote(path)
+    path = posixpath.normpath("/" + path.lstrip("/"))
+    return path.lower().rstrip("/") or "/"
+
+SUBRESOURCE = {"image", "script", "style", "iframe", "frame", "embed", "object", "audio", "video",
+               "track", "font", "manifest", "worker", "sharedworker", "serviceworker", "report", "xslt"}
+
+def forced_request(h):
+    """True when a hostile page could have made the visitor's browser send this request.
+    Origin decides, never the 'user activation' flag: a cross-site link the visitor was tricked into
+    clicking carries Sec-Fetch-User: ?1 yet is still attacker-chosen. Only same-origin requests and
+    direct visits (typed URL, bookmark: Sec-Fetch-Site 'none') count as the visitor's own.
+    Forced requests are never authenticated, never banned, and never touch the visitor's own
+    counters, so a hostile page can neither act as the visitor nor lock them out.
+    A scanner that fakes 'forced' just gets a small, unauthenticated, throttled bucket."""
+    site = h.get("sec-fetch-site", "")
+    if site in ("cross-site", "same-site"):
+        return True
+    if site in ("same-origin", "none"):
+        return False
+    if h.get("sec-fetch-dest", "") in SUBRESOURCE:
+        return True
+    # Older browsers send no Sec-Fetch headers: an Origin/Referer naming another host is just as telling.
+    # (A page can suppress Referer, so this narrows the gap rather than closing it; see SECURITY NOTES.)
+    own = {hostname(h.get("host", "")).strip("[]")} | {x.strip("[]") for x in ALLOWED_HOSTS}
+    for name in ("origin", "referer"):
+        v = h.get(name)
+        if v is None:
+            continue
+        if v.strip().lower() == "null":           # sandboxed iframe / opaque origin
+            return True
+        try:
+            other = (urlsplit(v.strip()).hostname or "").rstrip(".")
+        except ValueError:
+            return True
+        if other not in own:      # also accepts your public names when a proxy rewrites Host
+            return True
+    return h.get("accept", "").startswith("image/")
+
+BAN_CACHE = {}   # ip -> expiry; lets banned IPs be rejected with zero store work
+gauge("fortress_banned_cached", "Banned addresses/sessions this instance currently remembers.",
+      lambda: sum(1 for e in list(BAN_CACHE.values()) if e > time.time()))
+
+def cache_ban(ip):
+    now = time.time()
+    if len(BAN_CACHE) > 100000:
+        for k in [k for k, v in BAN_CACHE.items() if v <= now]:
+            del BAN_CACHE[k]
+        if len(BAN_CACHE) > 100000:      # still full of live entries: drop the cache (the store keeps the bans)
+            BAN_CACHE.clear()
+    BAN_CACHE[ip] = now + 30
+
+def pow_ok(ch, nonce, bits):
+    """SHA-256(challenge:nonce) must start with `bits` zero bits."""
+    dg = hashlib.sha256(("%s:%s" % (ch, nonce)).encode()).digest()
+    return int.from_bytes(dg, "big") >> (256 - bits) == 0
+
+_warned_unknown = False
+
+async def strike(ip, weight, reason, path, who=None):
+    """Record an offence against `who` (a verified session id, else the IP).
+    A banned session also costs its IP 5 strikes, so re-minting sessions can't dodge an IP ban."""
+    global _warned_unknown
+    who = who or ip
+    # No client address, or the address of our own proxy (misconfigured XFF): one ban would hit every visitor.
+    if who == "unknown" or _trusted(who):
+        if not _warned_unknown:
+            _warned_unknown = True
+            log.error("offence from %r not counted: no real client address. Check TRUST_UNIX_SOCKET, "
+                      "TRUSTED_PROXIES and that the proxy sets X-Forwarded-For.", who)
+        return
+    n = await store.incr("st:" + who, STRIKE_TTL, weight)
+    METRICS.inc("fortress_strikes_total", reason=reason)
+    security_event("strike", logging.WARNING, "strike who=%s weight=%s total=%s reason=%s path=%.80r",
+                   who, weight, n, reason, path, who=who, ip=ip, weight=weight, total=n, reason=reason,
+                   path=path[:200])
+    if n >= STRIKE_LIMIT:
+        await store.set("ban:" + who, BAN_TTL)
+        cache_ban(who)
+        METRICS.inc("fortress_bans_total", kind="session" if who != ip else "address")
+        security_event("ban", logging.ERROR, "temporary ban who=%s ttl=%ss", who, BAN_TTL, who=who, ip=ip,
+                       ttl=BAN_TTL, reason=reason)
+        ALERTS.notify("ban", "%s banned for %d min (last offence: %s on %s)"
+                      % ("session from " + ip if who != ip else ip, BAN_TTL // 60, reason, path[:80]),
+                      ip=ip, reason=reason, path=path[:200], ttl_seconds=BAN_TTL)
+        if who != ip:
+            await strike(ip, 5, "session-banned", path)
+
+async def safe_strike(*a, **k):
+    """Strike from a route handler: a store outage must not turn into an unhandled 500."""
+    try:
+        await strike(*a, **k)
+    except StoreDown:
+        log.error("strike not recorded: security store unavailable")
+
+class BadJSON(ValueError):
+    pass
+
+def _json_int(s):
+    # Old Pythons (< 3.11 without the int-digits limit) parse huge integers in quadratic time.
+    if len(s) > 20:
+        raise BadJSON("integer too long")
+    return int(s)
+
+def _json_const(s):
+    raise BadJSON("NaN/Infinity not allowed")
+
+async def read_json(request):
+    """Strict JSON body: must be an object; bounded integers; no NaN/Infinity."""
+    data = json.loads(await request.body(), parse_int=_json_int, parse_constant=_json_const)
+    if not isinstance(data, dict):
+        raise BadJSON("object expected")
+    return data
+
+SUSPICIOUS = ("../", "..\\", "%2e%2e", "<script", "javascript:", "union select",
+              "' or 1=1", "; cat ", "| sh", "${jndi")
+
+def suspicious(text):
+    t = unquote_plus(unquote_plus(text)).lower()
+    return any(s in t for s in SUSPICIOUS)
+
+def _sess_sig(ua, ip, body):
+    return _h("sess", _ua_hash(ua), ip if BIND_IP else "-", body)
+
+def issue_session(ua, ip):
+    csrf = secrets.token_urlsafe(24)
+    body = "%d.%s" % (int(time.time()) + SESSION_TTL, csrf)
+    return "%s.%s" % (body, _sess_sig(ua, ip, body)), csrf
+
+def check_session(token, ua, ip, csrf_header):
+    try:
+        exp_s, csrf, sig = (token or "").split(".", 2)
+        if not exp_s.isascii() or not exp_s.isdigit() or int(exp_s) < time.time():
+            return False
+        if not _eq(sig, _sess_sig(ua, ip, "%s.%s" % (exp_s, csrf))):
+            return False
+        return csrf_header is None or (bool(csrf) and _eq(csrf, csrf_header))
+    except Exception:
+        return False
+
+def cookie_value(cookie_header, name):
+    for part in cookie_header.split(";"):
+        part = part.strip()
+        if part.startswith(name + "="):
+            return part[len(name) + 1:]
+    return None
+
+def security_headers(nonce):
+    hdrs = {
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+            "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" % (nonce, nonce)
+        ),
+    }
+    if COOKIE_SECURE:
+        hdrs["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
+    return hdrs

@@ -1,0 +1,14 @@
+# Weekly update proposals; each arrives as a pull request that runs the full CI (unit tests, attack suite, Docker).
+# After a requirements.txt bump, regenerate requirements.lock (see its header): the unit tests fail until you do.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker          # the base image digest
+    directory: /
+    schedule: {interval: weekly}
+  - package-ecosystem: github-actions  # the pinned action SHAs
+    directory: /
+    schedule: {interval: weekly}

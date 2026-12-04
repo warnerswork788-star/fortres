@@ -1,0 +1,28 @@
+# Weekly (and on demand): mutation testing. tools/mutate.py breaks each security decision on purpose (flipped
+# comparisons, swapped and/or, removed "not", refusals turned into "allow") and fails if the tests still pass.
+name: Mutation testing
+on:
+  schedule:
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements-dev.txt
+      - name: Mutants (fails if any survives)
+        shell: bash          # -o pipefail: the tee must not hide the result
+        run: python tools/mutate.py --workers 4 --timeout 240 | tee mutation.log
+      - if: always()
+        run: tail -n 3 mutation.log >> "$GITHUB_STEP_SUMMARY"

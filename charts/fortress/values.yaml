@@ -1,0 +1,64 @@
+# Fortress Helm chart. Required: secrets.serverSecret (or secrets.existingSecret), fortress.allowedHosts, and the
+# ingress host and app service. Install:
+#   helm install fortress charts/fortress --set secrets.serverSecret=$(openssl rand -hex 32) \
+#     --set secrets.gatewaySecret=$(openssl rand -hex 24) --set fortress.allowedHosts=example.com \
+#     --set ingress.host=example.com --set ingress.app.service=your-app --set ingress.app.port=80
+
+image:
+  repository: fortres          # built from this repository's Dockerfile and pushed to your registry
+  tag: latest
+  digest: ""                   # sha256:... - set it: a digest can't be swapped under you, a tag can
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+replicaCount: 1                # more than 1 needs fortress.store=redis (bans and limits shared by every copy)
+
+secrets:
+  existingSecret: ""           # use your own Secret (keys: SERVER_SECRET, GATEWAY_SECRET, and optionally
+                               # REDIS_URL, METRICS_TOKEN, ADMIN_TOKEN, ALERT_WEBHOOK_URL); otherwise one is created:
+  serverSecret: ""             # required: at least 32 random characters
+  gatewaySecret: ""            # recommended: your app can check X-Fortress-Auth equals it
+  redisUrl: ""                 # with fortress.store=redis, e.g. rediss://:password@redis:6379/0
+  metricsToken: ""             # enables /.fortress/metrics (Prometheus, bearer token, 32+ characters)
+  adminToken: ""               # enables /.fortress/admin/ (32+ characters)
+  alertWebhookUrl: ""          # Slack-compatible webhook for bans and attacks
+
+fortress:
+  allowedHosts: ""             # required: your domain(s), comma separated
+  trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"   # where the ingress controller pods run
+  store: memory                # memory | sqlite | redis
+  gatewayOpenPaths: ""         # paths that skip the browser check, e.g. /webhooks/stripe,/api/public/
+  logFormat: json              # json | text
+  adminNetworks: ""            # who may use the admin API (default: private ranges)
+  extraEnv: []                 # more settings from the README, e.g. [{name: SESSION_TTL, value: "3600"}]
+
+ingress:
+  enabled: true
+  className: nginx             # ingress-nginx (other controllers: see examples/ for Traefik and Caddy)
+  host: ""                     # required when enabled: your domain
+  tls: []                      # e.g. [{secretName: example-com-tls, hosts: [example.com]}]
+  annotations: {}              # added to the protected Ingress (e.g. cert-manager)
+  app:
+    service: ""                # required when enabled: your app's Service
+    port: 80
+
+service:
+  port: 8000
+
+networkPolicy:
+  enabled: true                # only the ingress controller (and Prometheus, if set) may talk to Fortress
+  ingressControllerNamespace: ingress-nginx
+  prometheusNamespace: ""
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {memory: 512Mi}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}

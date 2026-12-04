@@ -3,7 +3,8 @@
 #   docker run -p 8000:8000 -e SERVER_SECRET=... -e ALLOWED_HOSTS=example.com \
 #              -e UPSTREAM_URL=http://your-app:3000 fortres
 # Serve it behind HTTPS (load balancer, Caddy, nginx, Cloudflare...). See README "Docker".
-FROM python:3.13-slim
+# Base image pinned by digest (a tag can be re-pointed; a digest can't). Dependabot proposes digest updates.
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -18,9 +19,10 @@ RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin fort
     && mkdir -m 700 /data && chown fortress:fortress /data
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-compile -r requirements.txt
+COPY requirements.lock .
+RUN pip install --no-compile --require-hashes --no-deps -r requirements.lock
 COPY fortress_app.py .
+COPY fortress/ fortress/
 
 USER 10001
 EXPOSE 8000
