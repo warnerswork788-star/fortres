@@ -227,6 +227,22 @@ visitor gets their own bans and limits. If it says `chosen=cloudflare-edge`, tel
 | One or several workers, one machine | default (`STORE=sqlite`, nothing to set) |
 | Several machines | `STORE=redis` + `REDIS_URL=redis://...` (and `pip install redis`) |
 
+## Performance
+
+Measured with `attacks/benchmark.py` (wrk, 64 connections, one worker process, every request from a different address so
+nothing is served from a ban cache). Numbers are one 4-core cloud container; yours will differ.
+
+| scenario | memory | sqlite | redis |
+|---|---|---|---|
+| app alone, no Fortress | 5688 req/s | | |
+| gateway, visitor with a session | 1476 | 674 | 971 |
+| gateway, new visitor (gets the check page) | 2721 | 936 | 1412 |
+| plug-in mode, visitor with a session | 2180 | 901 | 1146 |
+
+No request failed or got an unexpected answer in any run. For more traffic, run more worker processes or more copies
+with `REDIS_URL` (see "Several workers or servers"): limits and bans stay shared. Re-run it yourself with
+`python attacks/benchmark.py memory sqlite redis` (needs `wrk`; set `REDIS_URL` for the Redis rows).
+
 ## Important settings
 
 | Variable | Default | Meaning |

@@ -216,6 +216,7 @@ import sys
 import threading
 import time
 import json
+import h11
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from fastapi import FastAPI, Request
@@ -820,13 +821,33 @@ class RedisStore(StoreBase):
                                 socket_connect_timeout=STORE_TIMEOUT)
 
     async def incr(self, key, ttl, amount=1):
+        return (await self.multi([("i", key, ttl, amount)]))[0]
+
+    async def multi(self, ops):
+        """Everything one request needs in ONE atomic round trip (MULTI/EXEC). Counters are created with their
+        expiry (SET NX EX) before INCRBY, so a counter can never exist without a TTL; any Redis version."""
         async with self.r.pipeline(transaction=True) as p:
-            p.incrby(key, amount)
-            p.ttl(key)
-            n, t = await p.execute()
-        if t < 0:  # no TTL yet (or lost): always (re)apply, so counters can never be immortal
-            await self.r.expire(key, ttl)
-        return n
+            for op in ops:
+                if op[0] == "x":
+                    p.exists(op[1])
+                elif op[0] == "g":
+                    p.get(op[1])
+                else:
+                    p.set(op[1], 0, ex=op[2], nx=True)
+                    p.incrby(op[1], op[3])
+            res = await p.execute()
+        out, i = [], 0
+        for op in ops:
+            if op[0] == "x":
+                out.append(bool(res[i]))
+                i += 1
+            elif op[0] == "g":
+                out.append(int(res[i]) if res[i] else 0)
+                i += 1
+            else:
+                out.append(int(res[i + 1]))
+                i += 2
+        return out
 
     async def get(self, key):
         v = await self.r.get(key)
@@ -874,6 +895,9 @@ def _secure_file(path):
         os.close(fd)
 
 
+_BUSY = object()
+
+
 class _Sqlite:
     """Tiny stdlib SQLite helper: one connection, a lock, BEGIN IMMEDIATE for cross-process safety."""
     def __init__(self, path, schema):
@@ -893,6 +917,40 @@ class _Sqlite:
                 if "locked" not in str(e) and "busy" not in str(e) or attempt == 49:
                     raise
                 time.sleep(0.05 + 0.01 * attempt)
+        # Second connection that never waits for a lock: used directly on the event loop when the database is
+        # free (an SQLite transaction here takes well under a millisecond). If another worker or thread holds it,
+        # the query goes to a thread with the patient connection instead, so the loop is never blocked waiting.
+        self.fast = sqlite3.connect(path, timeout=0, isolation_level=None, check_same_thread=False)
+        self.fast.execute("PRAGMA busy_timeout=0")
+        self.fast.execute("PRAGMA synchronous=NORMAL")
+        self.maintenance = None
+
+    def _fast(self, fn, write):
+        """Run on the loop thread if nothing else holds the database; _BUSY = locked, use the thread path."""
+        if not self.lock.acquire(blocking=False):
+            return _BUSY
+        try:
+            if not write:
+                return fn(self.fast)
+            try:
+                self.fast.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e) or "busy" in str(e):
+                    return _BUSY
+                raise
+            try:
+                r = fn(self.fast)
+                self.fast.execute("COMMIT")
+                return r
+            except BaseException:
+                self.fast.execute("ROLLBACK")
+                raise
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e) or "busy" in str(e):
+                return _BUSY
+            raise
+        finally:
+            self.lock.release()
 
     def _tx(self, fn):
         with self.lock:
@@ -910,8 +968,17 @@ class _Sqlite:
             return fn(self.c)
 
     async def _run(self, fn, write=True):
+        r = self._fast(fn, write)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._tx if write else self._rd, fn)
+        if r is _BUSY:
+            r = await loop.run_in_executor(None, self._tx if write else self._rd, fn)
+        if self.maintenance and not getattr(self, "_maint_running", False):   # periodic cleanup, off the loop
+            job, self.maintenance, self._maint_running = self.maintenance, None, True
+
+            def done(_f):
+                self._maint_running = False
+            loop.run_in_executor(None, self._tx, job).add_done_callback(done)
+        return r
 
 
 class SqliteStore(_Sqlite, StoreBase):
@@ -926,19 +993,32 @@ class SqliteStore(_Sqlite, StoreBase):
     def _purge(self, c, now):
         self.n += 1
         if self.n % 500 == 0:
-            c.execute("DELETE FROM kv WHERE exp<=?", (now,))
-            extra = c.execute("SELECT COUNT(*) FROM kv").fetchone()[0] - self.MAX
-            if extra > 0:   # hard cap with 10% headroom: plain counters nearest expiry go first, bans/strikes last
-                c.execute("DELETE FROM kv WHERE key IN (SELECT key FROM kv ORDER BY "
-                          "(key LIKE 'ban:%' OR key LIKE 'used:%' OR key LIKE 'st:%' OR key LIKE 'rev:%' "
-                          "OR key LIKE 'acl:%'), exp LIMIT ?)",
-                          (extra + self.MAX // 10,))
+            self.maintenance = lambda c2: self._cleanup(c2, now)
+
+    def _cleanup(self, c, now):
+        """Every 500 counter updates, in a worker thread: drop expired rows and enforce the size cap."""
+        c.execute("DELETE FROM kv WHERE exp<=?", (now,))
+        extra = c.execute("SELECT COUNT(*) FROM kv").fetchone()[0] - self.MAX
+        if extra > 0:   # hard cap with 10% headroom: plain counters nearest expiry go first, bans/strikes last
+            c.execute("DELETE FROM kv WHERE key IN (SELECT key FROM kv ORDER BY "
+                      "(key LIKE 'ban:%' OR key LIKE 'used:%' OR key LIKE 'st:%' OR key LIKE 'rev:%' "
+                      "OR key LIKE 'acl:%'), exp LIMIT ?)",
+                      (extra + self.MAX // 10,))
+
+    # One statement per counter (SQLite 3.35+): an expired row restarts at `amount` with a new expiry.
+    _UPSERT = ("INSERT INTO kv VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+               "val=CASE WHEN kv.exp<=? THEN excluded.val ELSE kv.val+excluded.val END, "
+               "exp=CASE WHEN kv.exp<=? THEN excluded.exp ELSE kv.exp END RETURNING val")
+    _RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
 
     def _incr(self, c, key, ttl, amount, now):
-        c.execute("DELETE FROM kv WHERE key=? AND exp<=?", (key, now))
-        c.execute("INSERT INTO kv VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET val=val+excluded.val",
-                  (key, amount, now + ttl))
-        val = c.execute("SELECT val FROM kv WHERE key=?", (key,)).fetchone()[0]
+        if self._RETURNING:
+            val = c.execute(self._UPSERT, (key, amount, now + ttl, now, now)).fetchone()[0]
+        else:
+            c.execute("DELETE FROM kv WHERE key=? AND exp<=?", (key, now))
+            c.execute("INSERT INTO kv VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET val=val+excluded.val",
+                      (key, amount, now + ttl))
+            val = c.execute("SELECT val FROM kv WHERE key=?", (key,)).fetchone()[0]
         self._purge(c, now)     # after reading: the purge may evict this very row
         return val
 
@@ -1456,19 +1536,165 @@ _STRIP_RESP = {"connection", "keep-alive", "proxy-connection", "proxy-authentica
                "transfer-encoding", "upgrade", "server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version",
                "alt-svc", "date"}      # the server adds its own Date
 _COOKIE_NAMES = {"__host-zt_clearance", "zt_clearance"}
-_client = None
+class UpstreamError(Exception):
+    """Couldn't get a response from your app (before anything was sent to the visitor)."""
+    def __init__(self, why, timeout=False):
+        super().__init__(why)
+        self.why, self.timeout = why, timeout
 
-def _upstream_client():
-    global _client
-    if _client is None:
-        import httpx
-        logging.getLogger("httpx").setLevel(logging.WARNING)    # no per-request lines (URLs can carry secrets)
-        _client = httpx.AsyncClient(
-            base_url=UPSTREAM_URL, follow_redirects=False, trust_env=False,     # ignore HTTP(S)_PROXY settings
-            transport=httpx.AsyncHTTPTransport(uds=UPSTREAM_SOCKET) if UPSTREAM_SOCKET else None,
-            timeout=httpx.Timeout(GATEWAY_TIMEOUT, connect=5.0),
-            limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
-    return _client
+
+class _UpstreamResponse:
+    def __init__(self, pool, conn, status, headers, head):
+        self.pool, self.conn, self.status_code, self.headers, self.head = pool, conn, status, headers, head
+        self.done = False
+
+    async def aiter_raw(self):
+        h11c, reader, _w = self.conn[0], self.conn[1], self.conn[2]
+        while True:
+            try:
+                ev = h11c.next_event()
+            except h11.RemoteProtocolError as e:      # e.g. your app closed the connection mid-body
+                raise UpstreamBroke(str(e)) from None
+            if ev is h11.NEED_DATA:
+                try:
+                    data = await asyncio.wait_for(reader.read(65536), GATEWAY_TIMEOUT)
+                except (OSError, asyncio.TimeoutError) as e:
+                    raise UpstreamBroke(type(e).__name__) from None
+                h11c.receive_data(data)
+                continue
+            if isinstance(ev, h11.Data):
+                if ev.data:
+                    yield bytes(ev.data)
+            elif isinstance(ev, h11.EndOfMessage):
+                self.done = True
+                return
+            else:
+                raise UpstreamBroke("unexpected %s" % type(ev).__name__)
+
+    async def aclose(self):
+        await self.pool.release(self.conn, reuse=self.done or self.head)
+
+
+class Upstream:
+    """Small keep-alive HTTP/1.1 client for gateway mode (h11 over asyncio streams). It replaced httpx here:
+    httpx's connection pool checked every pooled socket with a system call on each request, which capped
+    gateway mode at ~300 requests/s per process. Bounded (200 concurrent), with connect/read timeouts."""
+    MAX = 200
+    IDLE = 4.0          # drop idle connections before typical app servers (5 s keep-alive) close them
+
+    def __init__(self, url, uds=None):
+        u = urlsplit(url)
+        self.tls = u.scheme == "https"
+        self.host, self.port = u.hostname, u.port or (443 if self.tls else 80)
+        self.netloc, self.prefix, self.uds = u.netloc.encode(), u.path.rstrip("/").encode(), uds
+        self.idle, self.sem, self.ssl = [], None, None
+
+    async def _open(self):
+        if self.tls and self.ssl is None:
+            import ssl
+            self.ssl = ssl.create_default_context()
+        try:
+            if self.uds:
+                r, w = await asyncio.wait_for(asyncio.open_unix_connection(self.uds, limit=1 << 20), 5)
+            else:
+                r, w = await asyncio.wait_for(asyncio.open_connection(
+                    self.host, self.port, ssl=self.ssl, server_hostname=self.host if self.tls else None,
+                    limit=1 << 20), 5)
+        except asyncio.TimeoutError:
+            raise UpstreamError("connect timed out", timeout=True) from None
+        except OSError as e:
+            raise UpstreamError(type(e).__name__) from None
+        return [h11.Connection(h11.CLIENT, max_incomplete_event_size=MAX_HEADER_BYTES * 4), r, w, 0.0]
+
+    def _take_idle(self, max_age):
+        now = time.monotonic()
+        while self.idle:
+            c = self.idle.pop()
+            if now - c[3] < max_age and not c[1].at_eof() and not c[2].is_closing():
+                return c
+            c[2].close()
+        return None
+
+    async def release(self, conn, reuse):
+        try:
+            h11c = conn[0]
+            if reuse and h11c.our_state is h11.DONE and h11c.their_state is h11.DONE:
+                h11c.start_next_cycle()
+                conn[3] = time.monotonic()
+                self.idle.append(conn)
+            else:
+                conn[2].close()
+        except h11.LocalProtocolError:
+            conn[2].close()
+        finally:
+            self.sem.release()
+
+    async def request(self, method, target, headers, body):
+        self.sem = self.sem or asyncio.Semaphore(self.MAX)
+        try:
+            await asyncio.wait_for(self.sem.acquire(), GATEWAY_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise UpstreamError("too many requests to your app at once", timeout=True) from None
+        try:
+            # a request with a body can't be replayed, so it only reuses a connection that was just used
+            conn = self._take_idle(self.IDLE if body is None else 1.0)
+            fresh = conn is None
+            try:
+                conn = conn or await self._open()
+                return await self._exchange(conn, method, target, headers, body)
+            except _Stale:
+                if fresh or body is not None:
+                    raise UpstreamError("connection closed by your app") from None
+                conn = await self._open()                      # the pooled socket had gone stale: once more
+                return await self._exchange(conn, method, target, headers, body)
+        except BaseException:
+            self.sem.release()
+            raise
+
+    async def _exchange(self, conn, method, target, headers, body):
+        h11c, reader, writer = conn[0], conn[1], conn[2]
+        hdrs = [(b"host", self.netloc)] + headers
+        if body is not None and not any(k == b"content-length" for k, _ in headers):
+            hdrs.append((b"transfer-encoding", b"chunked"))
+        got_bytes = False
+        try:
+            writer.write(h11c.send(h11.Request(method=method, target=self.prefix + target, headers=hdrs)))
+            if body is not None:
+                async for chunk in body:
+                    writer.write(h11c.send(h11.Data(data=chunk)))
+                    await writer.drain()
+            writer.write(h11c.send(h11.EndOfMessage()))
+            await writer.drain()
+            while True:
+                ev = h11c.next_event()
+                if ev is h11.NEED_DATA:
+                    data = await asyncio.wait_for(reader.read(65536), GATEWAY_TIMEOUT)
+                    got_bytes = got_bytes or bool(data)
+                    h11c.receive_data(data)
+                    continue
+                if isinstance(ev, h11.InformationalResponse):       # 100 Continue etc.
+                    continue
+                if isinstance(ev, h11.Response):
+                    return _UpstreamResponse(self, conn, ev.status_code, list(ev.headers), method == b"HEAD")
+                raise h11.RemoteProtocolError("unexpected %s" % type(ev).__name__)
+        except asyncio.TimeoutError:
+            writer.close()
+            raise UpstreamError("timed out", timeout=True) from None
+        except (OSError, h11.RemoteProtocolError, h11.LocalProtocolError) as e:
+            writer.close()
+            if not got_bytes and isinstance(e, (ConnectionError, h11.RemoteProtocolError)):
+                raise _Stale() from None
+            raise UpstreamError(type(e).__name__) from None
+        except UpstreamBroke:
+            writer.close()
+            raise
+
+
+class _Stale(Exception):
+    pass
+
+
+_upstream = None
 
 def _strip_own_cookie(value):
     """Your app never sees the gate's session cookie (no token leaks into its logs)."""
@@ -1516,7 +1742,6 @@ def forward_headers(scope, ctx, drop=()):
 
 
 async def proxy(scope, receive, send, reject, ctx):
-    import httpx
     hin = scope["headers"]
     cl = next((v for k, v in hin if k == b"content-length"), None)
     chunked = any(k == b"transfer-encoding" for k, _ in hin)
@@ -1538,28 +1763,19 @@ async def proxy(scope, receive, send, reject, ctx):
                     return
         content = body()
 
-    client = _upstream_client()
+    global _upstream
+    _upstream = _upstream or Upstream(UPSTREAM_URL, UPSTREAM_SOCKET)
     target = scope.get("raw_path") or scope["path"].encode()
-    base = client.base_url.raw_path.rstrip(b"/")         # UPSTREAM_URL may carry a path prefix
     qs = scope.get("query_string", b"")
-    url = client.base_url.copy_with(raw_path=base + target + (b"?" + qs if qs else b""))
-    req = client.build_request(scope["method"], url, headers=out, content=content)
-    sent = {k.decode("latin1").lower() for k, _ in out}
-    for name in ("accept", "accept-encoding", "user-agent", "connection"):   # no headers the visitor didn't send
-        if name not in sent and name in req.headers:
-            del req.headers[name]
     try:
-        resp = await client.send(req, stream=True)
-    except httpx.TimeoutException:
-        upstream_down("timed out")
-        return await reject(504, "Upstream timed out.")
-    except httpx.HTTPError as e:
-        upstream_down(type(e).__name__)
-        return await reject(502, "Upstream unavailable.")
+        resp = await _upstream.request(scope["method"].encode(), target + (b"?" + qs if qs else b""), out, content)
+    except UpstreamError as e:
+        upstream_down(e.why)
+        return await (reject(504, "Upstream timed out.") if e.timeout else reject(502, "Upstream unavailable."))
     try:
         headers = []
         seen = set()
-        for k, v in resp.headers.raw:
+        for k, v in resp.headers:
             name = k.decode("latin1").lower()
             if name in _STRIP_RESP:
                 continue
@@ -1578,12 +1794,9 @@ async def proxy(scope, receive, send, reject, ctx):
                 headers.append((name.encode(), v.encode()))
         scope["state"]["proxied"] = True
         await send({"type": "http.response.start", "status": resp.status_code, "headers": headers})
-        try:
-            if scope["method"] != "HEAD":
-                async for chunk in resp.aiter_raw():
-                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
-        except httpx.HTTPError:
-            raise UpstreamBroke("upstream failed mid-response") from None
+        if scope["method"] != "HEAD":
+            async for chunk in resp.aiter_raw():
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
     finally:
         await resp.aclose()
