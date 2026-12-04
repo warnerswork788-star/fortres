@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"os"
 
-	"fortress"
+	fortress "github.com/warnerswork788-star/fortres/integrations/go"
 )
 
 func main() {

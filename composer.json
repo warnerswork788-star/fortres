@@ -1,0 +1,11 @@
+{
+    "name": "warnerswork788-star/fortres",
+    "description": "Fortress drop-in middleware for PHP (plain PHP, WordPress, Laravel, Symfony): every request is checked before your code runs. Call fortress_guard() first in your front controller.",
+    "type": "library",
+    "license": "Apache-2.0",
+    "keywords": ["security", "bot-protection", "middleware", "waf"],
+    "homepage": "https://github.com/warnerswork788-star/fortres",
+    "support": {"source": "https://github.com/warnerswork788-star/fortres", "security": "https://github.com/warnerswork788-star/fortres/blob/main/SECURITY.md"},
+    "require": {"php": ">=8.0", "ext-curl": "*"},
+    "autoload": {"files": ["integrations/fortress.php"]}
+}

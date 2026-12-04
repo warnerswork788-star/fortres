@@ -222,8 +222,20 @@ The chart refuses unsafe settings: a missing or short secret, several copies wit
 
 If your app is served straight by uvicorn, gunicorn, Node or a PaaS, with nothing in front to plug into, the
 `integrations/` folder has one-file middleware that does what nginx's `auth_request` does. None has dependencies
-beyond the language's standard library (PHP: the curl extension; Java: the Servlet API), so copy the file into your
-project.
+beyond the language's standard library (PHP: the curl extension; Java: the Servlet API). Copy the file into your
+project, or install it as a package:
+
+| Language | Install | Then |
+|---|---|---|
+| Python | `pip install "git+https://github.com/warnerswork788-star/fortres#subdirectory=integrations"` | `from fortress_middleware import FortressASGI` |
+| Node | copy `integrations/fortress.js` (or `npm pack` in `integrations/`) | `require('fortres-middleware')` |
+| Go | `go get github.com/warnerswork788-star/fortres/integrations/go@main` | `import fortress "github.com/warnerswork788-star/fortres/integrations/go"` |
+| PHP | `composer require warnerswork788-star/fortres` (add this repository as a `vcs` repository) | `fortress_guard([...]);` |
+| Ruby | `gem 'fortres-middleware', git: 'https://github.com/warnerswork788-star/fortres', glob: 'integrations/*.gemspec'` | `require 'fortress_rack'` |
+| Java | `mvn -f integrations/java/pom.xml install` | `io.github.warnerswork788-star:fortres-middleware` |
+
+Every package is built, installed into an empty project and loaded in CI (`packages` job). They are not on
+PyPI, npm, Packagist, RubyGems or Maven Central yet; once they are, the usual one-word install works.
 
 Run Fortress next to your app; it never needs a public port:
 
@@ -248,7 +260,10 @@ server.on('upgrade', (req, socket, head) => guard.upgrade(req, socket, () => wss
 ```
 
 ```go
-guard, err := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})   // integrations/go/fortress.go
+// go get github.com/warnerswork788-star/fortres/integrations/go@main
+import fortress "github.com/warnerswork788-star/fortres/integrations/go"
+
+guard, err := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})
 http.ListenAndServe(":3000", guard(router))      // net/http, Gin, Echo, chi: wrap the outermost handler
 ```
 
@@ -496,3 +511,12 @@ accepting `//` and `..`), it found the bypass within seconds.
 
 Defense in depth, not a guarantee. For a system that matters, also get a professional
 penetration test.
+
+## Security reports
+
+Found a way past Fortress? Please report it privately, not in a public issue: see [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache License 2.0: see [LICENSE](LICENSE). You may use, change and build Fortress into your own systems,
+including commercial ones; keep the license and its notices with any copy you pass on.

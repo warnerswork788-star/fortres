@@ -11,3 +11,6 @@ venv/
 .coverage
 .coverage.*
 attacks/mw_java/target/
+*.egg-info/
+integrations/java/target/
+*.gem
