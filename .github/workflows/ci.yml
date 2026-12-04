@@ -46,6 +46,27 @@ jobs:
       - run: bandit -q -r fortress_app.py fortress/ tools/ integrations/
       - run: pip-audit -r requirements.txt
 
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COVERAGE_RCFILE: ${{ github.workspace }}/.coveragerc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements-dev.txt coverage==7.18.0
+      - name: Unit tests and the attack suite (sqlite), measured together
+        run: |
+          coverage run -m pytest -q tests
+          TEST_STORE=sqlite coverage run -m pytest -q tests
+          coverage run attacks/run_attacks.py sqlite
+      - name: Report
+        run: |
+          coverage combine -q
+          coverage report -m --skip-covered | tee -a "$GITHUB_STEP_SUMMARY"
+
   fuzz:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

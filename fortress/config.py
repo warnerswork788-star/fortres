@@ -283,7 +283,11 @@ for _p in GATEWAY_OPEN_PATHS:
 # Raw request paths that may use an open prefix: no encoding, no dot segments, no ';' or '\\' tricks,
 # so the path your app routes is exactly the path the gate checked.
 _PLAIN_PATH = re.compile(rb"/[A-Za-z0-9_~./-]*")
-NO_DUPLICATES = {"host", "content-length", "content-type", "x-csrf-token", "transfer-encoding"}
+# Headers the gate decides on may appear once: with two copies the gate would judge one while your app reads the
+# other (found by fuzzing: a second User-Agent rode along with a valid session). Browsers never repeat these.
+NO_DUPLICATES = {"host", "content-length", "content-type", "x-csrf-token", "transfer-encoding", "user-agent", "origin",
+                 "referer", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "upgrade",
+                 "sec-websocket-key", "sec-websocket-version", "x-forwarded-host"}
 CTRL = re.compile(r"[\x00-\x1f\x7f]")
 CTRL_ALL = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")   # incl. bidi tricks
 CL_RE = re.compile(r"[0-9]{1,12}")          # ASCII digits only (str.isdigit() accepts '²' etc.)

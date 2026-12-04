@@ -8,3 +8,5 @@ venv/
 *.db-shm
 .pytest_cache/
 .hypothesis/
+.coverage
+.coverage.*

@@ -1,0 +1,9 @@
+# Coverage of Fortress by the unit tests AND the attack suite (whose servers are subprocesses): see the CI job
+# "coverage". Locally: COVERAGE_RCFILE=.coveragerc coverage run -m pytest -q tests;
+#   COVERAGE_RCFILE=.coveragerc coverage run attacks/run_attacks.py memory; coverage combine; coverage report -m
+[run]
+branch = True
+parallel = True
+sigterm = True
+patch = subprocess
+source = fortress, integrations

@@ -483,3 +483,16 @@ def test_metrics_labels_come_from_code_not_requests():
     m.inc("fortress_strikes_total", reason='quote" and \\ slash')
     line = [l for l in m.render({}).splitlines() if l.startswith("fortress_strikes_total{")][0]
     assert line == 'fortress_strikes_total{reason="quote\\" and \\\\ slash"} 1'
+
+
+@pytest.mark.parametrize("name,extra", [("user-agent", "curl/8"), ("sec-fetch-site", "cross-site"),
+                                        ("origin", "https://evil.example"), ("referer", "https://evil.example/")])
+def test_decision_headers_may_not_repeat(name, extra):
+    """Found by fuzzing: a second User-Agent rode along with a valid session. With two copies the gate judges one
+    and the app may read the other, so a repeated decision header is refused even with a valid session."""
+    c = client()
+    csrf, _, _ = login(c)
+    assert c.get("/api/notes").status_code == 200
+    first = c.headers.get(name) or ("https://127.0.0.1" if name in ("origin", "referer") else "x")
+    r = c.get("/api/notes", headers=[(name, first), (name, extra)])
+    assert r.status_code == 400
