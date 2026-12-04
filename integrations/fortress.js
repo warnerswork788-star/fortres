@@ -26,6 +26,7 @@ const SEC = '/.fortress/';
 const AUTH = '/.fortress/auth';
 const SEC_BODY_MAX = 64 * 1024;
 const RESP_MAX = 2 * 1024 * 1024;
+const RESP_MAX_HEADERS = 100;   // a Fortress answer has a handful; more is a broken answer
 const DESCRIBE = new Set(['x-original-uri', 'x-original-url', 'x-original-method', 'x-forwarded-uri',
   'x-forwarded-method', 'x-forwarded-host', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-port',
   'x-forwarded-prefix', 'x-real-ip', 'forwarded', 'host']);
@@ -111,6 +112,7 @@ function fortress(opts = {}) {
       const r = mod.request({ host: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), method, path,
         headers: body && body.length ? Object.assign({}, headers, { 'content-length': body.length }) : headers,
         agent, timeout, setHost: false }, (res) => {
+        if (res.rawHeaders.length / 2 > RESP_MAX_HEADERS) { res.destroy(); reject(new Error('too many headers')); return; }
         const chunks = [];
         let n = 0;
         res.on('data', (c) => { n += c.length; if (n > RESP_MAX) { res.destroy(new Error('answer too large')); } else chunks.push(c); });

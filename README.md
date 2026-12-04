@@ -285,7 +285,7 @@ If your app sits behind a load balancer or CDN, pass its address ranges as `trus
 
 The attack suite runs all forward-auth attacks, plus six aimed at the middleware itself, through each one in a real
 server. Two of them check failing closed: with Fortress stopped, and with a fake Fortress that sends damaged answers
-(garbage status lines, answers over 2 MiB, answers cut off early). Either way the visitor gets 503 and your app is
+(garbage status lines, answers over 2 MiB, answers cut off early, more than 100 headers). Either way the visitor gets 503 and your app is
 never reached. The servers: an ASGI app under uvicorn, gunicorn, Express, Go `net/http`, PHP's server (8 workers), Rack under Puma and a
 Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). Every one refuses WebSockets without a
 session or from a foreign site; the WSGI, PHP, Rack and Servlet fixtures relay plain HTTP only, so only the check

@@ -27,6 +27,7 @@ class FortressRack
   AUTH = '/.fortress/auth'
   SEC_BODY_MAX = 64 * 1024
   RESP_MAX = 2 * 1024 * 1024
+  RESP_MAX_HEADERS = 100 # a Fortress answer has a handful; more is a broken answer
   SKIP = %w[x-original-uri x-original-url x-original-method x-forwarded-uri x-forwarded-method x-forwarded-host
             x-forwarded-for x-forwarded-proto x-forwarded-port x-forwarded-prefix x-real-ip forwarded host
             connection keep-alive proxy-connection te trailer transfer-encoding content-length expect
@@ -112,6 +113,8 @@ class FortressRack
     req.body = body if body && !body.empty?
     res = http.start do |h|
       h.request(req) do |r|
+        raise IOError, 'too many headers' if r.to_hash.sum { |_k, vs| vs.size } > RESP_MAX_HEADERS
+
         cl = r['content-length']
         raise IOError, 'answer too large' if cl && (cl !~ /\A\d{1,18}\z/ || cl.to_i > RESP_MAX)
 

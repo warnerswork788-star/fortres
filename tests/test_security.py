@@ -915,3 +915,59 @@ def test_corrupt_acl_entries_skipped_without_dropping_the_rest(monkeypatch):
     monkeypatch.setattr(ACL, "nets", {"block": [], "allow": []})
     assert asyncio.run(ACL.match("203.0.113.5")) == "block"
     assert asyncio.run(ACL.match("10.1.1.1")) is None
+
+
+GATEWAY_HEADERS_PROBE = r"""
+import http.server, json, os, sys, threading
+class App(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("x-powered-by", "PHP/5.2")
+        self.send_header("set-cookie", "zt_clearance=forged; Path=/")
+        self.send_header("set-cookie", "app=1; Path=/")
+        self.send_header("cache-control", "public, s-maxage=600")
+        if self.path.endswith("/own-hsts"):
+            self.send_header("strict-transport-security", "max-age=60")
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a):
+        pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+os.environ["UPSTREAM_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+import asyncio, httpx, fortress_app as F
+
+async def main():
+    out = {}
+    t = httpx.ASGITransport(app=F.app, client=("203.0.113.40", 5000))
+    async with httpx.AsyncClient(transport=t, base_url="https://127.0.0.1") as c:
+        for p in ("/hooks/plain", "/hooks/own-hsts"):
+            r = await c.get(p, headers={"user-agent": "Mozilla/5.0"})
+            out[p] = {"status": r.status_code, "hsts": r.headers.get_list("strict-transport-security"),
+                      "nosniff": r.headers.get("x-content-type-options"), "powered": r.headers.get("x-powered-by"),
+                      "server": r.headers.get("server"), "cookies": r.headers.get_list("set-cookie"),
+                      "cache": r.headers.get("cache-control")}
+    print(json.dumps(out))
+
+asyncio.run(main())
+"""
+
+
+def test_gateway_response_headers_hsts_and_stripping():
+    """Gateway mode with secure cookies: HSTS added unless your app sets its own; the app's leaks, its attempt to
+    set Fortress's cookie, and shared caching are removed."""
+    env = dict(os.environ, COOKIE_SECURE="true", GATEWAY_OPEN_PATHS="/hooks/", GATEWAY_SECRET="s" * 32,
+               STORE="memory", ALLOWED_HOSTS="127.0.0.1")
+    env.pop("UPSTREAM_URL", None)
+    p = subprocess.run([sys.executable, "-c", GATEWAY_HEADERS_PROBE], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-800:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    plain, own = out["/hooks/plain"], out["/hooks/own-hsts"]
+    assert plain["status"] == 200 and own["status"] == 200
+    assert plain["hsts"] == ["max-age=63072000; includeSubDomains"]
+    assert own["hsts"] == ["max-age=60"]                         # the app's own policy wins, never duplicated
+    assert plain["nosniff"] == "nosniff" and plain["powered"] is None and plain["server"] in (None, "")
+    assert plain["cookies"] == ["app=1; Path=/"]                 # the app can't plant Fortress's cookie
+    assert plain["cache"].startswith("private")

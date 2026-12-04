@@ -3211,6 +3211,7 @@ BROKEN_ANSWERS = {                       # all would read as "let it through" if
     "answer cut off": _OK_HEAD + b"content-length: 100\r\n\r\nshort",
     "chunked answer cut off": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\n64\r\nshort",
     "bad chunk size": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\nzz\r\n",
+    "150 headers": _OK_HEAD + b"x-pad: 1\r\n" * 150 + b"content-length: 0\r\n\r\n",
 }
 
 @mw_attack("MW06 a damaged or hostile answer from Fortress fails closed (runs after MW05: Fortress is down)")
