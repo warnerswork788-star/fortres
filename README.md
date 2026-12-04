@@ -327,6 +327,23 @@ with `REDIS_URL` (see "Several workers or servers"): limits and bans stay shared
 
 The full list is in the docstring at the top of `fortress_app.py`.
 
+## Supply chain
+
+- **Docker image:** installs only from `requirements.lock`, with `--require-hashes`. Every file of every dependency
+  is pinned by SHA-256, so a package changed on PyPI after it was pinned fails the build. The base image is pinned by
+  digest.
+- **GitHub Actions:** every action is pinned to a full commit SHA. Tool downloads in CI (Traefik, helm) are
+  checksum-verified.
+- **Updates and audits:** Dependabot proposes weekly updates for pip packages, the base image and the actions. CI
+  runs `pip-audit` on every push and weekly. Unit tests fail if any of these pins is dropped or the lock goes stale.
+- **Releases:** pushing a tag `v...` runs `.github/workflows/release.yml`. It publishes the image to `ghcr.io` with
+  an SBOM and build provenance, signs it with Sigstore, and verifies the signature. Keyless signing means there is no
+  signing key to steal. The workflow file has the `cosign verify` command for checking an image yourself.
+
+After changing `requirements.txt`, regenerate the lock:
+`pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o requirements.lock requirements.txt`
+(the comment header is kept by hand).
+
 ## Tests
 
 ```bash
