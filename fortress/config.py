@@ -83,8 +83,8 @@ AUTH_RATE_MAX = _int("AUTH_RATE_MAX", 20, 1)          # per minute per IP, /secu
 # asks Fortress about every request at /.fortress/auth. The value names the proxy, so Fortress reads ONLY that
 # proxy's description of the original request (a client-sent copy of another proxy's headers is refused).
 FORWARD_AUTH = os.getenv("FORWARD_AUTH", "").strip().lower()
-if FORWARD_AUTH not in ("", "nginx", "traefik", "caddy"):
-    sys.exit("FORWARD_AUTH must be nginx, traefik or caddy (Kubernetes ingress-nginx: nginx).")
+if FORWARD_AUTH not in ("", "nginx", "traefik", "caddy", "envoy"):
+    sys.exit("FORWARD_AUTH must be nginx, traefik, caddy or envoy (Kubernetes ingress-nginx: nginx; Istio: envoy).")
 if FORWARD_AUTH and GATEWAY:
     sys.exit("Use either UPSTREAM_URL (Fortress forwards traffic) or FORWARD_AUTH (your proxy asks Fortress), not both.")
 EDGE = GATEWAY or bool(FORWARD_AUTH)          # Fortress guards another app (gateway or forward-auth)

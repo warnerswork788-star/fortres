@@ -4,6 +4,7 @@ Run:  pip install -r requirements-dev.txt && pytest -q
 Each test sends requests from its own client IP so bans/limits in one test never affect another.
 """
 import asyncio
+import json
 import os
 import stat
 import time
@@ -394,6 +395,8 @@ def test_verified_crawler_reads_pages_but_cannot_write(monkeypatch):
 @pytest.mark.parametrize("extra,ok", [
     ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": "127.0.0.1"}, True),
     ({"FORWARD_AUTH": "caddy", "TRUSTED_PROXIES": "10.0.0.0/8"}, True),
+    ({"FORWARD_AUTH": "envoy", "TRUSTED_PROXIES": "10.0.0.0/8"}, True),
+    ({"FORWARD_AUTH": "envoy", "TRUSTED_PROXIES": ""}, False),
     ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": ""}, False),                       # anyone could ask
     ({"FORWARD_AUTH": "apache", "TRUSTED_PROXIES": "127.0.0.1"}, False),
     ({"FORWARD_AUTH": "nginx", "TRUSTED_PROXIES": "127.0.0.1", "UPSTREAM_URL": "http://app"}, False),
@@ -496,3 +499,40 @@ def test_decision_headers_may_not_repeat(name, extra):
     first = c.headers.get(name) or ("https://127.0.0.1" if name in ("origin", "referer") else "x")
     r = c.get("/api/notes", headers=[(name, first), (name, extra)])
     assert r.status_code == 400
+
+
+ENVOY_PROBE = r"""
+import asyncio, json, httpx, fortress_app as F
+
+async def main():
+    out = {}
+    async def ask(path, client="127.0.0.1", method="GET", **h):
+        t = httpx.ASGITransport(app=F.app, client=(client, 5000))
+        async with httpx.AsyncClient(transport=t, base_url="http://127.0.0.1") as c:
+            hh = {"x-forwarded-for": "198.51.100.7", "user-agent": "Mozilla/5.0", "accept": "text/html"}
+            hh.update(h)
+            return (await c.request(method, path, headers=hh)).status_code
+    out["no_session"] = await ask("/.fortress/auth/page")
+    out["open_path"] = await ask("/.fortress/auth/hooks/in", method="POST", **{"content-type": "application/json"})
+    out["bare"] = await ask("/.fortress/auth")
+    out["gate_path"] = await ask("/.fortress/auth/.fortress/verify")
+    out["stranger"] = await ask("/.fortress/auth/hooks/in", client="203.0.113.9", method="POST")
+    print(json.dumps(out))
+
+asyncio.run(main())
+"""
+
+
+def test_envoy_forward_auth_reads_the_request_from_the_path():
+    """Envoy's ext_authz keeps the method and puts the visitor's path after /.fortress/auth."""
+    env = dict(os.environ, FORWARD_AUTH="envoy", TRUSTED_PROXIES="127.0.0.1", GATEWAY_SECRET="s" * 32,
+               GATEWAY_OPEN_PATHS="/hooks/", STORE="memory", ALLOWED_HOSTS="127.0.0.1", COOKIE_SECURE="false")
+    env.pop("UPSTREAM_URL", None)
+    p = subprocess.run([sys.executable, "-c", ENVOY_PROBE], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-500:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    assert out["no_session"] == 401          # check page for a visitor without a session
+    assert out["open_path"] == 200           # the open path is let through as the POST it is
+    assert out["bare"] != 200                # no described request: no verdict
+    assert out["gate_path"] != 200           # Fortress's own paths are never "your app"
+    assert out["stranger"] == 403            # only the proxy may ask

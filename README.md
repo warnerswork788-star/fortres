@@ -123,14 +123,14 @@ if (!hash_equals(getenv('GATEWAY_SECRET'), $_SERVER['HTTP_X_FORTRESS_AUTH'] ?? '
 if ($http_x_fortress_auth != "your-gateway-secret") { return 403; }
 ```
 
-## Plug into the proxy you already have (nginx, Traefik, Caddy, Kubernetes)
+## Plug into the proxy you already have (nginx, Traefik, Caddy, Envoy, Kubernetes)
 
-If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it asks Fortress about every request
+If you already run nginx, Traefik, Caddy, Envoy (or Istio) or a Kubernetes ingress, keep it: it asks Fortress about every request
 ("forward auth") and only passes the ones Fortress allows. Your routing, TLS and app stay as they are.
 
 1. Run Fortress next to your proxy (not reachable from the internet):
    ```bash
-   FORWARD_AUTH=nginx            # or traefik / caddy (Kubernetes ingress-nginx: nginx)
+   FORWARD_AUTH=nginx            # or traefik / caddy / envoy (Kubernetes ingress-nginx: nginx; Istio: envoy)
    TRUSTED_PROXIES=127.0.0.1     # the address your proxy connects from (required)
    ALLOWED_HOSTS=example.com SERVER_SECRET=... GATEWAY_SECRET=...   # as usual
    uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 127.0.0.1 --port 8000 --no-proxy-headers --no-server-header
@@ -141,6 +141,7 @@ If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it as
 |---|---|---|
 | nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (19 attacks + browser test) |
 | Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
+| Envoy | `examples/envoy.yaml` | yes, with real Envoy 1.36 (19 attacks, plus spellings of the decision path from outside) |
 | Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (19 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
 | Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
 | Kubernetes with Helm | `charts/fortress` | in CI only (helm can't run in this workspace): `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`), then the rendered chart through the same 19 ingress-nginx attacks |
@@ -152,6 +153,15 @@ The configs also remove headers a client could use to fool your app, pass WebSoc
 In this mode your proxy carries the traffic, so its own limits apply to upload size and slow clients (the
 example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
 CSRF, page pacing, search engines, automation, Host checks and attack patterns.
+
+### Envoy and Istio
+
+Envoy's `ext_authz` filter keeps the visitor's method and puts their path after `/.fortress/auth`, so Fortress
+reads the request from there (`FORWARD_AUTH=envoy`). `examples/envoy.yaml` also keeps `/.fortress/auth` itself
+unreachable from outside, fails closed if Fortress is down, and gives WebSockets the same checks.
+In Istio, register Fortress as an `envoyExtAuthzHttp` extension provider in the mesh config, with the same
+`pathPrefix: /.fortress/auth`, `includeRequestHeadersInCheck` and `headersToUpstreamOnAllow: [x-fortress-*]`,
+then attach it with an `AuthorizationPolicy` (`action: CUSTOM`). Only the plain Envoy config is tested here.
 
 ### Helm
 
@@ -385,7 +395,7 @@ and raw sockets. They cover:
 - ban evasion, request smuggling, slowloris, injection and header policy
 - overload, and proxy or Cloudflare address spoofing
 - gateway mode, WebSockets and bots
-- plug-in mode through real nginx, Caddy and Traefik, an ingress-nginx emulation and Traefik-shaped requests
+- plug-in mode through real nginx, Caddy, Traefik and Envoy, an ingress-nginx emulation and Traefik-shaped requests
 - the drop-in middleware (ASGI, WSGI under gunicorn, Express)
 - metrics, alerts and the admin API
 
@@ -398,7 +408,8 @@ PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # onl
 EXPRESS_PATH=/path/to/node_modules/express PHASES=asgi,wsgi,express python attacks/run_attacks.py memory
 ```
 The Redis run empties the given Redis database before each test server: use a spare one. Each proxy phase
-runs only if that proxy is installed (`TRAEFIK_BIN` can point at a Traefik binary).
+runs only if that proxy is installed (`TRAEFIK_BIN` can point at a Traefik binary; Envoy runs from its
+pinned Docker image: `docker pull` the `ENVOY_IMAGE` named in `attacks/run_attacks.py`).
 
 **Coverage-guided fuzzing.** `fuzz/fuzz_requests.py` uses atheris (libFuzzer) to send whole requests through
 Fortress in plug-in mode: decision requests describing any method, URI and headers, and direct requests to the check

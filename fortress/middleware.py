@@ -25,6 +25,7 @@ from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
 from .admin_api import (_in_nets, admin)
 
+ENVOY_PREFIX = SEC + "/auth"            # Envoy's ext_authz path_prefix: /.fortress/auth + the visitor's path
 # Set by GuardedH11Protocol when it serves a connection; without it the first request logs a slowloris warning.
 _protocol = {"guarded": False, "warned": False}
 class SlowBody(BaseException):
@@ -258,7 +259,9 @@ class Fortress:
             log.error("forward-auth request from %r refused: not in TRUSTED_PROXIES", peer)
             record_verdict(403)
             return await answer(403, "Forbidden.")
-        names = {"nginx": ("x-original-uri", "x-original-url", "x-original-method"),
+        # Envoy (ext_authz) describes the request by itself: same method, path after /.fortress/auth. Any description
+        # header is then a client's.
+        names = {"nginx": ("x-original-uri", "x-original-url", "x-original-method"), "envoy": (),
                  "traefik": ("x-forwarded-uri", "x-forwarded-method"), "caddy": ("x-forwarded-uri", "x-forwarded-method")}
         mine = set(names[FORWARD_AUTH])
         theirs = {"x-original-uri", "x-original-url", "x-original-method", "x-forwarded-uri", "x-forwarded-method"} - mine
@@ -283,6 +286,13 @@ class Fortress:
                 if uri is not None and uri != furi:
                     return await answer(400, "Bad request.")
                 uri, host = furi, fu.netloc or host
+        elif FORWARD_AUTH == "envoy":
+            raw_auth = (scope.get("raw_path") or b"").decode("latin1")
+            if not raw_auth.startswith(ENVOY_PREFIX + "/"):
+                return await answer(400, "Bad request.")
+            qs_auth = scope.get("query_string", b"").decode("latin1")
+            method, uri = scope["method"], raw_auth[len(ENVOY_PREFIX):] + ("?" + qs_auth if qs_auth else "")
+            host = hv.get("host", "")
         else:
             method, uri = hv.get("x-forwarded-method", ""), hv.get("x-forwarded-uri")
             host = hv.get("x-forwarded-host") or hv.get("host", "")
@@ -465,7 +475,8 @@ class Fortress:
                     return await reject(403, "Forbidden.")
                 return await admin(scope, receive, send_w, who_ip)
         if FORWARD_AUTH:
-            if scope["path"] == SEC + "/auth":
+            if scope["path"] == SEC + "/auth" or (FORWARD_AUTH == "envoy" and (scope.get("raw_path") or b"")
+                                                   .startswith(ENVOY_PREFIX.encode() + b"/")):
                 return await self.forward_auth(scope, send_w, reject)
             if not scope["path"].startswith(SEC + "/"):
                 return await reject(404, "Not found.")     # your proxy serves your app; Fortress only judges

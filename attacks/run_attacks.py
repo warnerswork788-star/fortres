@@ -2529,6 +2529,13 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
 
 
 MIDDLEWARE = ("asgi", "wsgi", "express")
+ENVOY_PINNED = "envoyproxy/envoy:v1.36-latest@sha256:93e25ef06d87a908a1114e8dff9a2b3a3046fbbfda7e644d448d752332633de6"
+ENVOY_IMAGE = os.getenv("ENVOY_IMAGE", ENVOY_PINNED)   # CI pulls ENVOY_PINNED (one line: the workflow greps it)
+
+
+def envoy_available():
+    return shutil.which("docker") is not None and subprocess.run(
+        ["docker", "image", "inspect", ENVOY_IMAGE], capture_output=True).returncode == 0
 EXPRESS_PATH = os.getenv("EXPRESS_PATH", "express")
 
 
@@ -2560,6 +2567,8 @@ class Proxy:
         self.kind, self.port, self.dir = kind, free_port(), tempfile.mkdtemp()
         if kind in MIDDLEWARE:
             return self._middleware(kind, fortress_port, app_port)
+        if kind == "envoy":
+            return self._envoy(fortress_port, app_port)
         src = None if kind == "traefik" else open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
         src = src and src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
             "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
@@ -2613,6 +2622,31 @@ class Proxy:
         raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
 
 
+    def _envoy(self, fortress_port, app_port):
+        """The shipped examples/envoy.yaml in the real Envoy image (host network); only ports substituted."""
+        cfg = open(os.path.join(ROOT, "examples", "envoy.yaml")).read()
+        cfg = cfg.replace("port_value: 8080", "port_value: %d" % self.port).replace(
+            "port_value: 8000", "port_value: %d" % fortress_port).replace(
+            "127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace("port_value: 3000", "port_value: %d" % app_port)
+        path = os.path.join(self.dir, "envoy.yaml")
+        open(path, "w").write(cfg)
+        os.chmod(self.dir, 0o755)
+        os.chmod(path, 0o644)
+        self.name = "fortress-envoy-%d" % self.port
+        self.log = open(os.path.join(self.dir, "proxy.log"), "w")
+        self.p = subprocess.Popen(["docker", "run", "--rm", "--name", self.name, "--network", "host",
+                                   "-v", "%s:/etc/envoy/envoy.yaml:ro" % path, ENVOY_IMAGE,
+                                   "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn", "--disable-hot-restart"],
+                                  stdout=self.log, stderr=subprocess.STDOUT)
+        for _ in range(150):
+            try:
+                if httpx.get("http://127.0.0.1:%d/.fortress/page" % self.port, timeout=2).status_code != 503:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.2)
+        raise RuntimeError("envoy did not start: %s" % open(self.log.name).read())
+
     def _middleware(self, kind, fortress_port, app_port):
         url = "http://127.0.0.1:%d" % fortress_port
         if kind == "asgi":
@@ -2638,16 +2672,32 @@ class Proxy:
         raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
 
 
+def _local_addresses():
+    """This machine's own IPv4 addresses (never 127.0.0.2, which FA07 uses as the stranger)."""
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [a for a in out if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", a) and not a.startswith("127.")]
+
+
 class FAStack:
     """What the attacks see as S: the proxy's port; stop() stops proxy and Fortress."""
     def __init__(self, store, kind, app_port):
         global FS
-        FS = Server(store, extra={"FORWARD_AUTH": "nginx" if kind in ("ingress",) + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
-                                  "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"})
+        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress",) + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
+                 "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"}
+        if kind == "envoy":
+            # The attacks play "a load balancer in front of Envoy" by sending X-Forwarded-For. Envoy appends the
+            # address it saw, which under some Docker setups is this machine's own address rather than 127.0.0.1.
+            extra["TRUSTED_PROXIES"] = ",".join(["127.0.0.1/32"] + [a + "/32" for a in _local_addresses()])
+        FS = Server(store, extra=extra)
         self.proxy = Proxy(kind, FS.port, app_port)
         self.port = self.proxy.port
 
     def stop(self):
+        if getattr(self.proxy, "name", None):
+            subprocess.run(["docker", "rm", "-f", self.proxy.name], capture_output=True)
         self.proxy.p.terminate()
         self.proxy.p.wait(10)
         FS.stop()
@@ -2741,6 +2791,15 @@ def _():
                {"x-forwarded-uri": "/x", "x-forwarded-method": "GET", "x-forwarded-host": "127.0.0.1"}):
         r = c.get("/.fortress/auth", headers=hh)
         expect(r.status_code != 200, "/.fortress/auth gave an outside client a verdict (%s)" % sorted(hh))
+    # Envoy describes the request in the path (/.fortress/auth/<path>): spellings of that from outside get nothing
+    tok = c.cookies.get("zt_clearance") or ""
+    for p in ("/.fortress/auth/x", "/.fortress//auth/x", "/.fortress/./auth/x", "/%2Efortress/auth/x",
+              "/.fortress/%61uth/x", "/.fortress/auth%2Fx", "/.fortress/x/../auth/x", "//.fortress/auth/x",
+              "/.fortress/%2e/auth/x", "/x/%2e%2e/.fortress/auth/x"):
+        out = raw(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: zt_clearance=%s\r\nX-Forwarded-For: %s\r\n"
+                   "Connection: close\r\n\r\n" % (p, tok, c.headers["x-forwarded-for"])).encode())
+        verdict = " 200 " in out.split("\r\n")[0] + " " and '"target"' not in out   # a 200 not from your app
+        expect(not verdict, "decision endpoint answered %s from outside" % p)
 
 @fa_attack("FA07 Fortress reached directly by a stranger can't use the decision endpoint")
 def _():
@@ -3408,6 +3467,7 @@ def run(store):
                                           (store + "+caddy", False, FORWARD, "caddy"),
                                           (store + "+k8s-ingress-nginx", False, FORWARD, "ingress"),
                                           (store + "+traefik", False, FORWARD, "traefik"),
+                                          (store + "+envoy", False, FORWARD, "envoy"),
                                           (store + "+asgi", False, FORWARD + MIDDLEWARE_ATTACKS, "asgi"),
                                           (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12")]
                                            + MIDDLEWARE_ATTACKS, "wsgi"),
@@ -3420,7 +3480,7 @@ def run(store):
                                             "GATEWAY_SECRET": GW_SECRET})):
         if not attacks or (os.getenv("PHASES") and label.split("+")[-1] not in os.getenv("PHASES").split(",")):
             continue
-        if extra in ("nginx", "caddy", "ingress", "traefik") + MIDDLEWARE:
+        if extra in ("nginx", "caddy", "ingress", "traefik", "envoy") + MIDDLEWARE:
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
             if extra == "wsgi":
@@ -3428,7 +3488,11 @@ def run(store):
             if extra in MIDDLEWARE and not middleware_available(extra):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
-            if extra not in MIDDLEWARE and not shutil.which({"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
+            if extra == "envoy" and not envoy_available():
+                print("SKIP [%s] envoy image not available (docker pull %s)" % (label, ENVOY_IMAGE))
+                continue
+            if extra not in MIDDLEWARE + ("envoy",) and not shutil.which(
+                    {"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
             UP = UP or echo_upstream.start()

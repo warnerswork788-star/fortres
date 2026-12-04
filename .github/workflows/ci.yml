@@ -110,6 +110,8 @@ jobs:
           curl -fsSLo traefik.tgz https://github.com/traefik/traefik/releases/download/v3.6.2/traefik_v3.6.2_linux_amd64.tar.gz
           echo "edc04e863795d741bdba8d70fbc1fd721b16edace829f8f25b0e13a9a34cb134  traefik.tgz" | sha256sum -c
           sudo tar xzf traefik.tgz -C /usr/local/bin traefik && rm traefik.tgz
+      - name: Envoy (the image pinned by digest in attacks/run_attacks.py)
+        run: docker pull "$(grep -oP '^ENVOY_PINNED = "\K[^"]+' attacks/run_attacks.py)"
       - name: Express, for the Node middleware (integrations/fortress.js has no dependencies itself)
         run: npm install --prefix ../node --no-save --ignore-scripts express@5.3.0
       - run: pip install -r requirements-dev.txt redis==8.2.0
