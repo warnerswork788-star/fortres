@@ -146,6 +146,44 @@ def main():
         open(sys.argv[3], "w").write(gtext)
         print("rendered Gateway API manifest written to", sys.argv[3])
 
+    # Envoy Gateway: the same HTTPRoutes, the decision through a SecurityPolicy (ext_authz) on the protected one.
+    eg = dict(gw, **{"ingress.controller": "envoy-gateway"})
+    _, edocs = render(**eg)
+    ek = {}
+    for d in edocs:
+        ek.setdefault(d["kind"], []).append(d)
+    check("Middleware" not in ek and "Ingress" not in ek and "BackendTrafficPolicy" not in ek,
+          "envoy-gateway: no Traefik or Ingress objects, no body buffering unless asked")
+    eroutes = {d["metadata"]["name"]: d["spec"] for d in ek["HTTPRoute"]}
+    eprot = eroutes["fortress-protected"]["rules"][0]
+    check([f["type"] for f in eprot["filters"]] == ["RequestHeaderModifier"]
+          and {"x-original-url", "x-forwarded-uri", "x-http-method-override", "forwarded"}
+          <= {h.lower() for h in eprot["filters"][0]["requestHeaderModifier"]["remove"]},
+          "envoy-gateway: request-description headers removed before the app")
+    check("filters" not in eroutes["fortress-check"]["rules"][0], "envoy-gateway: check pages unfiltered")
+    sp = ek["SecurityPolicy"][0]["spec"]
+    check(len(ek["SecurityPolicy"]) == 1 and sp["targetRefs"] == [{"group": "gateway.networking.k8s.io",
+                                                                    "kind": "HTTPRoute", "name": "fortress-protected"}],
+          "envoy-gateway: the decision applies to the protected route (all paths but the check pages)")
+    ea = sp["extAuth"]
+    check(ea["failOpen"] is False and ea["http"]["path"] == "/.fortress/auth"
+          and ea["http"]["backendRefs"] == [{"name": "fortress", "port": 8000}]
+          and ea["http"]["headersToBackend"] == ["x-fortress-verified", "x-fortress-crawler", "x-fortress-auth"],
+          "envoy-gateway: fail closed, asks this release's Service, passes only Fortress's headers")
+    sent = set(ea["headersToExtAuth"])
+    check({"cookie", "user-agent", "origin", "sec-fetch-site", "sec-fetch-mode", "x-forwarded-for", "x-csrf-token",
+           "sec-websocket-key", "x-original-url", "x-forwarded-uri"} <= sent
+          and not sent & {"upgrade", "connection", "transfer-encoding", "te"},
+          "envoy-gateway: Fortress sees the visitor's headers and spoofing attempts, never hop-by-hop ones")
+    edep = ek["Deployment"][0]["spec"]["template"]["spec"]["containers"][0]
+    check({e["name"]: e.get("value") for e in edep["env"]}["FORWARD_AUTH"] == "envoy", "envoy-gateway: Fortress in envoy mode")
+    check(ek["NetworkPolicy"][0]["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]
+          == {"kubernetes.io/metadata.name": "envoy-gateway-system"}, "envoy-gateway: NetworkPolicy lets only its proxies in")
+    _, bdocs = render(**dict(eg, **{"ingress.envoyGateway.maxRequestBody": "10Mi"}))
+    btp = [d["spec"] for d in bdocs if d["kind"] == "BackendTrafficPolicy"]
+    check(btp == [{"targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": "fortress-protected"}],
+                   "requestBuffer": {"limit": "10Mi", "mode": "BufferAndLimit"}}], "envoy-gateway: upload limit when asked")
+
     # Istio: a VirtualService for routing, an AuthorizationPolicy (CUSTOM) on the gateway pods for the decision.
     ist = {"ingress.controller": "istio", "ingress.istio.gateways[0]": "istio-ingress/web"}
     _, idocs = render(**ist)
@@ -196,6 +234,7 @@ def main():
                      (dict(gw, **{"ingress.tls[0].secretName": "x"}), "ingress.tls with Gateway API (TLS is the Gateway's)"),
                      ({"ingress.api": "httproute"}, "unknown route API"),
                      ({"ingress.controller": "istio"}, "Istio without a Gateway"),
+                     ({"ingress.controller": "envoy-gateway"}, "Envoy Gateway with Ingress objects (it needs HTTPRoutes)"),
                      (dict(ist, **{"ingress.tls[0].secretName": "x"}), "ingress.tls with Istio (TLS is the Gateway's)"),
                      (dict(ist, **{"ingress.istio.gatewaySelector": None}), "Istio policy without a pod selector")):
         p = helm("template", "fortress", values=dict(GOOD, **bad), ok=False)

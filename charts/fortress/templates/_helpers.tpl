@@ -33,7 +33,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if lt (len .Values.secrets.serverSecret) 32 }}{{ fail "secrets.serverSecret is required: at least 32 random characters (or set secrets.existingSecret)" }}{{ end -}}
 {{- if and (eq .Values.fortress.store "redis") (not .Values.secrets.redisUrl) }}{{ fail "fortress.store=redis needs secrets.redisUrl" }}{{ end -}}
 {{- end -}}
-{{- if not (has .Values.ingress.controller (list "ingress-nginx" "traefik" "istio")) }}{{ fail "ingress.controller must be traefik, istio or ingress-nginx" }}{{ end -}}
+{{- if not (has .Values.ingress.controller (list "ingress-nginx" "traefik" "istio" "envoy-gateway")) }}{{ fail "ingress.controller must be traefik, istio, envoy-gateway or ingress-nginx" }}{{ end -}}
+{{- if and (eq .Values.ingress.controller "envoy-gateway") (ne .Values.ingress.api "gateway") }}{{ fail "ingress.controller=envoy-gateway needs ingress.api=gateway" }}{{ end -}}
 {{- if eq .Values.ingress.controller "istio" }}
 {{- if and .Values.ingress.enabled (not .Values.ingress.istio.gateways) }}{{ fail "ingress.controller=istio needs ingress.istio.gateways (your Istio Gateway, e.g. istio-ingress/web)" }}{{ end -}}
 {{- if .Values.ingress.tls }}{{ fail "ingress.tls does not apply with Istio: TLS is your Istio Gateway's (credentialName)" }}{{ end -}}
@@ -41,7 +42,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- if not (has .Values.ingress.api (list "ingress" "gateway")) }}{{ fail "ingress.api must be ingress or gateway" }}{{ end -}}
 {{- if eq .Values.ingress.api "gateway" }}
-{{- if ne .Values.ingress.controller "traefik" }}{{ fail "ingress.api=gateway needs ingress.controller=traefik (the routes use Traefik Middlewares)" }}{{ end -}}
+{{- if not (has .Values.ingress.controller (list "traefik" "envoy-gateway")) }}{{ fail "ingress.api=gateway needs ingress.controller=traefik or envoy-gateway (the two that can ask Fortress from an HTTPRoute)" }}{{ end -}}
 {{- if and .Values.ingress.enabled (not .Values.ingress.gateway.parentRefs) }}{{ fail "ingress.api=gateway needs ingress.gateway.parentRefs (your Gateway)" }}{{ end -}}
 {{- if .Values.ingress.tls }}{{ fail "ingress.tls does not apply with ingress.api=gateway: TLS is configured on your Gateway's listener" }}{{ end -}}
 {{- end -}}
@@ -56,9 +57,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{- define "fortress.controllerNamespace" -}}
-{{- .Values.networkPolicy.ingressControllerNamespace | default (get (dict "traefik" "traefik" "istio" .Values.ingress.istio.gatewayNamespace "ingress-nginx" "ingress-nginx") .Values.ingress.controller) -}}
+{{- .Values.networkPolicy.ingressControllerNamespace | default (get (dict "traefik" "traefik" "istio" .Values.ingress.istio.gatewayNamespace "envoy-gateway" .Values.ingress.envoyGateway.namespace "ingress-nginx" "ingress-nginx") .Values.ingress.controller) -}}
 {{- end -}}
 
 {{- define "fortress.forwardAuth" -}}
-{{- get (dict "traefik" "traefik" "istio" "envoy" "ingress-nginx" "nginx") .Values.ingress.controller -}}
+{{- get (dict "traefik" "traefik" "istio" "envoy" "envoy-gateway" "envoy" "ingress-nginx" "nginx") .Values.ingress.controller -}}
 {{- end -}}

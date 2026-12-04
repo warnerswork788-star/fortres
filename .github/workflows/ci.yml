@@ -140,7 +140,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        controller: [traefik, traefik-gateway, istio, ingress-nginx]
+        controller: [traefik, traefik-gateway, envoy-gateway, istio, ingress-nginx]
     env:
       HELM_VERSION: v3.22.1
       KIND_VERSION: v0.33.0           # go install: checked against Go's checksum database
@@ -155,6 +155,8 @@ jobs:
       ISTIO_BASE_SHA256: 126d1089721879cf1e374ec6064c30afd625a44b7ab9a6bced6819a91cb61763
       ISTIO_ISTIOD_SHA256: f69f9a534f5ceee98fefda0442e73ea349099a5868433c993717bd612f680709
       ISTIO_GATEWAY_SHA256: a24a4bafa1cc59ad93fe6650afa36deffa534eda06b1331da861d757637be2b3
+      ENVOY_GATEWAY: v1.10.0            # its Helm chart (with the Gateway API CRDs), checked by sha256
+      ENVOY_GATEWAY_SHA256: 0f72c9050c33dbaab39b865e8cb5ed77f263720b22368eda4ce687077649e659
       CONTROLLER: ${{ matrix.controller }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
@@ -187,7 +189,7 @@ jobs:
                 - {containerPort: HTTPS_PORT, hostPort: 443}
           YAML
           # Istio's gateway is a NodePort Service; the other controllers bind the node's ports directly.
-          if [ "$CONTROLLER" = istio ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
+          if [ "$CONTROLLER" = istio ] || [ "$CONTROLLER" = envoy-gateway ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
           else sed -i 's/HTTP_PORT/80/; s/HTTPS_PORT/443/' kind.yaml; fi
           kind create cluster --config kind.yaml --wait 120s
           kind load docker-image fortres:ci echo:ci
@@ -205,6 +207,10 @@ jobs:
             helm install istiod istiod-$ISTIO.tgz -n istio-system -f istiod-values.yaml --wait --timeout 300s
             kubectl create namespace istio-ingress
             helm install istio-ingress gateway-$ISTIO.tgz -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
+          elif [ "$CONTROLLER" = envoy-gateway ]; then
+            helm pull oci://docker.io/envoyproxy/gateway-helm --version $ENVOY_GATEWAY
+            echo "$ENVOY_GATEWAY_SHA256  gateway-helm-$ENVOY_GATEWAY.tgz" | sha256sum -c
+            helm install eg gateway-helm-$ENVOY_GATEWAY.tgz -n envoy-gateway-system --create-namespace --wait --timeout 300s
           elif [ "$CONTROLLER" != ingress-nginx ]; then
             T=https://raw.githubusercontent.com/traefik/traefik/$TRAEFIK/docs/content/reference/dynamic-configuration
             curl -fsSLo crd.yaml $T/kubernetes-crd-definition-v1.yml
@@ -263,6 +269,10 @@ jobs:
             kubectl -n istio-ingress create secret tls fortress-test-tls --cert tls.crt --key tls.key
             kubectl apply -f istio-gateway.yaml
             ROUTES=(--set ingress.controller=istio --set 'ingress.istio.gateways[0]=istio-ingress/web')
+          elif [ "$CONTROLLER" = envoy-gateway ]; then
+            kubectl apply -f attacks/kind_envoy_gateway.yaml
+            ROUTES=(--set ingress.controller=envoy-gateway --set ingress.api=gateway
+                    --set 'ingress.gateway.parentRefs[0].name=web' --set 'ingress.gateway.parentRefs[0].sectionName=https')
           elif [ "$CONTROLLER" = traefik-gateway ]; then
             kubectl apply -f attacks/kind_gateway.yaml
             ROUTES=(--set ingress.controller=traefik --set ingress.api=gateway
@@ -300,6 +310,11 @@ jobs:
           kubectl -n web logs deployment/fortress --tail=200 || true
           kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
           kubectl -n traefik logs -l app=traefik --tail=300 || true
+          if [ "$CONTROLLER" = envoy-gateway ]; then
+            kubectl -n envoy-gateway-system logs deployment/envoy-gateway --tail=100 || true
+            kubectl -n envoy-gateway-system logs -l gateway.envoyproxy.io/owning-gateway-name=web --all-containers --tail=200 || true
+            kubectl get gateways,httproutes,securitypolicies -A -o yaml || true
+          fi
           if [ "$CONTROLLER" = istio ]; then
             kubectl -n istio-ingress logs -l istio=ingress --tail=200 || true
             kubectl get virtualservices,authorizationpolicies,gateways.networking.istio.io -A -o yaml || true
