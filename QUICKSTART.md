@@ -30,32 +30,30 @@ Never put them in chat, email, tickets or a git repository. If one leaks, make a
 ## A. Docker, in front of any app (recommended)
 
 You need Docker with Docker Compose. You don't need to download or build the code: Fortress is published as a
-signed image, `ghcr.io/warnerswork788-star/fortres:v18`.
+signed image (v18 runs on x86-64 servers; ARM servers are supported from the next release).
 
-1. Download the example setup into a new folder:
+1. Download the ready-made setup into a new folder:
    ```bash
    mkdir fortress && cd fortress
-   curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/warnerswork788-star/fortres/v18/docker-compose.example.yml
+   curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/warnerswork788-star/fortres/main/docker-compose.release.yml
    ```
-2. In `docker-compose.yml`, replace the line `build: .` under `fortress:` with the published image, pinned to
-   its exact fingerprint so it can never change underneath you:
-   ```yaml
-       image: ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e
-   ```
-   (Optional) check that the image was built by this repository's release workflow:
+   It runs the image pinned to its exact fingerprint, so it can never change underneath you:
+   `ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e`.
+2. (Optional) check that the image was built by this repository's release workflow:
    ```bash
    cosign verify ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e \
      --certificate-identity-regexp '^https://github.com/warnerswork788-star/fortres/.github/workflows/release.yml@refs/tags/v' \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com
    ```
-3. Edit the rest of `docker-compose.yml`:
+3. Edit `docker-compose.yml`:
    - under `app:`, replace `image: nginxdemos/hello` with your app's image. Keep it **without** a `ports:` line, so
      the internet can only reach it through Fortress;
    - set `UPSTREAM_URL` to your app's internal address, e.g. `http://app:3000`;
-   - set `ALLOWED_HOSTS` to your domain names, e.g. `example.com,www.example.com`;
-   - remove the `#` in front of `TRUSTED_PROXIES` and set it to `172.16.0.0/12` (Docker's internal network,
-     which is where your HTTPS proxy's requests come from). **Don't skip this:** without it every visitor looks
-     like the same address, so banning one attacker would lock everyone out.
+   - set `ALLOWED_HOSTS` to your domain names, e.g. `example.com,www.example.com`.
+
+   `TRUSTED_PROXIES` is already set to Docker's internal network, which is where your HTTPS proxy's requests come
+   from. Keep it: without it every visitor looks like the same address, so banning one attacker would lock
+   everyone out.
 4. Start it, with your two secrets:
    ```bash
    SERVER_SECRET=your-first-secret GATEWAY_SECRET=your-second-secret docker compose up -d

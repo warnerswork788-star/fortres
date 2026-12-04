@@ -450,3 +450,58 @@ jobs:
                  -H "X-Original-Method: GET" -H "X-Forwarded-For: 203.0.113.9" http://127.0.0.1:8000/.fortress/auth)
           docker logs fortress
           test "$code" = 401
+      # The release builds for ARM too (release.yml): prove the image builds and answers on arm64 before a tag does.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1   # v4.4.0
+        with: {platforms: arm64}
+      - name: Builds and answers on ARM (arm64, emulated)
+        run: |
+          docker buildx build --platform linux/arm64 --load -t fortres:arm64 .
+          test "$(docker image inspect fortres:arm64 --format '{{.Architecture}}')" = arm64
+          docker run -d --name fortress-arm --platform linux/arm64 -p 127.0.0.1:8001:8000 --read-only \
+            --mount type=tmpfs,destination=/data,tmpfs-mode=1777 \
+            -e FORWARD_AUTH=nginx -e ALLOWED_HOSTS=example.com -e TRUSTED_PROXIES=172.16.0.0/12 \
+            -e SERVER_SECRET=ci-only-secret-ci-only-secret-ci-only-secret-0123456789 fortres:arm64
+          for i in $(seq 120); do curl -fs -o /dev/null -H "Host: example.com" http://127.0.0.1:8001/.fortress/healthz && break; sleep 1; done
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" -H "X-Original-URI: /" \
+                 -H "X-Original-Method: GET" -H "X-Forwarded-For: 203.0.113.9" http://127.0.0.1:8001/.fortress/auth)
+          docker logs fortress-arm
+          test "$code" = 401
+
+  quickstart:
+    # Follows QUICKSTART.md option A word for word with the published, signed image, so the guide and the release
+    # can't drift apart.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - name: Start the ready-made setup with fresh secrets
+        run: |
+          mkdir "$RUNNER_TEMP/qs" && cp docker-compose.release.yml "$RUNNER_TEMP/qs/docker-compose.yml"
+          cd "$RUNNER_TEMP/qs"
+          SERVER_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))") \
+          GATEWAY_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))") docker compose up -d
+          for i in $(seq 60); do curl -fs -o /dev/null -H "Host: example.com" http://127.0.0.1:8000/.fortress/healthz && break; sleep 1; done
+      - name: Check what the guide promises
+        working-directory: ${{ runner.temp }}/qs
+        run: |
+          set -x
+          fortress=$(docker compose ps -q fortress); app=$(docker compose ps -q app)
+          # Fortress's port is on this machine only; the app publishes none.
+          test "$(docker port "$fortress")" = "8000/tcp -> 127.0.0.1:8000"
+          test -z "$(docker port "$app")"
+          # 1. A bot gets the check page, not the app.
+          code=$(curl -s -o page.html -w "%{http_code}" -H "Host: example.com" -H "Accept: text/html" http://127.0.0.1:8000/)
+          test "$code" = 401
+          ! grep -qi "nginx" page.html
+          # 3. A scanner probe is answered 404 and banned.
+          test "$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" http://127.0.0.1:8000/.env)" = 404
+          sleep 1
+          docker compose logs fortress | grep -q "temporary ban"
+          # Started cleanly and is still running.
+          ! docker compose logs fortress | grep -q Traceback
+          test "$(docker inspect -f '{{.State.Running}}' "$fortress")" = true
+      - name: Logs
+        if: always()
+        working-directory: ${{ runner.temp }}/qs
+        run: docker compose logs

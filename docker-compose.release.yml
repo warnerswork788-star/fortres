@@ -1,0 +1,42 @@
+# Fortress in front of your app, using the signed release image (no build needed). See QUICKSTART.md.
+#   curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/warnerswork788-star/fortres/main/docker-compose.release.yml
+#   SERVER_SECRET=... GATEWAY_SECRET=... docker compose up -d
+# The image is pinned to its exact fingerprint (digest), so it can never change underneath you. Check it was built
+# by this repository's release workflow (README "Docker"):
+#   cosign verify ghcr.io/warnerswork788-star/fortres@sha256:... \
+#     --certificate-identity-regexp '^https://github.com/warnerswork788-star/fortres/.github/workflows/release.yml@refs/tags/v' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+# Only Fortress publishes a port. Your app has NO "ports:" entry, so the internet can't reach it directly,
+# and it should also refuse requests without the X-Fortress-Auth header (README: "Shared secret").
+services:
+  fortress:
+    image: ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e   # v18
+    ports:
+      # Only this machine (your HTTPS proxy running here) can reach Fortress. Docker's published ports get past
+      # host firewalls such as ufw, so "8000:8000" would put plain HTTP on the internet.
+      - "127.0.0.1:8000:8000"
+    environment:
+      SERVER_SECRET: ${SERVER_SECRET:?set SERVER_SECRET}          # 32+ random characters
+      ALLOWED_HOSTS: example.com,www.example.com                    # your real domain names
+      UPSTREAM_URL: http://app:80                                   # your app, inside the private network
+      GATEWAY_SECRET: ${GATEWAY_SECRET:?set GATEWAY_SECRET}         # 32+ random characters; your app checks X-Fortress-Auth
+      TRUSTED_PROXIES: 172.16.0.0/12                                # Docker's network, where your HTTPS proxy's requests come from
+      # GATEWAY_OPEN_PATHS: /webhooks/stripe,/api/public/           # machine clients that can't solve a check
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - fortress-data:/data
+    restart: unless-stopped
+    depends_on:
+      - app
+
+  app:
+    image: nginxdemos/hello      # replace with your app's image; keep it WITHOUT a "ports:" entry
+    expose:
+      - "80"
+    restart: unless-stopped
+    # If you replace the image above, set UPSTREAM_URL to its internal port (e.g. http://app:3000).
+
+volumes:
+  fortress-data:

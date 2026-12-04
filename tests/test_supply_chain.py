@@ -62,10 +62,23 @@ def test_compose_example_safe_when_copied():
     """People deploy examples as they are: Fortress's port stays on this machine, the app publishes none, and
     the shared secret is required."""
     import yaml
-    c = yaml.safe_load(open(os.path.join(ROOT, "docker-compose.example.yml")))["services"]
-    assert all(str(p).startswith("127.0.0.1:") for p in c["fortress"]["ports"])
-    assert "ports" not in c["app"]
-    assert ":?" in c["fortress"]["environment"]["GATEWAY_SECRET"]
+    for name in ("docker-compose.example.yml", "docker-compose.release.yml"):
+        c = yaml.safe_load(open(os.path.join(ROOT, name)))["services"]
+        assert all(str(p).startswith("127.0.0.1:") for p in c["fortress"]["ports"]), name
+        assert "ports" not in c["app"], name
+        for secret in ("SERVER_SECRET", "GATEWAY_SECRET"):
+            assert ":?" in c["fortress"]["environment"][secret], (name, secret)
+
+
+def test_release_compose_pins_signed_image():
+    """The ready-made compose file runs the published image by digest (a tag can be re-pointed), the same one
+    QUICKSTART.md tells people to verify, and the release builds it for both x86-64 and ARM."""
+    import yaml
+    image = yaml.safe_load(open(os.path.join(ROOT, "docker-compose.release.yml")))["services"]["fortress"]["image"]
+    assert re.fullmatch(r"ghcr\.io/warnerswork788-star/fortres@sha256:[0-9a-f]{64}", image), image
+    assert image in open(os.path.join(ROOT, "QUICKSTART.md")).read()
+    release = open(os.path.join(ROOT, ".github/workflows/release.yml")).read()
+    assert "platforms: linux/amd64,linux/arm64" in release
 
 
 def test_packages_share_one_version_and_license():
