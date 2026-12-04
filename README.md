@@ -190,7 +190,8 @@ check pages. It also adds a NetworkPolicy so only the ingress controller's names
 Ingress (upload limit, removal of forged headers, then Fortress's decision); `ingress-nginx` (the default, for
 existing clusters) gets the `auth-url` annotations. ingress-nginx was retired upstream in March 2026 and gets no
 more security fixes, so move to Traefik when you can. Traefik needs its CRDs installed (its own Helm chart does
-that). Pods run
+that). With `ingress.tls` set, the chart marks both Ingresses `router.tls` so Traefik serves them over HTTPS
+(Traefik takes the certificate from `tls:` but wouldn't otherwise route HTTPS to them). Pods run
 non-root, read-only, with no capabilities and no Kubernetes API token.
 
 The chart refuses unsafe settings: a missing or short secret, several copies without Redis, or no host. Set

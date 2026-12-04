@@ -100,6 +100,14 @@ def main():
           and all(p["pathType"] == "Exact" for p in topen), "traefik: only the browser-check pages skip the decision")
     check(tk["NetworkPolicy"]["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]
           == {"kubernetes.io/metadata.name": "traefik"}, "traefik: NetworkPolicy lets only Traefik's namespace in")
+    check(not any("traefik.ingress.kubernetes.io/router.tls" in i["metadata"].get("annotations", {}) for i in tings),
+          "traefik without tls: plain HTTP routes (TLS left to the controller)")
+    _, sdocs = render(**{"ingress.controller": "traefik", "ingress.tls[0].secretName": "example-com-tls",
+                         "ingress.tls[0].hosts[0]": "example.com"})
+    sings = [d for d in sdocs if d["kind"] == "Ingress"]
+    check(len(sings) == 2 and all(i["metadata"]["annotations"].get("traefik.ingress.kubernetes.io/router.tls") == "true"
+                                  and i["spec"]["tls"][0]["secretName"] == "example-com-tls" for i in sings),
+          "traefik with tls: both Ingresses served over HTTPS (Traefik ignores tls: alone)")
     if len(sys.argv) > 2:
         open(sys.argv[2], "w").write(ttext)
         print("rendered Traefik manifest written to", sys.argv[2])

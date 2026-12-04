@@ -4,6 +4,8 @@
 {{- $ns := .Release.Namespace }}
 {{- $traefik := eq .Values.ingress.controller "traefik" }}
 {{- $auth := printf "http://%s.%s.svc.cluster.local:%v/.fortress/auth" $svc $ns $port }}
+{{- /* Traefik takes an Ingress's certificates from `tls:` but serves its routes over HTTPS only with router.tls */}}
+{{- $traefikTLS := and $traefik .Values.ingress.tls }}
 {{- if $traefik }}
 # Traefik: three Middlewares on the protected Ingress, in this order: upload limit, removal of client-sent copies of
 # the headers your app trusts (and of any request description), then Fortress's decision.
@@ -59,6 +61,9 @@ metadata:
   annotations:
     {{- if $traefik }}
     traefik.ingress.kubernetes.io/router.middlewares: {{ printf "%s-%s-limits@kubernetescrd,%s-%s-clean@kubernetescrd,%s-%s-auth@kubernetescrd" $ns $svc $ns $svc $ns $svc | quote }}
+    {{- if $traefikTLS }}
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    {{- end }}
     {{- else }}
     nginx.ingress.kubernetes.io/auth-url: {{ $auth | quote }}
     nginx.ingress.kubernetes.io/auth-response-headers: "X-Fortress-Verified,X-Fortress-Crawler,X-Fortress-Auth"
@@ -85,6 +90,10 @@ kind: Ingress
 metadata:
   name: {{ $svc }}-check
   labels: {{- include "fortress.labels" . | nindent 4 }}
+  {{- if $traefikTLS }}
+  annotations:
+    traefik.ingress.kubernetes.io/router.tls: "true"
+  {{- end }}
 spec:
   ingressClassName: {{ include "fortress.className" . }}
   {{- with .Values.ingress.tls }}
