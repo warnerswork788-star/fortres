@@ -2594,8 +2594,12 @@ def _build(kind, workdir):
     elif kind == "java":
         cp = os.path.join(out, "cp.txt")
         for attempt in range(3):                   # Maven Central drops connections now and then
-            r = subprocess.run(["mvn", "-q", "-B", "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
-                                "dependency:build-classpath", "-Dmdep.outputFile=" + cp], capture_output=True, text=True)
+            # The plugin by its full, pinned name: the short "dependency:" needs a metadata download, and Maven
+            # remembers a failed one ("No plugin found for prefix"); -U on a retry makes it ask again.
+            r = subprocess.run(["mvn", "-q", "-B"] + (["-U"] if attempt else []) + [
+                                "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
+                                "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath",
+                                "-Dmdep.outputFile=" + cp], capture_output=True, text=True)
             if r.returncode == 0:
                 break
             time.sleep(5 * (attempt + 1))
