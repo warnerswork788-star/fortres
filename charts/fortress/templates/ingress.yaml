@@ -1,0 +1,49 @@
+{{- if .Values.ingress.enabled }}
+{{- $svc := include "fortress.fullname" . }}
+{{- $port := .Values.service.port }}
+# Your app, protected: ingress-nginx asks Fortress about every request.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $svc }}-protected
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: {{ printf "http://%s.%s.svc.cluster.local:%v/.fortress/auth" $svc .Release.Namespace $port | quote }}
+    nginx.ingress.kubernetes.io/auth-response-headers: "X-Fortress-Verified,X-Fortress-Crawler,X-Fortress-Auth"
+    nginx.ingress.kubernetes.io/auth-signin: "https://$host/.fortress/page?rd=$escaped_request_uri"
+    {{- with .Values.ingress.annotations }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- with .Values.ingress.tls }}
+  tls: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: {{ .Values.ingress.app.service }}, port: {number: {{ .Values.ingress.app.port }}}}}
+---
+# The browser check, served by Fortress without the auth annotation. Only the exact pages a browser uses: the
+# decision endpoint (/.fortress/auth) stays under the protected Ingress above, where Fortress refuses it.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $svc }}-check
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- with .Values.ingress.tls }}
+  tls: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          {{- range list "page" "challenge" "verify" "csrf" "logout" }}
+          - path: /.fortress/{{ . }}
+            pathType: Exact
+            backend: {service: {name: {{ $svc }}, port: {number: {{ $port }}}}}
+          {{- end }}
+{{- end }}

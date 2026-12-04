@@ -77,6 +77,32 @@ jobs:
       - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: python attacks/run_attacks.py ${{ matrix.store }}
 
+  helm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HELM_VERSION: v3.22.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: helm (checked against the checksum the Helm project publishes with each release)
+        run: |
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz
+          curl -fsSLO https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          sha256sum -c helm-$HELM_VERSION-linux-amd64.tar.gz.sha256sum
+          tar xzf helm-$HELM_VERSION-linux-amd64.tar.gz && sudo mv linux-amd64/helm /usr/local/bin/helm
+      - name: Install nginx (the ingress-nginx emulation runs the chart's Ingresses on real nginx)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq nginx
+          sudo systemctl stop nginx || true
+      - run: pip install -r requirements-dev.txt
+      - name: Lint, hardening checks, unsafe values refused
+        run: python attacks/check_chart.py "$RUNNER_TEMP/chart.yaml"
+      - name: The rendered chart, attacked through ingress-nginx
+        run: K8S_MANIFEST="$RUNNER_TEMP/chart.yaml" PHASES=k8s-ingress-nginx python attacks/run_attacks.py memory
+
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

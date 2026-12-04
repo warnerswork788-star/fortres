@@ -1,0 +1,23 @@
+{{- if .Values.networkPolicy.enabled }}
+# Only the ingress controller (and Prometheus, if configured) may reach Fortress. Outgoing traffic is left open:
+# Fortress needs DNS (search-engine checks), Redis and the alert webhook, whose addresses differ per cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "fortress.fullname" . }}
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "fortress.selector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressControllerNamespace }}}
+        {{- with .Values.networkPolicy.prometheusNamespace }}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ . }}}
+        {{- end }}
+      ports:
+        - {port: http, protocol: TCP}
+{{- end }}

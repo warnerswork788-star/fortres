@@ -143,6 +143,7 @@ If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it as
 | Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
 | Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (19 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
 | Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
+| Kubernetes with Helm | `charts/fortress` | in CI only (helm can't run in this workspace): `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`), then the rendered chart through the same 19 ingress-nginx attacks |
 
 The configs also remove headers a client could use to fool your app, pass WebSockets, and show the
 "Checking your browser" page to new visitors. Your app receives `X-Fortress-Verified`, `X-Fortress-Crawler`
@@ -151,6 +152,22 @@ The configs also remove headers a client could use to fool your app, pass WebSoc
 In this mode your proxy carries the traffic, so its own limits apply to upload size and slow clients (the
 example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
 CSRF, page pacing, search engines, automation, Host checks and attack patterns.
+
+### Helm
+
+```bash
+helm install fortress charts/fortress --namespace web \
+  --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$(openssl rand -hex 24) \
+  --set fortress.allowedHosts=example.com --set ingress.host=example.com \
+  --set ingress.app.service=your-app --set ingress.app.port=80
+```
+
+The chart creates Fortress, its Secret and Service, and the two Ingresses: your app behind the check, and the
+check pages. It also adds a NetworkPolicy so only the ingress controller's namespace can reach Fortress. Pods run
+non-root, read-only, with no capabilities and no Kubernetes API token.
+
+The chart refuses unsafe settings: a missing or short secret, several copies without Redis, or no host. Set
+`image.digest` to pin the image. Every setting is in `charts/fortress/values.yaml`.
 
 ## No proxy? Drop it into your app (Python, Node)
 

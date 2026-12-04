@@ -1,0 +1,7 @@
+apiVersion: v2
+name: fortress
+description: Blocks bots, scanners and attackers in front of any app on Kubernetes (plug-in mode behind ingress-nginx).
+type: application
+version: 0.1.0
+appVersion: "v17"
+keywords: [security, waf, bot-protection, ingress-nginx, forward-auth]

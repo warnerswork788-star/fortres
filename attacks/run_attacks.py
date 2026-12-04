@@ -2449,13 +2449,16 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
     settings. Annotations, paths and the auth URL's Host are read from the shipped manifest; only addresses are
     substituted. Approximation: stock nginx has no set_escape_uri, so the sign-in rd= carries the raw request URI."""
     import yaml
-    docs = [d for d in yaml.safe_load_all(open(os.path.join(ROOT, "examples", "kubernetes.yaml"))) if d]
+    # K8S_MANIFEST: another manifest to test the same way, e.g. the Helm chart rendered by `helm template`
+    docs = [d for d in yaml.safe_load_all(open(os.getenv("K8S_MANIFEST") or os.path.join(ROOT, "examples", "kubernetes.yaml")))
+            if d]
     ings = [d for d in docs if d["kind"] == "Ingress"]
     gated = [i for i in ings if "nginx.ingress.kubernetes.io/auth-url" in (i["metadata"].get("annotations") or {})]
     assert len(gated) == 1, "expected one protected Ingress"
     ann = gated[0]["metadata"]["annotations"]
     auth = urlsplit(ann["nginx.ingress.kubernetes.io/auth-url"])
     signin = ann["nginx.ingress.kubernetes.io/auth-signin"].replace("https://$host", "http://$http_host")
+    fsvc = auth.hostname.split(".")[0]                  # the Service the decision requests go to: Fortress
     resp_hdrs = [h.strip() for h in ann.get("nginx.ingress.kubernetes.io/auth-response-headers", "").split(",") if h.strip()]
     std = """
         proxy_set_header Host $http_host;
@@ -2486,7 +2489,7 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
         for rule in ing["spec"]["rules"]:
             for pth in rule["http"]["paths"]:
                 svc = pth["backend"]["service"]["name"]
-                up = "127.0.0.1:%d" % (fortress_port if svc == "fortress" else app_port)
+                up = "127.0.0.1:%d" % (fortress_port if svc == fsvc else app_port)
                 loc = ("location = %s" if pth["pathType"] == "Exact" else "location %s") % pth["path"]
                 if pth["pathType"] == "Prefix" and pth["path"] != "/":
                     loc = "location %s" % pth["path"].rstrip("/") + "/"
