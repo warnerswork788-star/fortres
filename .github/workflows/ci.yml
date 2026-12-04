@@ -22,13 +22,19 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.11", "3.13"]
-        store: [memory, sqlite]
+        store: [memory, sqlite, redis]
+    services:
+      redis:
+        image: redis:8.2-alpine
+        ports: ["6379:6379"]
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "${{ matrix.python }}"}
-      - run: pip install -r requirements-dev.txt
+      - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: TEST_STORE=${{ matrix.store }} python -m pytest -q
       - name: Deep fuzzing
         if: matrix.python == '3.13' && matrix.store == 'sqlite'
@@ -50,6 +56,10 @@ jobs:
   coverage:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    services:
+      redis:
+        image: redis:8.2-alpine
+        ports: ["6379:6379"]
     env:
       COVERAGE_RCFILE: ${{ github.workspace }}/.coveragerc
     steps:
@@ -57,11 +67,12 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "3.13"}
-      - run: pip install -r requirements-dev.txt coverage==7.18.0
-      - name: Unit tests and the attack suite (sqlite), measured together
+      - run: pip install -r requirements-dev.txt coverage==7.18.0 redis==8.2.0
+      - name: Unit tests (each store) and the attack suite (sqlite), measured together
         run: |
           coverage run -m pytest -q tests
           TEST_STORE=sqlite coverage run -m pytest -q tests
+          TEST_STORE=redis REDIS_URL=redis://127.0.0.1:6379/15 coverage run -m pytest -q tests
           coverage run attacks/run_attacks.py sqlite
       - name: Report
         run: |

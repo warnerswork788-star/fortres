@@ -637,3 +637,136 @@ def test_streamed_body_over_the_limit_is_cut_off(monkeypatch):
     monkeypatch.setattr(M.Fortress, "gate", gate)
     patch(monkeypatch, "MAX_BODY", 64)
     assert asyncio.run(_asgi("/security/verify", [b" " * 40, b" " * 40])) == 413
+
+
+# ---------------------------------------------------------------- admin API refusals and outages
+import ipaddress  # noqa: E402
+
+ADMIN_T = "A" * 40
+
+
+def _admin(monkeypatch, nets="10.9.0.0/16"):
+    patch(monkeypatch, "ADMIN_TOKEN", ADMIN_T)
+    patch(monkeypatch, "ADMIN_NETWORKS", [ipaddress.ip_network(nets)])
+    return {"authorization": "Bearer " + ADMIN_T}
+
+
+def test_admin_right_token_from_outside_admin_networks_refused(monkeypatch):
+    auth = _admin(monkeypatch, nets="192.0.2.0/24")
+    r = client().get("/security/admin/status", headers=auth)
+    assert r.status_code == 403 and "bans" not in r.text
+
+
+def test_admin_without_a_usable_address_refused(monkeypatch):
+    auth = _admin(monkeypatch)
+
+    def broken(scope):
+        raise ValueError("no address")
+    monkeypatch.setattr(M, "client_ip", broken)
+    assert client().get("/security/admin/status", headers=auth).status_code == 403
+
+
+def test_admin_block_listed_then_removed_and_store_outage(monkeypatch):
+    auth = _admin(monkeypatch)
+    c = client()
+    assert c.post("/security/admin/block", json={"cidr": "198.51.100.0/24"}, headers=auth).status_code == 200
+    st = c.get("/security/admin/status", headers=auth).json()
+    assert {"cidr": "198.51.100.0/24", "seconds_left": None} in st["blocked"]      # no ttl: until removed
+    assert c.get("/security/admin/unban", headers=auth).status_code == 405          # changes need POST
+    assert c.post("/security/admin/remove", json={"list": "block", "cidr": "198.51.100.0/24"},
+                  headers=auth).status_code == 200
+    assert not any(b["cidr"] == "198.51.100.0/24" for b in c.get("/security/admin/status", headers=auth).json()["blocked"])
+
+    async def down(*a, **k):
+        raise F.StoreDown("down")
+    monkeypatch.setattr(F.store, "scan", down)
+    assert c.get("/security/admin/status", headers=auth).status_code == 503
+
+
+def test_in_nets_rejects_non_addresses():
+    from fortress.admin_api import _in_nets
+    assert not _in_nets("unknown", [ipaddress.ip_network("0.0.0.0/0")])
+
+
+# ---------------------------------------------------------------- WebSockets: errors and tricks never relay
+async def _ws(path, headers=(), extensions=None):
+    sent = []
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(m):
+        sent.append(m)
+    scope = {"type": "websocket", "asgi": {"version": "3.0"}, "http_version": "1.1", "scheme": "ws", "path": path,
+             "raw_path": path.encode(), "query_string": b"", "root_path": "",
+             "headers": [(b"host", b"127.0.0.1"), (b"user-agent", b"pytest"), (b"upgrade", b"websocket"),
+                         (b"sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="), (b"sec-websocket-version", b"13")]
+             + list(headers), "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 80), "subprotocols": [],
+             "extensions": extensions or {}, "state": {}}
+    await F.app(scope, receive, send)
+    return sent
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("bug"), F.StoreDown("down")])
+def test_gateway_websocket_gate_error_closes(monkeypatch, exc):
+    patch(monkeypatch, "GATEWAY", True)
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(exc))
+    relayed = []
+
+    async def relay(*a, **k):
+        relayed.append(1)
+    patch(monkeypatch, "ws_relay", relay)
+    sent = asyncio.run(_ws("/chat"))
+    assert relayed == [] and sent == [{"type": "websocket.close", "code": 1008}]
+
+
+@pytest.mark.parametrize("headers", [
+    [(b"origin", b"http://[::1")],                                          # unparseable Origin
+    [(b"origin", b"http://127.0.0.1"), (b"cookie", b"fortress_session=notatime.x")],   # forged session deadline
+])
+def test_gateway_websocket_tricks_close(monkeypatch, headers):
+    patch(monkeypatch, "GATEWAY", True)
+
+    async def gate(self, ip, path, method, h, dup, ctx):
+        ctx["sid"] = "0123456789abcdef"
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    patch(monkeypatch, "COOKIE_NAME", "fortress_session")
+    relayed = []
+
+    async def relay(*a, **k):
+        relayed.append(1)
+    patch(monkeypatch, "ws_relay", relay)
+    sent = asyncio.run(_ws("/chat", headers))
+    assert relayed == [] and sent[-1]["type"] == "websocket.close"
+
+
+def test_forward_auth_websocket_question_answered_over_http(monkeypatch):
+    """Caddy asks about a WebSocket with the Upgrade headers on: the answer is an HTTP response, never an accept."""
+    patch(monkeypatch, "FORWARD_AUTH", "caddy")
+    monkeypatch.setattr(M.Fortress, "gate", _broken_gate(RuntimeError("bug")))
+    h = [(b"x-forwarded-uri", b"/chat"), (b"x-forwarded-method", b"GET")]
+    sent = asyncio.run(_ws("/security/auth", h, {"websocket.http.response": {}}))
+    assert sent[0]["type"] == "websocket.http.response.start" and sent[0]["status"] == 400
+    assert not any(m["type"] == "websocket.accept" for m in sent)
+    # a server that can't send an HTTP answer on a WebSocket: refused by closing
+    assert asyncio.run(_ws("/security/auth", h)) == [{"type": "websocket.close", "code": 1008}]
+
+
+def test_gateway_websocket_limit_per_address(monkeypatch):
+    patch(monkeypatch, "GATEWAY", True)
+
+    async def gate(self, *a, **k):
+        return None
+    monkeypatch.setattr(M.Fortress, "gate", gate)
+    relayed = []
+
+    async def relay(*a, **k):
+        relayed.append(1)
+    patch(monkeypatch, "ws_relay", relay)
+    from fortress import gateway as G
+    monkeypatch.setitem(G._ws_open, "ip:127.0.0.1", M.WS_PER_IP)
+    assert asyncio.run(_ws("/chat")) == [{"type": "websocket.close", "code": 1013}] and relayed == []
+    monkeypatch.setitem(G._ws_open, "ip:127.0.0.1", 0)
+    asyncio.run(_ws("/chat"))
+    assert relayed == [1] and G._ws_open["ip:127.0.0.1"] == 0          # counted while open, released after

@@ -34,7 +34,7 @@ spec:
             - --providers.kubernetescrd
             - --ping
             - --api.insecure              # the raw configuration on :8080 (not exposed), dumped by CI when a run fails
-            - --log.level=DEBUG
+            - --log.level=INFO
           ports:
             - {containerPort: 8000, hostPort: 80}
             - {containerPort: 8443, hostPort: 443}
