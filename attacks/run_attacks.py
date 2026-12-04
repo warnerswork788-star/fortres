@@ -2536,7 +2536,8 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
     return "\n".join(out) + "\n"
 
 
-MIDDLEWARE = ("asgi", "wsgi", "express")
+MIDDLEWARE = ("asgi", "wsgi", "express", "go", "php", "ruby", "java")
+NO_WEBSOCKETS = ("wsgi", "php", "ruby", "java")     # these fixtures relay plain HTTP only (FA12 skipped)
 ENVOY_PINNED = "envoyproxy/envoy:v1.36-latest@sha256:93e25ef06d87a908a1114e8dff9a2b3a3046fbbfda7e644d448d752332633de6"
 ENVOY_IMAGE = os.getenv("ENVOY_IMAGE", ENVOY_PINNED)   # CI pulls ENVOY_PINNED (one line: the workflow greps it)
 
@@ -2565,7 +2566,40 @@ def middleware_available(kind):
     if kind == "express":
         return shutil.which("node") is not None and subprocess.run(
             ["node", "-e", "require(process.argv[1])", EXPRESS_PATH], capture_output=True).returncode == 0
+    if kind == "go":
+        return shutil.which("go") is not None
+    if kind == "php":
+        return shutil.which("php") is not None and subprocess.run(
+            ["php", "-r", "exit(function_exists('curl_init') ? 0 : 1);"], capture_output=True).returncode == 0
+    if kind == "ruby":
+        return shutil.which("ruby") is not None and subprocess.run(
+            ["ruby", "-e", "require 'rack'; require 'puma'"], capture_output=True).returncode == 0
+    if kind == "java":
+        return all(shutil.which(x) for x in ("java", "javac", "mvn"))
     return True
+
+
+_BUILT = {}
+
+def _build(kind, workdir):
+    """Compile a fixture once per run: Go binary, or Java classes + Jetty classpath (from Maven)."""
+    if kind in _BUILT:
+        return _BUILT[kind]
+    out = tempfile.mkdtemp()
+    if kind == "go":
+        subprocess.run(["go", "build", "-o", os.path.join(out, "mwgo"), "."], cwd=os.path.join(ROOT, "attacks", "mw_go"),
+                       check=True, capture_output=True)
+        _BUILT[kind] = [os.path.join(out, "mwgo")]
+    elif kind == "java":
+        cp = os.path.join(out, "cp.txt")
+        subprocess.run(["mvn", "-q", "-B", "-f", os.path.join(ROOT, "attacks", "mw_java", "pom.xml"),
+                        "dependency:build-classpath", "-Dmdep.outputFile=" + cp], check=True, capture_output=True)
+        cls = os.path.join(out, "classes")
+        subprocess.run(["javac", "-d", cls, "-cp", open(cp).read().strip(),
+                        os.path.join(ROOT, "integrations", "java", "FortressFilter.java"),
+                        os.path.join(ROOT, "attacks", "mw_java", "Relay.java")], check=True, capture_output=True)
+        _BUILT[kind] = ["java", "-cp", cls + os.pathsep + open(cp).read().strip(), "Relay"]
+    return _BUILT[kind]
 
 
 class Proxy:
@@ -2688,8 +2722,16 @@ class Proxy:
         if kind == "wsgi":
             cmd = ["gunicorn", "-k", "gthread", "--threads", "16", "-w", "1", "-b", "127.0.0.1:%d" % self.port,
                    "--chdir", os.path.join(ROOT, "attacks"), "--log-level", "warning", "mw_wsgi_relay:app"]
-        else:
+        elif kind == "express":
             cmd = ["node", os.path.join(ROOT, "attacks", "mw_express.js")]
+        elif kind == "php":
+            cmd = ["php", "-S", "127.0.0.1:%d" % self.port, os.path.join(ROOT, "attacks", "mw_php_relay.php")]
+            env["PHP_CLI_SERVER_WORKERS"] = "8"
+        elif kind == "ruby":
+            cmd = ["ruby", "-S", "puma", "-q", "-b", "tcp://127.0.0.1:%d" % self.port, "-t", "8:16",
+                   os.path.join(ROOT, "attacks", "mw_rack", "config.ru")]
+        else:
+            cmd = _build(kind, self.dir)
         self.log = open(os.path.join(self.dir, "app.log"), "w")
         self.p = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=env)
         for _ in range(100):
@@ -3567,6 +3609,13 @@ def run(store):
                                           (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12")]
                                            + MIDDLEWARE_ATTACKS, "wsgi"),
                                           (store + "+express", False, FORWARD + MIDDLEWARE_ATTACKS, "express"),
+                                          (store + "+go", False, FORWARD + MIDDLEWARE_ATTACKS, "go"),
+                                          (store + "+php", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "php"),
+                                          (store + "+ruby", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "ruby"),
+                                          (store + "+java", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "java"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
                                           (store + "+observe", False, OBSERVE, "observe"),
                                           (store + "+admin", False, ADMIN, "admin"),
@@ -3578,8 +3627,8 @@ def run(store):
         if extra in ("nginx", "caddy", "ingress", "traefik", "envoy", "haproxy") + MIDDLEWARE:
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
-            if extra == "wsgi":
-                print("SKIP [%s] FA12 WebSockets: WSGI has none" % label)
+            if extra in NO_WEBSOCKETS:
+                print("SKIP [%s] FA12 WebSockets: not relayed by the %s fixture" % (label, extra))
             if extra in MIDDLEWARE and not middleware_available(extra):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue

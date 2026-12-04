@@ -189,11 +189,12 @@ non-root, read-only, with no capabilities and no Kubernetes API token.
 The chart refuses unsafe settings: a missing or short secret, several copies without Redis, or no host. Set
 `image.digest` to pin the image. Every setting is in `charts/fortress/values.yaml`.
 
-## No proxy? Drop it into your app (Python, Node)
+## No proxy? Drop it into your app (Python, Node, Go, PHP, Ruby, Java)
 
 If your app is served straight by uvicorn, gunicorn, Node or a PaaS, with nothing in front to plug into, the
-`integrations/` folder has one-file middleware that does what nginx's `auth_request` does. It has no dependencies
-(Python standard library, plain Node), so copy the file into your project.
+`integrations/` folder has one-file middleware that does what nginx's `auth_request` does. None has dependencies
+beyond the language's standard library (PHP: the curl extension; Java: the Servlet API), so copy the file into your
+project.
 
 Run Fortress next to your app; it never needs a public port:
 
@@ -217,6 +218,27 @@ app.use(guard);                                  // Express/Connect: before body
 server.on('upgrade', (req, socket, head) => guard.upgrade(req, socket, () => wss.handleUpgrade(req, socket, head, cb)));
 ```
 
+```go
+guard, err := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})   // integrations/go/fortress.go
+http.ListenAndServe(":3000", guard(router))      // net/http, Gin, Echo, chi: wrap the outermost handler
+```
+
+```php
+require __DIR__ . '/fortress.php';               // first lines of index.php (Laravel: public/index.php)
+fortress_guard(['url' => 'http://127.0.0.1:8000']);
+```
+
+```ruby
+require_relative 'fortress_rack'
+use FortressRack, url: 'http://127.0.0.1:8000'   # config.ru; Rails: config.middleware.insert_before 0, FortressRack, url: ...
+```
+
+```java
+// integrations/java/FortressFilter.java (Jakarta Servlet: Spring Boot 3, Tomcat 10+, Jetty 11+), registered first
+var reg = new FilterRegistrationBean<>(new FortressFilter("http://127.0.0.1:8000", List.of(), 10L << 20));
+reg.setOrder(Ordered.HIGHEST_PRECEDENCE);              // return reg from a @Bean method
+```
+
 Every request is judged by Fortress before your code runs:
 - **Allowed:** your app runs. `X-Fortress-Verified`, `X-Fortress-Crawler` and `X-Fortress-Auth` come from Fortress, never
   from the client. `X-Forwarded-For`, `X-Real-IP` and (WSGI) `REMOTE_ADDR` are set to the real client.
@@ -228,11 +250,14 @@ Uploads over `max_body` (default 10 MB) get 413, including chunked ones. Headers
 different path, method or client are removed.
 
 If your app sits behind a load balancer or CDN, pass its address ranges as `trusted_proxies=[...]` (Python) or
-`trustedProxies: [...]` (Node). Only then is `X-Forwarded-For` believed, and only the address your own proxy saw.
-WSGI has no WebSockets: serve those through `FortressASGI` or a proxy.
+`trustedProxies: [...]` (Node, Java), `TrustedProxies` (Go), `trusted_proxies` (PHP, Ruby). Only then is
+`X-Forwarded-For` believed, and only the address your own proxy saw. WSGI has no WebSockets: serve those through
+`FortressASGI` or a proxy. In Go, Ruby and Java a WebSocket handshake is an ordinary request, so it is judged too.
 
-The attack suite runs all forward-auth attacks, plus five aimed at the middleware itself, through an ASGI app under uvicorn,
-gunicorn and Express (`PHASES=asgi,wsgi,express`).
+The attack suite runs all forward-auth attacks, plus five aimed at the middleware itself, through each one in a real
+server: an ASGI app under uvicorn, gunicorn, Express, Go `net/http`, PHP's server (8 workers), Rack under Puma and a
+Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). The PHP, Rack and Servlet fixtures relay
+plain HTTP only, so their WebSocket attack is skipped.
 
 ## Monitoring, alerts and admin
 
@@ -406,7 +431,7 @@ and raw sockets. They cover:
 - overload, and proxy or Cloudflare address spoofing
 - gateway mode, WebSockets and bots
 - plug-in mode through real nginx, Caddy, Traefik, Envoy and HAProxy, gateway mode behind real Apache, an ingress-nginx emulation and Traefik-shaped requests
-- the drop-in middleware (ASGI, WSGI under gunicorn, Express)
+- the drop-in middleware (ASGI, WSGI under gunicorn, Express, Go, PHP, Rack under Puma, Servlet filter in Jetty)
 - metrics, alerts and the admin API
 
 Each attack passes when the app defends correctly.

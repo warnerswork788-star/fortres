@@ -10,3 +10,4 @@ venv/
 .hypothesis/
 .coverage
 .coverage.*
+attacks/mw_java/target/
