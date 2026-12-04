@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import httpx
@@ -3196,6 +3197,59 @@ def _():
     r = c.get("/p/" + m)
     expect(r.status_code == 503 and not reached(m), "with Fortress down: %s, reached=%s" % (r.status_code, bool(reached(m))))
     expect(client().get("/.fortress/page").status_code == 503, "check page served without Fortress")
+
+_OK_HEAD = b"HTTP/1.1 200 OK\r\nx-fortress-verified: 1\r\nx-fortress-crawler: none\r\n"
+BROKEN_ANSWERS = {                       # all would read as "let it through" if a port trusted a damaged answer
+    "garbage status line": b"SPDY/9 yes\r\n\r\n",
+    "non-numeric status": b"HTTP/1.1 OK fine\r\n\r\n",
+    "declared answer over 2 MiB": _OK_HEAD + b"content-length: 3000000\r\n\r\nok",
+    "chunked answer over 2 MiB": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\n2dc6c0\r\n" + b"x" * 4096,
+    "answer cut off": _OK_HEAD + b"content-length: 100\r\n\r\nshort",
+    "chunked answer cut off": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\n64\r\nshort",
+    "bad chunk size": _OK_HEAD + b"transfer-encoding: chunked\r\n\r\nzz\r\n",
+}
+
+@mw_attack("MW06 a damaged or hostile answer from Fortress fails closed (runs after MW05: Fortress is down)")
+def _():
+    import socketserver
+
+    class Fake(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+    answer = [b""]
+
+    class H(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(3)
+            buf = b""
+            try:
+                while b"\r\n\r\n" not in buf:
+                    d = self.request.recv(65536)
+                    if not d:
+                        return
+                    buf += d
+                self.request.sendall(answer[0])
+            except OSError:
+                pass
+    FS.stop()                                              # MW05 normally did this already
+    srv = Fake(("127.0.0.1", FS.port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        c = client()
+        bad = []
+        for name, raw in BROKEN_ANSWERS.items():
+            answer[0] = raw
+            m = tag()
+            try:
+                st = c.get("/p/" + m).status_code
+            except httpx.HTTPError as e:
+                st = type(e).__name__
+            if st != 503 or reached(m):
+                bad.append("%s -> %s%s" % (name, st, ", reached the app" if reached(m) else ""))
+        expect(not bad, "; ".join(bad))
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 # ------------------------------------------------------------------ runner
