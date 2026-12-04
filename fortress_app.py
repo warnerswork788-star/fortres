@@ -32,6 +32,8 @@ Fixed in v16 by testing what v15 had left untested (Kubernetes, Traefik, Redis w
      default 2 s) and fail closed with 503; Redis sockets get the same timeout.
   5. Search engines: verification results were cached per address only, so one wrong claim from a crawler's
      address could lock out the real crawler for 10 minutes; now cached per address and claimed engine.
+  6. Real Traefik 3.6 (19 attacks): the example Traefik config set no upload limit, so an 11 MB upload reached the
+     app; it now has a 10 MB buffering limit like the nginx and Caddy examples.
 
 Plug-in mode (v15): FORWARD_AUTH=nginx|traefik|caddy. Your existing proxy (nginx auth_request, Traefik
   forwardAuth, Caddy forward_auth, Kubernetes ingress-nginx auth-url) keeps routing and asks Fortress about every

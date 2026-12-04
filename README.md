@@ -141,8 +141,8 @@ If you already run nginx, Traefik, Caddy or a Kubernetes ingress, keep it: it as
 |---|---|---|
 | nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (19 attacks + browser test) |
 | Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
-| Traefik | `examples/traefik.yml` | partly: 6 attacks send Fortress exactly what Traefik v3.6's forward-auth code sends (built from its source), including behind a load balancer; Traefik itself not run here |
-| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster here |
+| Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (19 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
+| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
 
 The configs also remove headers a client could use to fool your app, pass WebSockets, and show the
 "Checking your browser" page to new visitors. Your app receives `X-Fortress-Verified`, `X-Fortress-Crawler`
@@ -245,7 +245,7 @@ if the internals it needs are missing).
 `attacks/run_attacks.py` starts the real server and runs 400+ attacks against it over HTTP and raw
 sockets (session forgery, CSRF, proof-of-work bypass, replay races, ban evasion, request smuggling,
 slowloris, injection, header policy, overload, proxy/Cloudflare address spoofing, gateway mode, WebSockets, bots,
-and plug-in mode through nginx, Caddy, an ingress-nginx emulation and Traefik-shaped requests). Each attack passes
+and plug-in mode through real nginx, Caddy and Traefik, an ingress-nginx emulation and Traefik-shaped requests). Each attack passes
 when the app defends correctly.
 
 ```bash
@@ -253,7 +253,8 @@ python attacks/run_attacks.py            # memory + sqlite stores
 REDIS_URL=redis://127.0.0.1:6379/15 python attacks/run_attacks.py redis   # also: several copies sharing Redis
 PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # only some phases
 ```
-The Redis run empties the given Redis database before each test server: use a spare one.
+The Redis run empties the given Redis database before each test server: use a spare one. Each proxy phase
+runs only if that proxy is installed (`TRAEFIK_BIN` can point at a Traefik binary).
 
 ## Disclaimer
 

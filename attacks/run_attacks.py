@@ -2528,10 +2528,22 @@ class Proxy:
     """nginx or Caddy loaded with the shipped example config (only addresses and ports substituted)."""
     def __init__(self, kind, fortress_port, app_port):
         self.kind, self.port, self.dir = kind, free_port(), tempfile.mkdtemp()
-        src = open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
-        src = src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
+        src = None if kind == "traefik" else open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
+        src = src and src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
             "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
-        if kind == "ingress":
+        if kind == "traefik":
+            # the shipped dynamic config; static config = one entry point whose load balancer is the harness
+            dyn = open(os.path.join(ROOT, "examples", "traefik.yml")).read()
+            dyn = dyn.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
+                "127.0.0.1:3000", "127.0.0.1:%d" % app_port).replace("example.com", "127.0.0.1")
+            open(os.path.join(self.dir, "dynamic.yml"), "w").write(dyn)
+            open(os.path.join(self.dir, "static.yml"), "w").write(
+                "entryPoints:\n  web:\n    address: \"127.0.0.1:%d\"\n    forwardedHeaders:\n"
+                "      trustedIPs: [\"127.0.0.1/32\"]\n"
+                "providers:\n  file:\n    filename: %s/dynamic.yml\nlog:\n  level: ERROR\n"
+                "global:\n  checkNewVersion: false\n  sendAnonymousUsage: false\n" % (self.port, self.dir))
+            cmd = [TRAEFIK_BIN, "--configFile=%s/static.yml" % self.dir]
+        elif kind == "ingress":
             src = _ingress_nginx_conf(self.port, fortress_port, app_port)
             kind = "nginx"
         elif kind == "nginx":
@@ -2539,7 +2551,9 @@ class Proxy:
             src = src.replace("listen 80;", "listen 127.0.0.1:%d;" % self.port).replace(
                 "server_name example.com;", "server_name _;\n    set_real_ip_from 127.0.0.1;\n"
                 "    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;")
-        if kind == "nginx":
+        if kind == "traefik":
+            pass
+        elif kind == "nginx":
             open(os.path.join(self.dir, "site.conf"), "w").write(src)
             open(os.path.join(self.dir, "nginx.conf"), "w").write(
                 "daemon off; pid %s/nginx.pid; error_log %s/error.log warn; worker_processes 1;\n"
@@ -2557,9 +2571,13 @@ class Proxy:
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", self.port), 0.2).close()
-                return
-            except OSError:
-                time.sleep(0.1)
+                # Traefik opens its port before its file provider has loaded the routes
+                if self.kind != "traefik" or "404 page not found" not in httpx.get(
+                        "http://127.0.0.1:%d/.fortress/page" % self.port, timeout=2).text:
+                    return
+            except (OSError, httpx.HTTPError):
+                pass
+            time.sleep(0.1)
         raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
 
 
@@ -2888,6 +2906,7 @@ def _():
     expect(code_ == 503 and took < 4, "store hang: got %s after %.1fs (want a fast 503)" % (code_, took))
 
 
+TRAEFIK_BIN = os.getenv("TRAEFIK_BIN") or shutil.which("traefik") or "traefik"
 TRAEFIK = []           # requests shaped exactly like Traefik v3's forwardAuth (pkg/middlewares/auth/forward.go)
 
 def traefik_attack(name):
@@ -3025,16 +3044,17 @@ def run(store):
                                           (store + "+nginx", False, FORWARD, "nginx"),
                                           (store + "+caddy", False, FORWARD, "caddy"),
                                           (store + "+k8s-ingress-nginx", False, FORWARD, "ingress"),
+                                          (store + "+traefik", False, FORWARD, "traefik"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
                                           (store + "+traefik-shaped", False, TRAEFIK,
                                            {"FORWARD_AUTH": "traefik", "TRUSTED_PROXIES": "127.0.0.1/32,10.0.0.0/8",
                                             "GATEWAY_SECRET": GW_SECRET})):
         if not attacks or (os.getenv("PHASES") and label.split("+")[-1] not in os.getenv("PHASES").split(",")):
             continue
-        if extra in ("nginx", "caddy", "ingress"):
+        if extra in ("nginx", "caddy", "ingress", "traefik"):
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
-            if not shutil.which("nginx" if extra == "ingress" else extra):
+            if not shutil.which({"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
             UP = UP or echo_upstream.start()
