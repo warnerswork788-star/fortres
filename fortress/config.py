@@ -2,31 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
-import collections
-import hashlib
-import heapq
-import hmac
 import ipaddress
 import logging
-import math
 import os
-import posixpath
 import re
-import secrets
 import socket
-import sqlite3
 import stat
 import sys
 import threading
 import time
 import json
-import h11
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from starlette.datastructures import MutableHeaders
 
 log = logging.getLogger("fortress")
 
@@ -82,7 +69,7 @@ GATEWAY = bool(UPSTREAM_URL)
 if GATEWAY:
     try:
         _u = urlsplit(UPSTREAM_URL)
-        _u.port                                  # raises ValueError on a bad port
+        _ = _u.port                              # raises ValueError on a bad port
     except ValueError:
         sys.exit("Invalid UPSTREAM_URL.")
     if (_u.scheme not in ("http", "https") or not _u.hostname or _u.query or _u.fragment

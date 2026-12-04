@@ -187,7 +187,7 @@ class _AsyncClient:
                 w.close()
                 if reused and attempt == 0:
                     continue        # Fortress closed an idle connection: nothing was processed, try a fresh one
-                raise FortressUnavailable("connection closed")
+                raise FortressUnavailable("connection closed") from None
             except BaseException:
                 w.close()
                 raise
@@ -383,7 +383,7 @@ class _SyncClient:
                 conn.close()
                 self.local.conn = None
                 if not (reused and attempt == 0):
-                    raise FortressUnavailable(str(e))
+                    raise FortressUnavailable(str(e)) from e
             except BaseException:
                 conn.close()
                 self.local.conn = None

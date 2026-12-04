@@ -152,7 +152,7 @@ class RedisStore(StoreBase):
             for k in keys:
                 p.ttl(k)
             ttls = await p.execute()
-        return [(k, t) for k, t in zip(keys, ttls) if t and t > 0]
+        return [(k, t) for k, t in zip(keys, ttls, strict=True) if t and t > 0]
 
 
 def _secure_file(path):
