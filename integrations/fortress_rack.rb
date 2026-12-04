@@ -103,15 +103,29 @@ class FortressRack
     http = Net::HTTP.new(@base.host, @base.port, nil)   # nil: never through an HTTP(S)_PROXY from the environment
     http.use_ssl = @base.scheme == 'https'
     http.open_timeout = http.read_timeout = http.write_timeout = @timeout
+    http.ignore_eof = false                             # an answer cut off early is an error, not a short body
     req = Net::HTTPGenericRequest.new(method, !body.nil? && !body.empty?, true, path)
     req.delete('accept-encoding')
     req.delete('user-agent')
     req.delete('accept')
     headers.each { |k, v| req[k] = v }
     req.body = body if body && !body.empty?
-    res = http.start { |h| h.request(req) }
-    b = res.body.to_s
-    raise IOError, 'answer too large' if b.bytesize > RESP_MAX
+    res = http.start do |h|
+      h.request(req) do |r|
+        cl = r['content-length']
+        raise IOError, 'answer too large' if cl && (cl !~ /\A\d{1,18}\z/ || cl.to_i > RESP_MAX)
+
+        buf = +''
+        r.read_body do |chunk|
+          buf << chunk
+          raise IOError, 'answer too large' if buf.bytesize > RESP_MAX
+        end
+        raise IOError, 'answer cut off' if cl && method != 'HEAD' && r.class.body_permitted? && buf.bytesize != cl.to_i
+
+        r.instance_variable_set(:@fortress_body, buf)
+      end
+    end
+    b = res.instance_variable_get(:@fortress_body).to_s
 
     [res.code.to_i, res.to_hash, b]
   end
