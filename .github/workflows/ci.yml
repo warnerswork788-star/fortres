@@ -176,9 +176,11 @@ jobs:
             echo "$TRAEFIK_CRD_SHA256  crd.yaml" | sha256sum -c
             echo "$TRAEFIK_RBAC_SHA256  rbac.yaml" | sha256sum -c
             kubectl apply -f crd.yaml
-            kubectl apply -f attacks/kind_traefik.yaml
-            # The upstream binding names the default namespace; the controller runs in its own.
+            kubectl wait --for condition=established crd --all --timeout=60s
+            kubectl create namespace traefik
+            # Permissions before the controller starts. The upstream binding names the default namespace.
             sed 's/namespace: default/namespace: traefik/' rbac.yaml | kubectl apply -f -
+            kubectl apply -f attacks/kind_traefik.yaml
             kubectl -n traefik wait --for=condition=ready pod -l app=traefik --timeout=180s
           else
             curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
@@ -226,7 +228,14 @@ jobs:
           kubectl get pods -A -o wide
           kubectl -n web logs deployment/fortress --tail=200 || true
           kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
-          kubectl -n traefik logs -l app=traefik --tail=200 || true
+          kubectl -n traefik logs -l app=traefik --tail=300 || true
+          if [ "$CONTROLLER" = traefik ]; then
+            kubectl get middlewares.traefik.io -A -o yaml || true
+            kubectl -n web get svc,endpointslices,ingress -o yaml || true
+            kubectl -n traefik port-forward deploy/traefik 9000:8080 >/dev/null 2>&1 &
+            sleep 3
+            curl -s http://127.0.0.1:9000/api/rawdata | python -m json.tool || true
+          fi
 
   helm:
     runs-on: ubuntu-24.04

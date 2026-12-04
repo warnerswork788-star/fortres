@@ -2772,7 +2772,10 @@ class Proxy:
         elif kind == "express":
             cmd = ["node", os.path.join(ROOT, "attacks", "mw_express.js")]
         elif kind == "php":
-            cmd = ["php", "-S", "127.0.0.1:%d" % self.port, os.path.join(ROOT, "attacks", "mw_php_relay.php")]
+            # The relay reads php://input itself; PHP's own POST parsing of an oversized body (post_max_size) has
+            # crashed the development server (SIGSEGV) in CI, and a relay has no use for it.
+            cmd = ["php", "-d", "enable_post_data_reading=0", "-S", "127.0.0.1:%d" % self.port,
+                   os.path.join(ROOT, "attacks", "mw_php_relay.php")]
             env["PHP_CLI_SERVER_WORKERS"] = "8"
         elif kind == "ruby":
             cmd = ["ruby", "-S", "puma", "-q", "-b", "tcp://127.0.0.1:%d" % self.port, "-t", "8:16",

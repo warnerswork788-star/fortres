@@ -1,9 +1,6 @@
 # Traefik as the kind cluster's ingress controller, for CI's `kind` job (controller: traefik). The CRDs and the
-# ClusterRole come from Traefik's own repository, at the same release, checked by sha256 in the workflow.
-apiVersion: v1
-kind: Namespace
-metadata: {name: traefik}
----
+# ClusterRole come from Traefik's own repository, at the same release, checked by sha256 in the workflow, which
+# also creates the namespace.
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: traefik-ingress-controller, namespace: traefik}
@@ -36,7 +33,8 @@ spec:
             - --providers.kubernetesingress
             - --providers.kubernetescrd
             - --ping
-            - --log.level=INFO
+            - --api.insecure              # the raw configuration on :8080 (not exposed), dumped by CI when a run fails
+            - --log.level=DEBUG
           ports:
             - {containerPort: 8000, hostPort: 80}
             - {containerPort: 8443, hostPort: 443}
