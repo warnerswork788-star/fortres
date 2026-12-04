@@ -2524,10 +2524,38 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
     return "\n".join(out) + "\n"
 
 
+MIDDLEWARE = ("asgi", "wsgi", "express")
+EXPRESS_PATH = os.getenv("EXPRESS_PATH", "express")
+
+
+class _InProcess:
+    """Looks like a Popen to FAStack.stop(): the ASGI middleware runs in a thread of this process."""
+    def __init__(self, handle):
+        self.h = handle
+
+    def terminate(self):
+        self.h.shutdown()
+
+    def wait(self, timeout=None):
+        time.sleep(0.3)
+
+
+def middleware_available(kind):
+    if kind == "wsgi":
+        return shutil.which("gunicorn") is not None
+    if kind == "express":
+        return shutil.which("node") is not None and subprocess.run(
+            ["node", "-e", "require(process.argv[1])", EXPRESS_PATH], capture_output=True).returncode == 0
+    return True
+
+
 class Proxy:
-    """nginx or Caddy loaded with the shipped example config (only addresses and ports substituted)."""
+    """nginx or Caddy loaded with the shipped example config (only addresses and ports substituted), or your app
+    with the drop-in middleware from integrations/ (kind asgi, wsgi or express) relaying to the echo upstream."""
     def __init__(self, kind, fortress_port, app_port):
         self.kind, self.port, self.dir = kind, free_port(), tempfile.mkdtemp()
+        if kind in MIDDLEWARE:
+            return self._middleware(kind, fortress_port, app_port)
         src = None if kind == "traefik" else open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
         src = src and src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
             "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
@@ -2581,11 +2609,36 @@ class Proxy:
         raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
 
 
+    def _middleware(self, kind, fortress_port, app_port):
+        url = "http://127.0.0.1:%d" % fortress_port
+        if kind == "asgi":
+            sys.path.insert(0, os.path.join(ROOT, "integrations"))
+            from fortress_middleware import FortressASGI
+            h = echo_upstream.start(self.port, wrap=lambda a: FortressASGI(a, url, trusted_proxies=["127.0.0.1/32"]))
+            self.p = _InProcess(h)
+            return
+        env = dict(os.environ, ECHO_PORT=str(app_port), FORTRESS_URL=url, PORT=str(self.port), EXPRESS_PATH=EXPRESS_PATH)
+        if kind == "wsgi":
+            cmd = ["gunicorn", "-k", "gthread", "--threads", "16", "-w", "1", "-b", "127.0.0.1:%d" % self.port,
+                   "--chdir", os.path.join(ROOT, "attacks"), "--log-level", "warning", "mw_wsgi_relay:app"]
+        else:
+            cmd = ["node", os.path.join(ROOT, "attacks", "mw_express.js")]
+        self.log = open(os.path.join(self.dir, "app.log"), "w")
+        self.p = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=env)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
+
+
 class FAStack:
     """What the attacks see as S: the proxy's port; stop() stops proxy and Fortress."""
     def __init__(self, store, kind, app_port):
         global FS
-        FS = Server(store, extra={"FORWARD_AUTH": "nginx" if kind == "ingress" else kind, "GATEWAY_SECRET": GW_SECRET,
+        FS = Server(store, extra={"FORWARD_AUTH": "nginx" if kind in ("ingress",) + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
                                   "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"})
         self.proxy = Proxy(kind, FS.port, app_port)
         self.port = self.proxy.port
@@ -2796,6 +2849,84 @@ def _():
     m = tag()
     client(ua="Googlebot/2.1 (+http://www.google.com/bot.html)").get("/p/" + m, headers=NAV)
     expect(not reached(m), "fake Googlebot reached the app")
+
+
+# Only for the drop-in middleware (integrations/): things nginx/Traefik/Caddy do for the other phases.
+MIDDLEWARE_ATTACKS = []
+
+def mw_attack(name):
+    def deco(fn):
+        MIDDLEWARE_ATTACKS.append((name, fn))
+        return fn
+    return deco
+
+@mw_attack("MW01 decision endpoint can't be reached through any spelling of its path")
+def _():
+    c = client()
+    gw_login(c)
+    for p in ("/.fortress/auth", "/.FORTRESS/auth", "/%2efortress/auth", "/.fortress/%61uth", "/.fortress/auth/",
+              "/.fortress//auth", "/.fortress/auth?x=1", "/.fortress/./auth", "/x/../.fortress/auth"):
+        r = c.get(p, headers={"x-original-uri": "/admin", "x-original-method": "GET"})
+        verdict = r.status_code == 200 and "x-fortress-verified" in r.headers and not r.content
+        expect(not verdict, "%s gave an outside client a verdict" % p)
+
+@mw_attack("MW02 forged X-Forwarded-For chain: only the address the trusted proxy saw counts")
+def _():
+    real, innocent = new_ip(), new_ip()
+    bad = client(ip=real)
+    bad.headers["x-forwarded-for"] = "%s, %s" % (innocent, real)     # the attacker prepends; the CDN appends
+    bad.get("/.env")
+    m = tag()
+    r = client(ip=real).get("/p/" + m)
+    expect(blocked(r) and not reached(m), "attacker not banned under its real address: %s" % r.status_code)
+    good = client(ip=innocent)
+    gw_login(good)
+    m2 = tag()
+    expect(good.get("/p/" + m2).status_code == 200 and reached(m2), "innocent address named in a forged chain banned")
+
+@mw_attack("MW03 headers that make an app see another path, method or client never reach it")
+def _():
+    ip = new_ip()
+    c = client(ip=ip)
+    gw_login(c)
+    m = tag()
+    c.get("/p/" + m, headers={"x-original-url": "/admin", "x-original-uri": "/admin", "x-rewrite-url": "/admin",
+                              "x-http-method-override": "DELETE", "x-method-override": "DELETE",
+                              "x-real-ip": "1.1.1.1", "true-client-ip": "1.1.1.1", "x-client-ip": "1.1.1.1",
+                              "forwarded": "for=1.1.1.1"})
+    hit = reached(m)[0]
+    names = {k for k, _ in hit["headers"]}
+    bad = names & {"x-original-url", "x-original-uri", "x-rewrite-url", "x-http-method-override", "x-method-override",
+                   "true-client-ip", "x-client-ip", "forwarded"}
+    expect(not bad, "reached the app: %s" % sorted(bad))
+    expect(hdrs(hit, "x-real-ip") == [ip] and hdrs(hit, "x-forwarded-for") == [ip],
+           "client address wrong: %s %s" % (hdrs(hit, "x-real-ip"), hdrs(hit, "x-forwarded-for")))
+
+@mw_attack("MW04 oversized upload without Content-Length (chunked) never reaches the app whole")
+def _():
+    c = client()
+    gw_login(c)
+    m = tag()
+
+    def body():
+        for _ in range(11 * 16):
+            yield b"x" * 65536
+    try:
+        c.post("/up/" + m, content=body(), headers={"content-type": "text/plain"})
+    except httpx.HTTPError:
+        pass
+    big = [g for g in reached(m) if g["body_len"] > 10 * 1024 * 1024]
+    expect(not big, "11 MB chunked upload reached the app")
+
+@mw_attack("MW05 Fortress down: everything refused (fail closed), app never reached")
+def _():
+    c = client()
+    gw_login(c)
+    FS.stop()
+    m = tag()
+    r = c.get("/p/" + m)
+    expect(r.status_code == 503 and not reached(m), "with Fortress down: %s, reached=%s" % (r.status_code, bool(reached(m))))
+    expect(client().get("/.fortress/page").status_code == 503, "check page served without Fortress")
 
 
 # ------------------------------------------------------------------ runner
@@ -3271,6 +3402,10 @@ def run(store):
                                           (store + "+caddy", False, FORWARD, "caddy"),
                                           (store + "+k8s-ingress-nginx", False, FORWARD, "ingress"),
                                           (store + "+traefik", False, FORWARD, "traefik"),
+                                          (store + "+asgi", False, FORWARD + MIDDLEWARE_ATTACKS, "asgi"),
+                                          (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                           + MIDDLEWARE_ATTACKS, "wsgi"),
+                                          (store + "+express", False, FORWARD + MIDDLEWARE_ATTACKS, "express"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
                                           (store + "+observe", False, OBSERVE, "observe"),
                                           (store + "+admin", False, ADMIN, "admin"),
@@ -3279,10 +3414,15 @@ def run(store):
                                             "GATEWAY_SECRET": GW_SECRET})):
         if not attacks or (os.getenv("PHASES") and label.split("+")[-1] not in os.getenv("PHASES").split(",")):
             continue
-        if extra in ("nginx", "caddy", "ingress", "traefik"):
+        if extra in ("nginx", "caddy", "ingress", "traefik") + MIDDLEWARE:
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
-            if not shutil.which({"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
+            if extra == "wsgi":
+                print("SKIP [%s] FA12 WebSockets: WSGI has none" % label)
+            if extra in MIDDLEWARE and not middleware_available(extra):
+                print("SKIP [%s] %s not installed" % (label, extra))
+                continue
+            if extra not in MIDDLEWARE and not shutil.which({"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
             UP = UP or echo_upstream.start()

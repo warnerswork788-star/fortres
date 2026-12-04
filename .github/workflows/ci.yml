@@ -1,5 +1,6 @@
 # Every push and pull request: unit tests, static analysis, dependency audit, the full attack suite (through real
-# nginx, Caddy and Traefik, and against Redis with several Fortress copies) and the Docker image.
+# nginx, Caddy and Traefik, through the drop-in middleware for ASGI, WSGI and Express, and against Redis with several
+# Fortress copies) and the Docker image.
 name: CI
 on:
   push:
@@ -41,7 +42,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "3.13"}
       - run: pip install bandit==1.9.4 pip-audit==2.10.1
-      - run: bandit -q -r fortress_app.py tools/
+      - run: bandit -q -r fortress_app.py tools/ integrations/
       - run: pip-audit -r requirements.txt
 
   attacks:
@@ -58,6 +59,7 @@ jobs:
     env:
       REDIS_URL: redis://127.0.0.1:6379/15
       TRAEFIK_BIN: /usr/local/bin/traefik
+      EXPRESS_PATH: ${{ github.workspace }}/../node/node_modules/express
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with: {persist-credentials: false}
@@ -70,6 +72,8 @@ jobs:
           curl -fsSLo traefik.tgz https://github.com/traefik/traefik/releases/download/v3.6.2/traefik_v3.6.2_linux_amd64.tar.gz
           echo "edc04e863795d741bdba8d70fbc1fd721b16edace829f8f25b0e13a9a34cb134  traefik.tgz" | sha256sum -c
           sudo tar xzf traefik.tgz -C /usr/local/bin traefik && rm traefik.tgz
+      - name: Express, for the Node middleware (integrations/fortress.js has no dependencies itself)
+        run: npm install --prefix ../node --no-save --ignore-scripts express@5.3.0
       - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: python attacks/run_attacks.py ${{ matrix.store }}
 

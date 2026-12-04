@@ -103,17 +103,19 @@ class _Handle:
         self.server.should_exit = True
 
 
-def start(port=0, uds=None):
-    """Start in a background thread. Returns an object with .server_address (and .shutdown())."""
+def start(port=0, uds=None, wrap=None):
+    """Start in a background thread. Returns an object with .server_address (and .shutdown()).
+    wrap: a function app -> app (e.g. the Fortress ASGI middleware around this app)."""
+    served = wrap(app) if wrap else app
     if uds:
-        config = uvicorn.Config(app, uds=uds, log_level="warning", ws="websockets-sansio", lifespan="off")
+        config = uvicorn.Config(served, uds=uds, log_level="warning", ws="websockets-sansio", lifespan="off")
         port = 0
     else:
         if not port:
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
-        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", ws="websockets-sansio",
+        config = uvicorn.Config(served, host="127.0.0.1", port=port, log_level="warning", ws="websockets-sansio",
                                 lifespan="off")
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None          # not the main thread

@@ -152,6 +152,51 @@ In this mode your proxy carries the traffic, so its own limits apply to upload s
 example configs set them). Fortress makes every allow/deny decision: bans, rate limits, honeypots, sessions,
 CSRF, page pacing, search engines, automation, Host checks and attack patterns.
 
+## No proxy? Drop it into your app (Python, Node)
+
+If your app is served straight by uvicorn, gunicorn, Node or a PaaS, with nothing in front to plug into, the
+`integrations/` folder has one-file middleware that does what nginx's `auth_request` does. It has no dependencies
+(Python standard library, plain Node), so copy the file into your project.
+
+Run Fortress next to your app; it never needs a public port:
+
+```bash
+FORWARD_AUTH=nginx TRUSTED_PROXIES=127.0.0.1 SERVER_SECRET=... ALLOWED_HOSTS=example.com \
+    uvicorn fortress_app:app --host 127.0.0.1 --port 8000
+```
+
+Then wrap your app, as the first (outermost) middleware:
+
+```python
+from fortress_middleware import FortressASGI, FortressWSGI
+app = FortressASGI(app)                          # FastAPI, Starlette, Django ASGI, Quart, Litestar
+app.wsgi_app = FortressWSGI(app.wsgi_app)        # Flask
+application = FortressWSGI(get_wsgi_application())   # Django WSGI
+```
+
+```js
+const guard = require('./fortress')({ url: 'http://127.0.0.1:8000' });
+app.use(guard);                                  // Express/Connect: before body parsers, static files and routes
+server.on('upgrade', (req, socket, head) => guard.upgrade(req, socket, () => wss.handleUpgrade(req, socket, head, cb)));
+```
+
+Every request is judged by Fortress before your code runs:
+- **Allowed:** your app runs. `X-Fortress-Verified`, `X-Fortress-Crawler` and `X-Fortress-Auth` come from Fortress, never
+  from the client. `X-Forwarded-For`, `X-Real-IP` and (WSGI) `REMOTE_ADDR` are set to the real client.
+- **No session yet:** the visitor gets the check page.
+- **Refused:** the visitor gets 403, 429 and so on.
+- **Fortress unreachable:** the visitor gets 503. The middleware fails closed and never lets a request through unjudged.
+
+Uploads over `max_body` (default 10 MB) get 413, including chunked ones. Headers that could make your app see a
+different path, method or client are removed.
+
+If your app sits behind a load balancer or CDN, pass its address ranges as `trusted_proxies=[...]` (Python) or
+`trustedProxies: [...]` (Node). Only then is `X-Forwarded-For` believed, and only the address your own proxy saw.
+WSGI has no WebSockets: serve those through `FortressASGI` or a proxy.
+
+The attack suite runs all forward-auth attacks, plus five aimed at the middleware itself, through an ASGI app under uvicorn,
+gunicorn and Express (`PHASES=asgi,wsgi,express`).
+
 ## Monitoring, alerts and admin
 
 | Setting | What it does |
