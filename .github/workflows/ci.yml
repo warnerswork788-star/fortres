@@ -1,0 +1,93 @@
+# Every push and pull request: unit tests, static analysis, dependency audit, the full attack suite (through real
+# nginx, Caddy and Traefik, and against Redis with several Fortress copies) and the Docker image.
+name: CI
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"          # weekly: catches newly published vulnerabilities in pinned dependencies
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+        store: [memory, sqlite]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "${{ matrix.python }}"}
+      - run: pip install -r requirements-dev.txt
+      - run: TEST_STORE=${{ matrix.store }} python -m pytest -q
+      - name: Deep fuzzing
+        if: matrix.python == '3.13' && matrix.store == 'sqlite'
+        run: HYPOTHESIS_PROFILE=deep python -m pytest -q tests/test_fuzz.py
+
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install bandit==1.9.4 pip-audit==2.10.1
+      - run: bandit -q -r fortress_app.py
+      - run: pip-audit -r requirements.txt
+
+  attacks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [memory, sqlite, redis]
+    services:
+      redis:
+        image: redis:8.2-alpine
+        ports: ["6379:6379"]
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/15
+      TRAEFIK_BIN: /usr/local/bin/traefik
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Real proxies (nginx, Caddy, Traefik)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq nginx caddy
+          sudo systemctl stop nginx caddy || true
+          curl -fsSLo traefik.tgz https://github.com/traefik/traefik/releases/download/v3.6.2/traefik_v3.6.2_linux_amd64.tar.gz
+          echo "edc04e863795d741bdba8d70fbc1fd721b16edace829f8f25b0e13a9a34cb134  traefik.tgz" | sha256sum -c
+          sudo tar xzf traefik.tgz -C /usr/local/bin traefik && rm traefik.tgz
+      - run: pip install -r requirements-dev.txt redis==8.2.0
+      - run: python attacks/run_attacks.py ${{ matrix.store }}
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - run: docker build -t fortres:ci .
+      - name: Starts under Kubernetes-style restrictions and answers
+        run: |
+          docker run -d --name fortress -p 127.0.0.1:8000:8000 --read-only --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges --mount type=tmpfs,destination=/data,tmpfs-mode=1777 \
+            -e FORWARD_AUTH=nginx -e ALLOWED_HOSTS=example.com -e TRUSTED_PROXIES=172.16.0.0/12 \
+            -e SERVER_SECRET=ci-only-secret-ci-only-secret-ci-only-secret-0123456789 fortres:ci
+          for i in $(seq 30); do curl -fs -o /dev/null -H "Host: example.com" http://127.0.0.1:8000/.fortress/healthz && break; sleep 1; done
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" -H "X-Original-URI: /" \
+                 -H "X-Original-Method: GET" -H "X-Forwarded-For: 203.0.113.9" http://127.0.0.1:8000/.fortress/auth)
+          docker logs fortress
+          test "$code" = 401
