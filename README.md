@@ -381,6 +381,14 @@ PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # onl
 The Redis run empties the given Redis database before each test server: use a spare one. Each proxy phase
 runs only if that proxy is installed (`TRAEFIK_BIN` can point at a Traefik binary).
 
+**Coverage-guided fuzzing.** `fuzz/fuzz_requests.py` uses atheris (libFuzzer) to send whole requests through
+Fortress in plug-in mode: decision requests describing any method, URI and headers, and direct requests to the check
+pages. For every input, Fortress must never crash or answer 500, must never put CR/LF in a header, and must never
+allow a request without a session unless its path really is an open path. CI runs it for 10 minutes on every push,
+starting from the saved corpus in `fuzz/corpus`. When tested here with a bug planted on purpose (the open-path check
+accepting `//` and `..`), it found the bypass within seconds.
+`pip install atheris==3.1.0 && python fuzz/fuzz_requests.py -dict=fuzz/fortress.dict -max_total_time=300 fuzz/corpus`
+
 ## Disclaimer
 
 Defense in depth, not a guarantee. For a system that matters, also get a professional
