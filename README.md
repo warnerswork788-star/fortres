@@ -354,6 +354,8 @@ port 8000 on this machine (Docker's published ports get past firewalls such as `
 elsewhere, publish `8000:8000` and allow only that proxy in your cloud firewall.
 `docker-compose.example.yml` shows Fortress in front of an app that has no public port, with Fortress's own
 port reachable only from the machine it runs on (for an HTTPS proxy there) and `GATEWAY_SECRET` required.
+`docker-compose.release.yml` is the same setup using the signed release image instead of a local build
+(QUICKSTART.md, option A). Release images run on x86-64 and ARM (arm64) servers from v19 on; v18 is x86-64 only.
 Without `UPSTREAM_URL` the container runs the built-in example app.
 
 ## Deploy on Render

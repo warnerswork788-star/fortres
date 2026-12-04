@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v18 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v19 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,18 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v19: limits that hold at every moment, ARM images, a tested install guide.
+  1. Found by attack B17 on a CI run that crossed a minute boundary: the cap on sessions per address
+     (AUTH_RATE_MAX) counted fixed clock minutes, so a bot timing its requests around the boundary could mint up to
+     twice the cap (38 instead of 20 in the regression test). It now uses a sliding window like the other limits.
+  2. Found by attack O03: overload was judged on fixed clock seconds, so during a flood the first requests of each
+     second (including cross-site ones that should be shed first) were served as if there were no overload. It
+     is now judged on a sliding second.
+  3. Release images for x86-64 and ARM (arm64) under one name; CI builds and runs the arm64 image under emulation.
+  4. docker-compose.release.yml runs the signed image pinned by digest (read-only, no capabilities), and a CI job
+     follows QUICKSTART.md with it: port on 127.0.0.1 only, app unpublished, bots get the check page, a scanner is
+     banned and only that visitor.
 
 v18: more places to plug in, and more proof.
   1. Envoy and Istio (FORWARD_AUTH=envoy, examples/envoy.yaml): ext_authz describes the request in the path;
