@@ -1857,7 +1857,9 @@ def _():
     sc = r.headers.get_list("set-cookie")
     expect(not any("zt_clearance" in x for x in sc), "app overwrote the gate cookie: %s" % sc)
     expect(any(x.startswith("app_session=") for x in sc), "app's own cookie dropped")
-    expect("server" not in r.headers and "x-powered-by" not in r.headers, "banner headers leaked")
+    # Apache always names itself (ServerTokens Prod: just "Apache"); your app's banners must still be gone
+    own = "Apache" if isinstance(S, ApacheStack) else None
+    expect(r.headers.get("server") == own and "x-powered-by" not in r.headers, "banner headers leaked")
     cc = r.headers.get("cache-control", "")
     expect(cc.startswith("private") and "public" not in cc and "s-maxage" not in cc, "cacheable by a CDN: " + cc)
     expect(r.headers.get("content-security-policy") == "default-src 'self'", "app CSP was altered")
@@ -1922,7 +1924,13 @@ def _():
                         ({"Transfer-Encoding": "chunked, identity"}, b"0\r\n\r\n"),
                         ({"Transfer-Encoding": "xchunked"}, b"0\r\n\r\n")):
         raw(req("POST", "/sm/" + m, {"Cookie": ck, **extra}, body, ip=c.headers["x-forwarded-for"]))
-    expect(not reached(m), "smuggling attempt reached the app: %s" % [g["target"] for g in reached(m)])
+    got = reached(m)
+    if isinstance(S, ApacheStack):
+        # Apache (RFC 9112) drops Content-Length from a chunked request and forwards it once, cleanly framed: the
+        # POST may arrive, but never the request hidden in its body, and never with two framings.
+        got = [g for g in got if "smug" in g["target"] or g.get("body_len") or
+               len([h for h in g["headers"] if h[0] in ("content-length", "transfer-encoding")]) > 1]
+    expect(not got, "smuggling attempt reached the app: %s" % [g["target"] for g in got])
 
 @gw_attack("W16 chunked upload forwarded intact")
 def _():
@@ -2569,6 +2577,8 @@ class Proxy:
             return self._middleware(kind, fortress_port, app_port)
         if kind == "envoy":
             return self._envoy(fortress_port, app_port)
+        if kind == "haproxy":
+            return self._haproxy(fortress_port, app_port)
         src = None if kind == "traefik" else open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
         src = src and src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
             "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
@@ -2622,6 +2632,25 @@ class Proxy:
         raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
 
 
+    def _haproxy(self, fortress_port, app_port):
+        """The shipped examples/haproxy/ config and Lua script; only ports and the script's path substituted."""
+        cfg = open(os.path.join(ROOT, "examples", "haproxy", "haproxy.cfg")).read()
+        cfg = cfg.replace("bind 127.0.0.1:8080", "bind 127.0.0.1:%d" % self.port).replace(
+            "127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace("127.0.0.1:3000", "127.0.0.1:%d" % app_port).replace(
+            "/etc/haproxy/fortress.lua", os.path.join(ROOT, "examples", "haproxy", "fortress.lua"))
+        path = os.path.join(self.dir, "haproxy.cfg")
+        open(path, "w").write(cfg)
+        self.log = open(os.path.join(self.dir, "proxy.log"), "w")
+        self.p = subprocess.Popen(["haproxy", "-db", "-f", path], stdout=self.log, stderr=subprocess.STDOUT,
+                                  env=dict(os.environ, FORTRESS_URL="http://127.0.0.1:%d" % fortress_port))
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("haproxy did not start: %s" % open(self.log.name).read())
+
     def _envoy(self, fortress_port, app_port):
         """The shipped examples/envoy.yaml in the real Envoy image (host network); only ports substituted."""
         cfg = open(os.path.join(ROOT, "examples", "envoy.yaml")).read()
@@ -2672,6 +2701,48 @@ class Proxy:
         raise RuntimeError("%s did not start: %s" % (kind, open(self.log.name).read()))
 
 
+APACHE_MODULES = ("mpm_event", "proxy", "proxy_http", "headers", "reqtimeout", "authz_core")
+
+
+def apache_available():
+    return shutil.which("apache2") is not None and all(
+        os.path.exists("/usr/lib/apache2/modules/mod_%s.so" % m) for m in APACHE_MODULES)
+
+
+class ApacheStack:
+    """Apache (the shipped examples/apache.conf) in front of Fortress in gateway mode: what the attacks see as S."""
+    def __init__(self, store, up_port):
+        self.fs = Server(store, extra=gw_extra(up_port))
+        self.port = free_port()
+        self.dir = tempfile.mkdtemp()
+        site = open(os.path.join(ROOT, "examples", "apache.conf")).read()
+        site = site.replace("<VirtualHost *:80>", "<VirtualHost 127.0.0.1:%d>" % self.port).replace(
+            "ServerName example.com", "ServerName 127.0.0.1").replace("127.0.0.1:8000", "127.0.0.1:%d" % self.fs.port)
+        main = "".join("LoadModule %s_module /usr/lib/apache2/modules/mod_%s.so\n" % (m, m) for m in APACHE_MODULES)
+        main += ("ServerRoot %s\nPidFile %s/httpd.pid\nErrorLog %s/error.log\nLogLevel warn\nListen 127.0.0.1:%d\n"
+                 "ServerName 127.0.0.1\nServerTokens Prod\nServerSignature Off\nMutex file:%s default\n%s\n" % (self.dir, self.dir, self.dir, self.port, self.dir, site))
+        open(os.path.join(self.dir, "httpd.conf"), "w").write(main)
+        self.log = open(os.path.join(self.dir, "out.log"), "w")
+        self.p = subprocess.Popen(["apache2", "-X", "-f", os.path.join(self.dir, "httpd.conf")], stdout=self.log,
+                                  stderr=subprocess.STDOUT, env=dict(os.environ, APACHE_RUN_DIR=self.dir))
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("apache did not start: %s %s" % (open(self.log.name).read(),
+                                                             open(os.path.join(self.dir, "error.log")).read()))
+
+    def stop(self):
+        self.p.terminate()
+        self.p.wait(10)
+        self.fs.stop()
+
+    def logtext(self):
+        return self.fs.logtext()
+
+
 def _local_addresses():
     """This machine's own IPv4 addresses (never 127.0.0.2, which FA07 uses as the stranger)."""
     try:
@@ -2685,7 +2756,7 @@ class FAStack:
     """What the attacks see as S: the proxy's port; stop() stops proxy and Fortress."""
     def __init__(self, store, kind, app_port):
         global FS
-        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress",) + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
+        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
                  "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"}
         if kind == "envoy":
             # The attacks play "a load balancer in front of Envoy" by sending X-Forwarded-For. Envoy appends the
@@ -2707,6 +2778,13 @@ class FAStack:
 
 
 FORWARD = []
+FA_LAST = []           # stops Fortress: proxy phases only, after everything else (middleware phases have MW05)
+
+def fa_last(name):
+    def deco(fn):
+        FA_LAST.append((name, fn))
+        return fn
+    return deco
 
 def fa_attack(name):
     def deco(fn):
@@ -2914,6 +2992,21 @@ def _():
     m = tag()
     client(ua="Googlebot/2.1 (+http://www.google.com/bot.html)").get("/p/" + m, headers=NAV)
     expect(not reached(m), "fake Googlebot reached the app")
+
+@fa_last("FA20 Fortress down: the proxy refuses instead of letting everyone in (fail closed; runs last)")
+def _():
+    c = client()
+    gw_login(c)
+    FS.stop()                                   # the stack is torn down after this attack anyway
+    m, m2 = tag(), tag()
+    try:
+        st = code(c.get("/p/" + m, headers=NAV))
+        st2 = code(httpx.post("http://127.0.0.1:%d/webhooks/stripe?id=%s" % (S.port, m2), content=b"{}",
+                              headers={"content-type": "application/json"}, timeout=10))
+    except httpx.HTTPError:
+        st = st2 = None
+    expect(not reached(m) and not reached(m2), "requests reached the app while Fortress was down")
+    expect(st != 200 and st2 != 200, "answered 200 while Fortress was down: %s %s" % (st, st2))
 
 
 # Only for the drop-in middleware (integrations/): things nginx/Traefik/Caddy do for the other phases.
@@ -3463,11 +3556,13 @@ def run(store):
                                           (store + "+overload", False, OVERLOAD,
                                            {"GLOBAL_RATE_MAX": "20", "OVERLOAD_IP_MAX": "2"}),
                                           (store + "+gateway", False, GATEWAY, "gateway"),
-                                          (store + "+nginx", False, FORWARD, "nginx"),
-                                          (store + "+caddy", False, FORWARD, "caddy"),
-                                          (store + "+k8s-ingress-nginx", False, FORWARD, "ingress"),
-                                          (store + "+traefik", False, FORWARD, "traefik"),
-                                          (store + "+envoy", False, FORWARD, "envoy"),
+                                          (store + "+apache", False, GATEWAY, "apache"),
+                                          (store + "+nginx", False, FORWARD + FA_LAST, "nginx"),
+                                          (store + "+caddy", False, FORWARD + FA_LAST, "caddy"),
+                                          (store + "+k8s-ingress-nginx", False, FORWARD + FA_LAST, "ingress"),
+                                          (store + "+traefik", False, FORWARD + FA_LAST, "traefik"),
+                                          (store + "+envoy", False, FORWARD + FA_LAST, "envoy"),
+                                          (store + "+haproxy", False, FORWARD + FA_LAST, "haproxy"),
                                           (store + "+asgi", False, FORWARD + MIDDLEWARE_ATTACKS, "asgi"),
                                           (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12")]
                                            + MIDDLEWARE_ATTACKS, "wsgi"),
@@ -3480,7 +3575,7 @@ def run(store):
                                             "GATEWAY_SECRET": GW_SECRET})):
         if not attacks or (os.getenv("PHASES") and label.split("+")[-1] not in os.getenv("PHASES").split(",")):
             continue
-        if extra in ("nginx", "caddy", "ingress", "traefik", "envoy") + MIDDLEWARE:
+        if extra in ("nginx", "caddy", "ingress", "traefik", "envoy", "haproxy") + MIDDLEWARE:
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
             if extra == "wsgi":
@@ -3508,6 +3603,14 @@ def run(store):
             UP = UP or echo_upstream.start()
             extra = dict(gw_extra(UP.server_address[1]), ADMIN_TOKEN=ADMIN_TOKEN, LOG_LEVEL="INFO",
                          ADMIN_NETWORKS="10.0.0.0/8")
+        if extra == "apache":
+            if not apache_available():
+                print("SKIP [%s] apache2 (with mod_proxy, mod_headers, mod_reqtimeout) not installed" % label)
+                continue
+            UP = UP or echo_upstream.start()
+            S = ApacheStack(store, UP.server_address[1])
+            results += _run_list(label, attacks)
+            continue
         if extra in ("gateway", "replicas"):
             UP = UP or echo_upstream.start()
             if extra == "replicas":

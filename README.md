@@ -93,6 +93,14 @@ session; page loads per session are paced (`SESSION_NAV_MAX`, a person rarely op
 and every `SESSION_NAV_BUDGET` pages the visitor must pass the check again. Agents that hide their automation
 still pay the proof-of-work, are slowed to human speed, and are banned the moment they trip a trap.
 
+### Behind Apache (or another TLS terminator)
+
+Keep Apache for TLS and put Fortress behind it: `examples/apache.conf` forwards everything to Fortress
+(`TRUSTED_PROXIES=127.0.0.1`), which forwards what it allows to your app. It caps uploads and slow clients,
+removes spoofing headers, passes WebSockets and forwards paths byte-exact (`nocanon`), so Fortress checks exactly
+what your app receives. Tested: all 58 gateway attacks through real Apache 2.4.58 (`PHASES=apache`). Apache still
+answers with `Server: Apache` (set `ServerTokens Prod`); your app's own banners are removed.
+
 ### Make sure nobody can go around Fortress
 
 Anyone who can reach your app directly skips every check. Use one of these, strongest first:
@@ -123,14 +131,14 @@ if (!hash_equals(getenv('GATEWAY_SECRET'), $_SERVER['HTTP_X_FORTRESS_AUTH'] ?? '
 if ($http_x_fortress_auth != "your-gateway-secret") { return 403; }
 ```
 
-## Plug into the proxy you already have (nginx, Traefik, Caddy, Envoy, Kubernetes)
+## Plug into the proxy you already have (nginx, Traefik, Caddy, Envoy, HAProxy, Kubernetes)
 
-If you already run nginx, Traefik, Caddy, Envoy (or Istio) or a Kubernetes ingress, keep it: it asks Fortress about every request
+If you already run nginx, Traefik, Caddy, Envoy (or Istio), HAProxy or a Kubernetes ingress, keep it: it asks Fortress about every request
 ("forward auth") and only passes the ones Fortress allows. Your routing, TLS and app stay as they are.
 
 1. Run Fortress next to your proxy (not reachable from the internet):
    ```bash
-   FORWARD_AUTH=nginx            # or traefik / caddy / envoy (Kubernetes ingress-nginx: nginx; Istio: envoy)
+   FORWARD_AUTH=nginx            # or traefik / caddy / envoy (ingress-nginx and HAProxy: nginx; Istio: envoy)
    TRUSTED_PROXIES=127.0.0.1     # the address your proxy connects from (required)
    ALLOWED_HOSTS=example.com SERVER_SECRET=... GATEWAY_SECRET=...   # as usual
    uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol --host 127.0.0.1 --port 8000 --no-proxy-headers --no-server-header
@@ -139,14 +147,16 @@ If you already run nginx, Traefik, Caddy, Envoy (or Istio) or a Kubernetes ingre
 
 | Your proxy | Config | Tested here |
 |---|---|---|
-| nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (19 attacks + browser test) |
-| Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (19 attacks) |
-| Envoy | `examples/envoy.yaml` | yes, with real Envoy 1.36 (19 attacks, plus spellings of the decision path from outside) |
-| Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (19 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
-| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (19 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
-| Kubernetes with Helm | `charts/fortress` | in CI only (helm can't run in this workspace): `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`), then the rendered chart through the same 19 ingress-nginx attacks |
+| nginx | `examples/nginx.conf` | yes, with real nginx 1.24 (20 attacks + browser test) |
+| Caddy | `examples/Caddyfile` | yes, with real Caddy 2.6 (20 attacks) |
+| Envoy | `examples/envoy.yaml` | yes, with real Envoy 1.36 (20 attacks, plus spellings of the decision path from outside) |
+| HAProxy 2.6+ (with Lua) | `examples/haproxy/` (`haproxy.cfg` + `fortress.lua`; Fortress runs with `FORWARD_AUTH=nginx`) | yes, with real HAProxy 2.8 (20 attacks). Chunked uploads are refused (411): HAProxy can't cap a body it streams |
+| Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (20 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
+| Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (20 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
+| Kubernetes with Helm | `charts/fortress` | in CI only (helm can't run in this workspace): `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`), then the rendered chart through the same 20 ingress-nginx attacks |
 
-The configs also remove headers a client could use to fool your app, pass WebSockets, and show the
+Each one is also checked to fail closed: with Fortress stopped, nothing reaches your app. The configs also
+remove headers a client could use to fool your app, pass WebSockets, and show the
 "Checking your browser" page to new visitors. Your app receives `X-Fortress-Verified`, `X-Fortress-Crawler`
 (`none` for people) and, with `GATEWAY_SECRET`, `X-Fortress-Auth`.
 
@@ -395,7 +405,7 @@ and raw sockets. They cover:
 - ban evasion, request smuggling, slowloris, injection and header policy
 - overload, and proxy or Cloudflare address spoofing
 - gateway mode, WebSockets and bots
-- plug-in mode through real nginx, Caddy, Traefik and Envoy, an ingress-nginx emulation and Traefik-shaped requests
+- plug-in mode through real nginx, Caddy, Traefik, Envoy and HAProxy, gateway mode behind real Apache, an ingress-nginx emulation and Traefik-shaped requests
 - the drop-in middleware (ASGI, WSGI under gunicorn, Express)
 - metrics, alerts and the admin API
 

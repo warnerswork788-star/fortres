@@ -103,10 +103,10 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "3.13"}
-      - name: Real proxies (nginx, Caddy, Traefik)
+      - name: Real proxies (nginx, Caddy, HAProxy, Apache, Traefik)
         run: |
-          sudo apt-get update -q && sudo apt-get install -yq nginx caddy
-          sudo systemctl stop nginx caddy || true
+          sudo apt-get update -q && sudo apt-get install -yq nginx caddy haproxy apache2
+          sudo systemctl stop nginx caddy haproxy apache2 || true
           curl -fsSLo traefik.tgz https://github.com/traefik/traefik/releases/download/v3.6.2/traefik_v3.6.2_linux_amd64.tar.gz
           echo "edc04e863795d741bdba8d70fbc1fd721b16edace829f8f25b0e13a9a34cb134  traefik.tgz" | sha256sum -c
           sudo tar xzf traefik.tgz -C /usr/local/bin traefik && rm traefik.tgz
