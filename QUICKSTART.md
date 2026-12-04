@@ -30,7 +30,7 @@ Never put them in chat, email, tickets or a git repository. If one leaks, make a
 ## A. Docker, in front of any app (recommended)
 
 You need Docker with Docker Compose. You don't need to download or build the code: Fortress is published as a
-signed image (v18 runs on x86-64 servers; ARM servers are supported from the next release).
+signed image that runs on both x86-64 and ARM (arm64) servers.
 
 1. Download the ready-made setup into a new folder:
    ```bash
@@ -38,10 +38,10 @@ signed image (v18 runs on x86-64 servers; ARM servers are supported from the nex
    curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/warnerswork788-star/fortres/main/docker-compose.release.yml
    ```
    It runs the image pinned to its exact fingerprint, so it can never change underneath you:
-   `ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e`.
+   `ghcr.io/warnerswork788-star/fortres@sha256:e0ec838e9789ae472de123a696063aa140a89f4a55f747e97cf4a6b0da2cf777`.
 2. (Optional) check that the image was built by this repository's release workflow:
    ```bash
-   cosign verify ghcr.io/warnerswork788-star/fortres@sha256:50c9a176dcbfb078c103d692de3339e875bcded073a1b8c25db31fdb6e50f09e \
+   cosign verify ghcr.io/warnerswork788-star/fortres@sha256:e0ec838e9789ae472de123a696063aa140a89f4a55f747e97cf4a6b0da2cf777 \
      --certificate-identity-regexp '^https://github.com/warnerswork788-star/fortres/.github/workflows/release.yml@refs/tags/v' \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com
    ```
@@ -68,7 +68,7 @@ signed image (v18 runs on x86-64 servers; ARM servers are supported from the nex
 ## B. Without Docker (Linux or macOS, Python 3.11+)
 
 ```bash
-git clone --branch v18 https://github.com/warnerswork788-star/fortres && cd fortres
+git clone --branch v19 https://github.com/warnerswork788-star/fortres && cd fortres
 python3 -m venv .venv
 .venv/bin/pip install --require-hashes --no-deps -r requirements.lock
 
