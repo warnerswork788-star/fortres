@@ -189,9 +189,9 @@ jobs:
       - name: NetworkPolicy - other pods in the cluster can't reach Fortress
         run: |
           out=$(kubectl -n web run netpol-probe --rm -i --restart=Never --image fortres:ci --command -- \
-            python -c "import socket; socket.create_connection(('fortress.web.svc.cluster.local', 8000), 5); print('reached')" 2>&1) || true
+            python -c "import socket; socket.create_connection(('fortress.web.svc.cluster.local', 8000), 5); print('CONNECTED' + '-TO-FORTRESS')" 2>&1) || true
           echo "$out"
-          if echo "$out" | grep -q reached; then echo "a random pod reached Fortress"; exit 1; fi
+          if echo "$out" | grep -q CONNECTED-TO-FORTRESS; then   # built at run time: a traceback can't contain it echo "a random pod reached Fortress"; exit 1; fi
           echo "$out" | grep -qiE "timed out|timeout" || { echo "probe failed for another reason"; exit 1; }
       - name: Logs
         if: failure()
