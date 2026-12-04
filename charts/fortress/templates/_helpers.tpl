@@ -33,8 +33,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if lt (len .Values.secrets.serverSecret) 32 }}{{ fail "secrets.serverSecret is required: at least 32 random characters (or set secrets.existingSecret)" }}{{ end -}}
 {{- if and (eq .Values.fortress.store "redis") (not .Values.secrets.redisUrl) }}{{ fail "fortress.store=redis needs secrets.redisUrl" }}{{ end -}}
 {{- end -}}
+{{- if not (has .Values.ingress.controller (list "ingress-nginx" "traefik")) }}{{ fail "ingress.controller must be traefik or ingress-nginx" }}{{ end -}}
 {{- if .Values.ingress.enabled }}
 {{- if not .Values.ingress.host }}{{ fail "ingress.host is required" }}{{ end -}}
 {{- if not .Values.ingress.app.service }}{{ fail "ingress.app.service is required (your app's Service)" }}{{ end -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "fortress.className" -}}
+{{- .Values.ingress.className | default (ternary "traefik" "nginx" (eq .Values.ingress.controller "traefik")) -}}
+{{- end -}}
+
+{{- define "fortress.controllerNamespace" -}}
+{{- .Values.networkPolicy.ingressControllerNamespace | default (ternary "traefik" "ingress-nginx" (eq .Values.ingress.controller "traefik")) -}}
+{{- end -}}
+
+{{- define "fortress.forwardAuth" -}}
+{{- ternary "traefik" "nginx" (eq .Values.ingress.controller "traefik") -}}
 {{- end -}}

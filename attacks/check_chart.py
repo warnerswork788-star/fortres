@@ -1,8 +1,9 @@
 """Checks the Helm chart in charts/fortress with a real `helm` (run in CI): lint, the rendered manifest's hardening,
 refusal of unsafe values, and writes the rendered manifest for the ingress-nginx attack phase:
 
-    python attacks/check_chart.py rendered.yaml
+    python attacks/check_chart.py rendered.yaml [rendered-traefik.yaml]
     K8S_MANIFEST=rendered.yaml PHASES=k8s-ingress-nginx python attacks/run_attacks.py memory
+    K8S_TRAEFIK_MANIFEST=rendered-traefik.yaml PHASES=k8s-traefik python attacks/run_attacks.py memory
 """
 import os
 import subprocess
@@ -68,6 +69,41 @@ def main():
     np = kinds["NetworkPolicy"]["spec"]["ingress"][0]["from"]
     check(np[0]["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "ingress-nginx"},
           "NetworkPolicy: only the ingress controller reaches Fortress")
+    check(not [d for d in docs if d["kind"] == "Middleware"], "ingress-nginx: no Traefik objects")
+
+    # Traefik: the same protection through three Middlewares
+    ttext, tdocs = render(**{"ingress.controller": "traefik"})
+    tk = {d["kind"]: d for d in tdocs}
+    tenv = {e["name"]: e for e in tk["Deployment"]["spec"]["template"]["spec"]["containers"][0]["env"]}
+    check(tenv["FORWARD_AUTH"]["value"] == "traefik", "traefik: Fortress in traefik mode")
+    mws = {d["metadata"]["name"]: d["spec"] for d in tdocs if d["kind"] == "Middleware"}
+    check(set(mws) == {"fortress-limits", "fortress-clean", "fortress-auth"}, "traefik: three Middlewares")
+    fa = mws["fortress-auth"]["forwardAuth"]
+    check(fa["address"] == "http://fortress.web.svc.cluster.local:8000/.fortress/auth"
+          and fa["authResponseHeaders"] == ["X-Fortress-Verified", "X-Fortress-Crawler", "X-Fortress-Auth"],
+          "traefik: forwardAuth asks this release's Service and passes only Fortress's headers")
+    cleaned = mws["fortress-clean"]["headers"]["customRequestHeaders"]
+    check(all(cleaned.get(h) == "" for h in ("X-Fortress-Verified", "X-Fortress-Crawler", "X-Fortress-Auth",
+                                             "X-Forwarded-Uri", "X-Forwarded-Method", "X-Forwarded-Host")),
+          "traefik: client copies of trusted headers and of the request description removed")
+    check(mws["fortress-limits"]["buffering"]["maxRequestBodyBytes"] == 10485760, "traefik: upload limit")
+    tings = [d for d in tdocs if d["kind"] == "Ingress"]
+    tgated = [i for i in tings if "traefik.ingress.kubernetes.io/router.middlewares" in i["metadata"].get("annotations", {})]
+    check(len(tgated) == 1 and tgated[0]["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.middlewares"]
+          == "web-fortress-limits@kubernetescrd,web-fortress-clean@kubernetescrd,web-fortress-auth@kubernetescrd",
+          "traefik: protected Ingress runs limits, clean, auth in that order")
+    check(all(i["spec"]["ingressClassName"] == "traefik" for i in tings), "traefik: ingress class")
+    check(not any("nginx.ingress.kubernetes.io/auth-url" in i["metadata"].get("annotations", {}) for i in tings),
+          "traefik: no ingress-nginx annotations")
+    topen = [p for i in tings if i is not tgated[0] for r in i["spec"]["rules"] for p in r["http"]["paths"]]
+    check({p["path"] for p in topen} == {"/.fortress/" + x for x in ("page", "challenge", "verify", "csrf", "logout")}
+          and all(p["pathType"] == "Exact" for p in topen), "traefik: only the browser-check pages skip the decision")
+    check(tk["NetworkPolicy"]["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]
+          == {"kubernetes.io/metadata.name": "traefik"}, "traefik: NetworkPolicy lets only Traefik's namespace in")
+    if len(sys.argv) > 2:
+        open(sys.argv[2], "w").write(ttext)
+        print("rendered Traefik manifest written to", sys.argv[2])
+
     _, d2 = render(**{"image.digest": "sha256:" + "a" * 64})
     img = [d for d in d2 if d["kind"] == "Deployment"][0]["spec"]["template"]["spec"]["containers"][0]["image"]
     check(img == "fortres@sha256:" + "a" * 64, "image pinned by digest when given")
@@ -79,7 +115,8 @@ def main():
                      ({"fortress.store": "redis"}, "Redis without its URL"),
                      ({"fortress.store": "mongo"}, "unknown store"),
                      ({"fortress.allowedHosts": ""}, "no allowed hosts"),
-                     ({"ingress.app.service": ""}, "no app service")):
+                     ({"ingress.app.service": ""}, "no app service"),
+                     ({"ingress.controller": "haproxy"}, "unknown ingress controller")):
         p = helm("template", "fortress", values=dict(GOOD, **bad), ok=False)
         check(p.returncode != 0, "refused: " + why)
     if len(sys.argv) > 1:

@@ -121,14 +121,22 @@ jobs:
       - run: python attacks/run_attacks.py ${{ matrix.store }}
 
   kind:
-    # The Helm chart on a real Kubernetes cluster: kind, the last ingress-nginx release, Fortress's own image.
+    # The Helm chart on a real Kubernetes cluster: kind, each supported ingress controller, Fortress's own image.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        controller: [traefik, ingress-nginx]
     env:
       HELM_VERSION: v3.22.1
       KIND_VERSION: v0.33.0           # go install: checked against Go's checksum database
       INGRESS_NGINX: controller-v1.15.1
       INGRESS_NGINX_SHA256: 2a3ae008c8786431115502644e77ab398fdebfb721a5d1195ed3089cde3299df
+      TRAEFIK: v3.6.2                  # the image itself is pinned by digest in attacks/kind_traefik.yaml
+      TRAEFIK_CRD_SHA256: 132c57f044e82fdb157f9c83d25c798dabb75a76b63ea9f77b34902a642f87f8
+      TRAEFIK_RBAC_SHA256: 01e592c73d42c225351fe41b40162fc77ec5239773e7d7be81d40bba08f65f27
+      CONTROLLER: ${{ matrix.controller }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with: {persist-credentials: false}
@@ -147,7 +155,7 @@ jobs:
           printf '%s\n' 'FROM fortres:ci' 'COPY echo_upstream.py /app/echo_upstream.py' \
             'CMD ["python", "-c", "import uvicorn, echo_upstream; uvicorn.run(echo_upstream.app, host=\"0.0.0.0\", port=8080, log_level=\"warning\")"]' \
             | docker build -t echo:ci -f - attacks
-      - name: Cluster with ingress-nginx
+      - name: Cluster with ${{ matrix.controller }}
         run: |
           cat > kind.yaml <<'YAML'
           kind: Cluster
@@ -161,10 +169,23 @@ jobs:
           YAML
           kind create cluster --config kind.yaml --wait 120s
           kind load docker-image fortres:ci echo:ci
-          curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
-          echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
-          kubectl apply -f ingress.yaml
-          kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+          if [ "$CONTROLLER" = traefik ]; then
+            T=https://raw.githubusercontent.com/traefik/traefik/$TRAEFIK/docs/content/reference/dynamic-configuration
+            curl -fsSLo crd.yaml $T/kubernetes-crd-definition-v1.yml
+            curl -fsSLo rbac.yaml $T/kubernetes-crd-rbac.yml
+            echo "$TRAEFIK_CRD_SHA256  crd.yaml" | sha256sum -c
+            echo "$TRAEFIK_RBAC_SHA256  rbac.yaml" | sha256sum -c
+            kubectl apply -f crd.yaml
+            kubectl apply -f attacks/kind_traefik.yaml
+            # The upstream binding names the default namespace; the controller runs in its own.
+            sed 's/namespace: default/namespace: traefik/' rbac.yaml | kubectl apply -f -
+            kubectl -n traefik wait --for=condition=ready pod -l app=traefik --timeout=180s
+          else
+            curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
+            echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
+            kubectl apply -f ingress.yaml
+            kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+          fi
       - name: The app, a TLS certificate, and the chart
         run: |
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fortress.test \
@@ -176,7 +197,7 @@ jobs:
           kubectl -n web expose deployment echo --port 8080
           echo "GW_SECRET=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
           GW=$(grep GW_SECRET "$GITHUB_ENV" | tail -1 | cut -d= -f2)
-          helm install fortress charts/fortress --namespace web --wait --timeout 180s \
+          helm install fortress charts/fortress --namespace web --wait --timeout 180s --set ingress.controller=$CONTROLLER \
             --set image.repository=fortres --set image.tag=ci \
             --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$GW \
             --set fortress.allowedHosts=fortress.test --set fortress.trustedProxies=10.244.0.0/16 \
@@ -200,6 +221,7 @@ jobs:
           kubectl get pods -A -o wide
           kubectl -n web logs deployment/fortress --tail=200 || true
           kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
+          kubectl -n traefik logs -l app=traefik --tail=200 || true
 
   helm:
     runs-on: ubuntu-24.04
@@ -221,11 +243,19 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -yq nginx
           sudo systemctl stop nginx || true
+      - name: Install Traefik (the chart's Traefik objects run on a real Traefik)
+        run: |
+          curl -fsSLo traefik.tgz https://github.com/traefik/traefik/releases/download/v3.6.2/traefik_v3.6.2_linux_amd64.tar.gz
+          echo "edc04e863795d741bdba8d70fbc1fd721b16edace829f8f25b0e13a9a34cb134  traefik.tgz" | sha256sum -c
+          sudo tar xzf traefik.tgz -C /usr/local/bin traefik && rm traefik.tgz
       - run: pip install -r requirements-dev.txt
       - name: Lint, hardening checks, unsafe values refused
-        run: python attacks/check_chart.py "$RUNNER_TEMP/chart.yaml"
+        run: python attacks/check_chart.py "$RUNNER_TEMP/chart.yaml" "$RUNNER_TEMP/chart-traefik.yaml"
       - name: The rendered chart, attacked through ingress-nginx
         run: K8S_MANIFEST="$RUNNER_TEMP/chart.yaml" PHASES=k8s-ingress-nginx python attacks/run_attacks.py memory
+      - name: The rendered chart, attacked through Traefik
+        env: {TRAEFIK_BIN: /usr/local/bin/traefik}
+        run: K8S_TRAEFIK_MANIFEST="$RUNNER_TEMP/chart-traefik.yaml" PHASES=k8s-traefik python attacks/run_attacks.py memory
 
   docker:
     runs-on: ubuntu-24.04

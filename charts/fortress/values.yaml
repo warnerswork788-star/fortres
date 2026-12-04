@@ -34,7 +34,10 @@ fortress:
 
 ingress:
   enabled: true
-  className: nginx             # ingress-nginx (other controllers: see examples/ for Traefik and Caddy)
+  # Which controller asks Fortress: traefik (recommended) or ingress-nginx (retired upstream in March 2026:
+  # no more security fixes; supported here for existing clusters). Both are tested on a real cluster in CI.
+  controller: ingress-nginx
+  className: ""                # default: the controller's usual class (nginx / traefik)
   host: ""                     # required when enabled: your domain
   tls: []                      # e.g. [{secretName: example-com-tls, hosts: [example.com]}]
   annotations: {}              # added to the protected Ingress (e.g. cert-manager)
@@ -47,7 +50,7 @@ service:
 
 networkPolicy:
   enabled: true                # only the ingress controller (and Prometheus, if set) may talk to Fortress
-  ingressControllerNamespace: ingress-nginx
+  ingressControllerNamespace: ""   # where the controller runs; default: ingress-nginx / traefik
   prometheusNamespace: ""
 
 podDisruptionBudget:

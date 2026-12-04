@@ -153,7 +153,7 @@ If you already run nginx, Traefik, Caddy, Envoy (or Istio), HAProxy or a Kuberne
 | HAProxy 2.6+ (with Lua) | `examples/haproxy/` (`haproxy.cfg` + `fortress.lua`; Fortress runs with `FORWARD_AUTH=nginx`) | yes, with real HAProxy 2.8 (20 attacks). Chunked uploads are refused (411): HAProxy can't cap a body it streams |
 | Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (20 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
 | Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (20 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
-| Kubernetes with Helm | `charts/fortress` | in CI only (helm can't run in this workspace): `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`), then the rendered chart through the same 20 ingress-nginx attacks |
+| Kubernetes with Helm (Traefik or ingress-nginx) | `charts/fortress` | in CI: `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`); the rendered chart through the same 20 attacks on real Traefik and on the ingress-nginx emulation; then installed on a real kind cluster with each controller (attacks over HTTPS, NetworkPolicy probe) |
 
 Each one is also checked to fail closed: with Fortress stopped, nothing reaches your app. The configs also
 remove headers a client could use to fool your app, pass WebSockets, and show the
@@ -176,14 +176,21 @@ then attach it with an `AuthorizationPolicy` (`action: CUSTOM`). Only the plain 
 ### Helm
 
 ```bash
-helm install fortress charts/fortress --namespace web \
+helm install fortress charts/fortress --namespace web --set ingress.controller=traefik \
   --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$(openssl rand -hex 24) \
   --set fortress.allowedHosts=example.com --set ingress.host=example.com \
   --set ingress.app.service=your-app --set ingress.app.port=80
 ```
 
 The chart creates Fortress, its Secret and Service, and the two Ingresses: your app behind the check, and the
-check pages. It also adds a NetworkPolicy so only the ingress controller's namespace can reach Fortress. Pods run
+check pages. It also adds a NetworkPolicy so only the ingress controller's namespace can reach Fortress (`traefik` or
+`ingress-nginx`; change it with `networkPolicy.ingressControllerNamespace`).
+
+`ingress.controller` picks who asks Fortress: `traefik` (recommended) gets three Traefik Middlewares on your app's
+Ingress (upload limit, removal of forged headers, then Fortress's decision); `ingress-nginx` (the default, for
+existing clusters) gets the `auth-url` annotations. ingress-nginx was retired upstream in March 2026 and gets no
+more security fixes, so move to Traefik when you can. Traefik needs its CRDs installed (its own Helm chart does
+that). Pods run
 non-root, read-only, with no capabilities and no Kubernetes API token.
 
 The chart refuses unsafe settings: a missing or short secret, several copies without Redis, or no host. Set

@@ -2602,6 +2602,41 @@ def _build(kind, workdir):
     return _BUILT[kind]
 
 
+def _traefik_from_chart(manifest, fortress_port, app_port):
+    """What Traefik's Kubernetes providers make of the Helm chart's objects (ingress.controller=traefik), as a file-
+    provider configuration for a real Traefik: the chart's Middlewares as they are, each Ingress path as a router
+    (Prefix -> PathPrefix, Exact -> Path) with the middlewares its annotation names, in that order."""
+    import yaml
+    docs = [d for d in yaml.safe_load_all(open(manifest)) if d]
+    fortress_svc = next(d["metadata"]["name"] for d in docs if d["kind"] == "Service")
+    mws = {}
+    for d in docs:
+        if d["kind"] == "Middleware":
+            spec = json.loads(json.dumps(d["spec"]))
+            if "forwardAuth" in spec:
+                spec["forwardAuth"]["address"] = re.sub(r"^http://[^/]+", "http://127.0.0.1:%d" % fortress_port,
+                                                        spec["forwardAuth"]["address"])
+            mws[d["metadata"]["name"]] = spec
+    routers = {}
+    for d in docs:
+        if d["kind"] != "Ingress":
+            continue
+        ann = d["metadata"].get("annotations", {}).get("traefik.ingress.kubernetes.io/router.middlewares", "")
+        refs = [m.split("@")[0] for m in ann.split(",") if m]          # <namespace>-<name>@kubernetescrd
+        names = [next(n for n in mws if r.endswith("-" + n)) for r in refs]
+        for rule in d["spec"]["rules"]:
+            for i, path in enumerate(rule["http"]["paths"]):
+                match = ("PathPrefix(`%s`)" if path["pathType"] == "Prefix" else "Path(`%s`)") % path["path"]
+                svc = "fortress" if path["backend"]["service"]["name"] == fortress_svc else "app"
+                r = {"rule": "Host(`127.0.0.1`) && " + match, "service": svc}
+                if names:
+                    r["middlewares"] = names
+                routers["%s-%d" % (d["metadata"]["name"], i)] = r
+    return {"http": {"middlewares": mws, "routers": routers, "services": {
+        "fortress": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:%d" % fortress_port}]}},
+        "app": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:%d" % app_port}]}}}}}
+
+
 class Proxy:
     """nginx or Caddy loaded with the shipped example config (only addresses and ports substituted), or your app
     with the drop-in middleware from integrations/ (kind asgi, wsgi or express) relaying to the echo upstream."""
@@ -2613,12 +2648,18 @@ class Proxy:
             return self._envoy(fortress_port, app_port)
         if kind == "haproxy":
             return self._haproxy(fortress_port, app_port)
+        dyn = None
+        if kind == "ktraefik":                     # the Helm chart's Traefik objects (see _traefik_from_chart)
+            import yaml
+            dyn = yaml.safe_dump(_traefik_from_chart(os.environ["K8S_TRAEFIK_MANIFEST"], fortress_port, app_port))
+            kind = self.kind = "traefik"
         src = None if kind == "traefik" else open(os.path.join(ROOT, "examples", "nginx.conf" if kind == "nginx" else "Caddyfile")).read()
         src = src and src.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
             "127.0.0.1:3000", "127.0.0.1:%d" % app_port)
         if kind == "traefik":
             # the shipped dynamic config; static config = one entry point whose load balancer is the harness
-            dyn = open(os.path.join(ROOT, "examples", "traefik.yml")).read()
+            if dyn is None:
+                dyn = open(os.path.join(ROOT, "examples", "traefik.yml")).read()
             dyn = dyn.replace("127.0.0.1:8000", "127.0.0.1:%d" % fortress_port).replace(
                 "127.0.0.1:3000", "127.0.0.1:%d" % app_port).replace("example.com", "127.0.0.1")
             open(os.path.join(self.dir, "dynamic.yml"), "w").write(dyn)
@@ -2798,7 +2839,8 @@ class FAStack:
     """What the attacks see as S: the proxy's port; stop() stops proxy and Fortress."""
     def __init__(self, store, kind, app_port):
         global FS
-        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else kind, "GATEWAY_SECRET": GW_SECRET,
+        extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else
+                 "traefik" if kind == "ktraefik" else kind, "GATEWAY_SECRET": GW_SECRET,
                  "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"}
         if kind == "envoy":
             # The attacks play "a load balancer in front of Envoy" by sending X-Forwarded-For. Envoy appends the
@@ -3607,6 +3649,7 @@ def run(store):
                                           (store + "+caddy", False, FORWARD + FA_LAST, "caddy"),
                                           (store + "+k8s-ingress-nginx", False, FORWARD + FA_LAST, "ingress"),
                                           (store + "+traefik", False, FORWARD + FA_LAST, "traefik"),
+                                          (store + "+k8s-traefik", False, FORWARD + FA_LAST, "ktraefik"),
                                           (store + "+envoy", False, FORWARD + FA_LAST, "envoy"),
                                           (store + "+haproxy", False, FORWARD + FA_LAST, "haproxy"),
                                           (store + "+asgi", False, FORWARD + MIDDLEWARE_ATTACKS, "asgi"),
@@ -3628,7 +3671,7 @@ def run(store):
                                             "GATEWAY_SECRET": GW_SECRET})):
         if not attacks or (os.getenv("PHASES") and label.split("+")[-1] not in os.getenv("PHASES").split(",")):
             continue
-        if extra in ("nginx", "caddy", "ingress", "traefik", "envoy", "haproxy") + MIDDLEWARE:
+        if extra in ("nginx", "caddy", "ingress", "traefik", "ktraefik", "envoy", "haproxy") + MIDDLEWARE:
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
             if extra in NO_WEBSOCKETS:
@@ -3636,11 +3679,14 @@ def run(store):
             if extra in MIDDLEWARE and not middleware_available(extra):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
+            if extra == "ktraefik" and not os.getenv("K8S_TRAEFIK_MANIFEST"):
+                print("SKIP [%s] needs K8S_TRAEFIK_MANIFEST (the chart rendered by attacks/check_chart.py)" % label)
+                continue
             if extra == "envoy" and not envoy_available():
                 print("SKIP [%s] envoy image not available (docker pull %s)" % (label, ENVOY_IMAGE))
                 continue
             if extra not in MIDDLEWARE + ("envoy",) and not shutil.which(
-                    {"ingress": "nginx", "traefik": TRAEFIK_BIN}.get(extra, extra)):
+                    {"ingress": "nginx", "traefik": TRAEFIK_BIN, "ktraefik": TRAEFIK_BIN}.get(extra, extra)):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
             UP = UP or echo_upstream.start()

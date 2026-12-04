@@ -13,7 +13,7 @@ spec:
   ingress:
     - from:
         - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressControllerNamespace }}}
+            matchLabels: {kubernetes.io/metadata.name: {{ include "fortress.controllerNamespace" . }}}
         {{- with .Values.networkPolicy.prometheusNamespace }}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: {{ . }}}

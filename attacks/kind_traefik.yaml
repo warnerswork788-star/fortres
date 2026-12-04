@@ -1,0 +1,49 @@
+# Traefik as the kind cluster's ingress controller, for CI's `kind` job (controller: traefik). The CRDs and the
+# ClusterRole come from Traefik's own repository, at the same release, checked by sha256 in the workflow.
+apiVersion: v1
+kind: Namespace
+metadata: {name: traefik}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: traefik-ingress-controller, namespace: traefik}
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata: {name: traefik}
+spec: {controller: traefik.io/ingress-controller}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: traefik, namespace: traefik}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: traefik}}
+  template:
+    metadata: {labels: {app: traefik}}
+    spec:
+      serviceAccountName: traefik-ingress-controller
+      nodeSelector: {ingress-ready: "true"}
+      tolerations:
+        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532}
+      containers:
+        - name: traefik
+          image: traefik:v3.6.2@sha256:aaf0f6185419a50c74651448c1a5bf4606bd2d2ddb7b8749eed505d55bf8b8ea
+          args:
+            - --entryPoints.web.address=:8000
+            - --entryPoints.websecure.address=:8443
+            - --providers.kubernetesingress
+            - --providers.kubernetescrd
+            - --ping
+            - --log.level=INFO
+          ports:
+            - {containerPort: 8000, hostPort: 80}
+            - {containerPort: 8443, hostPort: 443}
+          readinessProbe:
+            httpGet: {path: /ping, port: 8080}
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}

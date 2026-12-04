@@ -33,7 +33,7 @@ spec:
           ports:
             - {name: http, containerPort: 8000}
           env:
-            - {name: FORWARD_AUTH, value: nginx}
+            - {name: FORWARD_AUTH, value: {{ include "fortress.forwardAuth" . }}}
             - {name: ALLOWED_HOSTS, value: {{ .Values.fortress.allowedHosts | quote }}}
             - {name: TRUSTED_PROXIES, value: {{ .Values.fortress.trustedProxies | quote }}}
             - {name: STORE, value: {{ .Values.fortress.store | quote }}}

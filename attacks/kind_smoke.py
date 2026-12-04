@@ -1,9 +1,11 @@
-"""Attacks against the Helm chart on a real Kubernetes cluster (kind + ingress-nginx), run by CI's `kind` job.
+"""Attacks against the Helm chart on a real Kubernetes cluster (kind + Traefik or ingress-nginx), run by CI's `kind`
+job.
 
     python attacks/kind_smoke.py https://fortress.test CA_FILE GATEWAY_SECRET
 
-The cluster runs: ingress-nginx (the last release), the chart from charts/fortress with Fortress's own image, and an
-echo app (attacks/echo_upstream.py) as "your app": every answer from it shows the headers it received.
+The cluster runs: the ingress controller (Traefik, or the last ingress-nginx release), the chart from charts/fortress
+with Fortress's own image, and an echo app (attacks/echo_upstream.py) as "your app": every answer from it shows the
+headers it received.
 Exit code 0 = every attack defended.
 """
 import hashlib

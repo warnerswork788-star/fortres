@@ -1,19 +1,72 @@
 {{- if .Values.ingress.enabled }}
 {{- $svc := include "fortress.fullname" . }}
 {{- $port := .Values.service.port }}
-# Your app, protected: ingress-nginx asks Fortress about every request.
+{{- $ns := .Release.Namespace }}
+{{- $traefik := eq .Values.ingress.controller "traefik" }}
+{{- $auth := printf "http://%s.%s.svc.cluster.local:%v/.fortress/auth" $svc $ns $port }}
+{{- if $traefik }}
+# Traefik: three Middlewares on the protected Ingress, in this order: upload limit, removal of client-sent copies of
+# the headers your app trusts (and of any request description), then Fortress's decision.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $svc }}-limits
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  buffering:
+    maxRequestBodyBytes: 10485760
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $svc }}-clean
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  headers:
+    customRequestHeaders:
+      X-Fortress-Verified: ""
+      X-Fortress-Crawler: ""
+      X-Fortress-Auth: ""
+      X-Forwarded-Uri: ""
+      X-Forwarded-Method: ""
+      X-Forwarded-Host: ""
+      X-Original-URL: ""
+      X-Original-URI: ""
+      X-Rewrite-URL: ""
+      X-HTTP-Method-Override: ""
+      X-Method-Override: ""
+      Forwarded: ""
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: {{ $svc }}-auth
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  forwardAuth:
+    address: {{ $auth | quote }}
+    # the visitor's address chain as Traefik's entry point accepted it (it drops chains from untrusted senders)
+    trustForwardHeader: true
+    authResponseHeaders: [X-Fortress-Verified, X-Fortress-Crawler, X-Fortress-Auth]
+---
+{{- end }}
+# Your app, protected: the ingress controller asks Fortress about every request.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ $svc }}-protected
   labels: {{- include "fortress.labels" . | nindent 4 }}
   annotations:
-    nginx.ingress.kubernetes.io/auth-url: {{ printf "http://%s.%s.svc.cluster.local:%v/.fortress/auth" $svc .Release.Namespace $port | quote }}
+    {{- if $traefik }}
+    traefik.ingress.kubernetes.io/router.middlewares: {{ printf "%s-%s-limits@kubernetescrd,%s-%s-clean@kubernetescrd,%s-%s-auth@kubernetescrd" $ns $svc $ns $svc $ns $svc | quote }}
+    {{- else }}
+    nginx.ingress.kubernetes.io/auth-url: {{ $auth | quote }}
     nginx.ingress.kubernetes.io/auth-response-headers: "X-Fortress-Verified,X-Fortress-Crawler,X-Fortress-Auth"
     nginx.ingress.kubernetes.io/auth-signin: "https://$host/.fortress/page?rd=$escaped_request_uri"
+    {{- end }}
     {{- with .Values.ingress.annotations }}{{ toYaml . | nindent 4 }}{{ end }}
 spec:
-  ingressClassName: {{ .Values.ingress.className }}
+  ingressClassName: {{ include "fortress.className" . }}
   {{- with .Values.ingress.tls }}
   tls: {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -25,7 +78,7 @@ spec:
             pathType: Prefix
             backend: {service: {name: {{ .Values.ingress.app.service }}, port: {number: {{ .Values.ingress.app.port }}}}}
 ---
-# The browser check, served by Fortress without the auth annotation. Only the exact pages a browser uses: the
+# The browser check, served by Fortress without the decision step. Only the exact pages a browser uses: the
 # decision endpoint (/.fortress/auth) stays under the protected Ingress above, where Fortress refuses it.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -33,7 +86,7 @@ metadata:
   name: {{ $svc }}-check
   labels: {{- include "fortress.labels" . | nindent 4 }}
 spec:
-  ingressClassName: {{ .Values.ingress.className }}
+  ingressClassName: {{ include "fortress.className" . }}
   {{- with .Values.ingress.tls }}
   tls: {{- toYaml . | nindent 4 }}
   {{- end }}
