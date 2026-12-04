@@ -201,7 +201,16 @@ jobs:
           # Istio's gateway is a NodePort Service; the other controllers bind the node's ports directly.
           if [ "$CONTROLLER" = istio ] || [ "$CONTROLLER" = envoy-gateway ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
           else sed -i 's/HTTP_PORT/80/; s/HTTPS_PORT/443/' kind.yaml; fi
-          kind create cluster --config kind.yaml --wait 120s
+          # kind needs the runner's ports 80 and 443. If something already holds one, name it in the log, then
+          # retry once after a pause (a runner has failed here with "address already in use").
+          busy() { sudo ss -Hltnp '( sport = :80 or sport = :443 )'; }
+          if [ -n "$(busy)" ]; then echo "::warning::ports 80/443 already in use:"; busy; fi
+          if ! kind create cluster --config kind.yaml --wait 120s; then
+            echo "kind failed; listening on 80/443:"; busy; docker ps -a
+            kind delete cluster || true
+            sleep 20
+            kind create cluster --config kind.yaml --wait 120s
+          fi
           kind load docker-image fortres:ci echo:ci
           if [ "$CONTROLLER" = istio ]; then
             for c in base istiod gateway; do
@@ -374,6 +383,54 @@ jobs:
       - name: The rendered chart with Gateway API routes, attacked through Traefik
         env: {TRAEFIK_BIN: /usr/local/bin/traefik}
         run: K8S_TRAEFIK_MANIFEST="$RUNNER_TEMP/chart-gateway.yaml" PHASES=k8s-traefik python attacks/run_attacks.py memory
+
+  packages:
+    # The drop-in middleware as a package for each language: built, installed into an empty project, and loaded.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Maven downloads, cached
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-pkg-${{ hashFiles('integrations/java/pom.xml') }}
+      - name: Python (pip install fortres-middleware)
+        run: |
+          pip install build==1.6.1
+          python -m build --outdir "$RUNNER_TEMP/py" integrations
+          python -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install "$RUNNER_TEMP"/py/*.whl
+          cd "$RUNNER_TEMP" && venv/bin/python -c "from fortress_middleware import FortressASGI, FortressWSGI"
+      - name: Node (npm install fortres-middleware)
+        run: |
+          (cd integrations && npm pack --pack-destination "$RUNNER_TEMP")
+          mkdir "$RUNNER_TEMP/node" && cd "$RUNNER_TEMP/node" && npm init -y >/dev/null
+          npm install "$RUNNER_TEMP"/fortres-middleware-*.tgz
+          node -e "const f = require('fortres-middleware'); if (typeof f !== 'function') process.exit(1)"
+      - name: Ruby (gem install fortres-middleware)
+        run: |
+          (cd integrations && gem build fortres-middleware.gemspec -o "$RUNNER_TEMP/fortres.gem")
+          gem install --local --no-document --install-dir "$RUNNER_TEMP/gems" "$RUNNER_TEMP/fortres.gem"
+          GEM_HOME="$RUNNER_TEMP/gems" GEM_PATH="$RUNNER_TEMP/gems" ruby -e "require 'fortress_rack'; FortressRack"
+      - name: PHP (composer require warnerswork788-star/fortres)
+        run: |
+          composer validate --strict composer.json
+          mkdir "$RUNNER_TEMP/php" && cd "$RUNNER_TEMP/php"
+          printf '{"repositories":[{"type":"path","url":"%s","options":{"symlink":false}}],"require":{"warnerswork788-star/fortres":"*@dev"}}' "$GITHUB_WORKSPACE" > composer.json
+          composer install --no-interaction
+          php -r 'require "vendor/autoload.php"; exit(function_exists("fortress_guard") ? 0 : 1);'
+      - name: Java (the jar, compiled for Java 17)
+        run: mvn -q -B -f integrations/java/pom.xml package
+      - name: Go (go get github.com/warnerswork788-star/fortres/integrations/go)
+        run: |
+          mkdir "$RUNNER_TEMP/go" && cd "$RUNNER_TEMP/go" && go mod init example.com/app
+          go mod edit -require=github.com/warnerswork788-star/fortres/integrations/go@v0.0.0 \
+                      -replace=github.com/warnerswork788-star/fortres/integrations/go="$GITHUB_WORKSPACE/integrations/go"
+          printf 'package main\nimport fortress "github.com/warnerswork788-star/fortres/integrations/go"\nfunc main() { _, _ = fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"}) }\n' > main.go
+          go build ./...
 
   docker:
     runs-on: ubuntu-24.04

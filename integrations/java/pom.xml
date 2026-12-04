@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The drop-in Servlet filter (Spring Boot 3, Jakarta EE 10, Jetty 12, Tomcat 10.1+) as a jar.
+     Until it is on Maven Central: mvn -f integrations/java/pom.xml install, then depend on it as below. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.warnerswork788-star</groupId>
+  <artifactId>fortres-middleware</artifactId>
+  <version>18.0.0</version>
+  <packaging>jar</packaging>
+  <name>fortres-middleware</name>
+  <description>Put Fortress in front of any Servlet app: every request is checked before your app sees it.</description>
+  <url>https://github.com/warnerswork788-star/fortres</url>
+  <licenses>
+    <license><name>Apache-2.0</name><url>https://www.apache.org/licenses/LICENSE-2.0.txt</url></license>
+  </licenses>
+  <developers><developer><name>Fortress contributors</name></developer></developers>
+  <scm>
+    <url>https://github.com/warnerswork788-star/fortres</url>
+    <connection>scm:git:https://github.com/warnerswork788-star/fortres.git</connection>
+  </scm>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency>                                   <!-- supplied by your server -->
+      <groupId>jakarta.servlet</groupId>
+      <artifactId>jakarta.servlet-api</artifactId>
+      <version>6.0.0</version>
+      <scope>provided</scope>
+    </dependency>
+  </dependencies>
+  <build>
+    <sourceDirectory>.</sourceDirectory>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.14.0</version>
+        <configuration><includes><include>FortressFilter.java</include></includes></configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

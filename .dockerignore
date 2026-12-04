@@ -2,4 +2,5 @@
 !fortress_app.py
 !fortress/
 !requirements.lock
+!LICENSE
 **/__pycache__

@@ -2,6 +2,6 @@ module mwgo
 
 go 1.21
 
-require fortress v0.0.0
+require github.com/warnerswork788-star/fortres/integrations/go v0.0.0
 
-replace fortress => ../../integrations/go
+replace github.com/warnerswork788-star/fortres/integrations/go => ../../integrations/go

@@ -1,0 +1,24 @@
+# The drop-in middleware for Python (FortressASGI / FortressWSGI) as a package. Standard library only.
+#   pip install fortres-middleware            (once published; until then:)
+#   pip install "git+https://github.com/warnerswork788-star/fortres#subdirectory=integrations"
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fortres-middleware"
+version = "18.0.0"
+description = "Put Fortress in front of any ASGI or WSGI app: every request is checked before your app sees it."
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = []
+keywords = ["security", "bot-protection", "asgi", "wsgi", "middleware", "waf"]
+classifiers = ["Topic :: Internet :: WWW/HTTP :: WSGI :: Middleware", "Topic :: Security",
+               "Framework :: AsyncIO", "Programming Language :: Python :: 3"]
+
+[project.urls]
+Homepage = "https://github.com/warnerswork788-star/fortres"
+Security = "https://github.com/warnerswork788-star/fortres/blob/main/SECURITY.md"
+
+[tool.setuptools]
+py-modules = ["fortress_middleware"]

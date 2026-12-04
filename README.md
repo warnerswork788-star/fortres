@@ -222,8 +222,20 @@ The chart refuses unsafe settings: a missing or short secret, several copies wit
 
 If your app is served straight by uvicorn, gunicorn, Node or a PaaS, with nothing in front to plug into, the
 `integrations/` folder has one-file middleware that does what nginx's `auth_request` does. None has dependencies
-beyond the language's standard library (PHP: the curl extension; Java: the Servlet API), so copy the file into your
-project.
+beyond the language's standard library (PHP: the curl extension; Java: the Servlet API). Copy the file into your
+project, or install it as a package:
+
+| Language | Install | Then |
+|---|---|---|
+| Python | `pip install "git+https://github.com/warnerswork788-star/fortres#subdirectory=integrations"` | `from fortress_middleware import FortressASGI` |
+| Node | copy `integrations/fortress.js` (or `npm pack` in `integrations/`) | `require('fortres-middleware')` |
+| Go | `go get github.com/warnerswork788-star/fortres/integrations/go@main` | `import fortress "github.com/warnerswork788-star/fortres/integrations/go"` |
+| PHP | `composer require warnerswork788-star/fortres` (add this repository as a `vcs` repository) | `fortress_guard([...]);` |
+| Ruby | `gem 'fortres-middleware', git: 'https://github.com/warnerswork788-star/fortres', glob: 'integrations/*.gemspec'` | `require 'fortress_rack'` |
+| Java | `mvn -f integrations/java/pom.xml install` | `io.github.warnerswork788-star:fortres-middleware` |
+
+Every package is built, installed into an empty project and loaded in CI (`packages` job). They are not on
+PyPI, npm, Packagist, RubyGems or Maven Central yet; once they are, the usual one-word install works.
 
 Run Fortress next to your app; it never needs a public port:
 
@@ -248,7 +260,10 @@ server.on('upgrade', (req, socket, head) => guard.upgrade(req, socket, () => wss
 ```
 
 ```go
-guard, err := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})   // integrations/go/fortress.go
+// go get github.com/warnerswork788-star/fortres/integrations/go@main
+import fortress "github.com/warnerswork788-star/fortres/integrations/go"
+
+guard, err := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})
 http.ListenAndServe(":3000", guard(router))      // net/http, Gin, Echo, chi: wrap the outermost handler
 ```
 
@@ -325,19 +340,23 @@ scrape_configs:
 
 ```bash
 docker build -t fortres .
-docker run -d -p 8000:8000 \
+docker run -d -p 127.0.0.1:8000:8000 \
   -e SERVER_SECRET=<32+ random chars> -e ALLOWED_HOSTS=example.com \
   -e UPSTREAM_URL=http://your-app:3000 -v fortress-data:/data fortres
 ```
 
 The image runs as an unprivileged user and keeps its state in `/data`. Put HTTPS in front of it (your load
-balancer, Caddy, nginx or Cloudflare) and set `TRUSTED_PROXIES` to that proxy's address range.
-`docker-compose.example.yml` shows Fortress in front of an app that has no public port.
+balancer, Caddy, nginx or Cloudflare) and set `TRUSTED_PROXIES` to that proxy's address range. `127.0.0.1:` keeps
+port 8000 on this machine (Docker's published ports get past firewalls such as `ufw`); if your HTTPS proxy runs
+elsewhere, publish `8000:8000` and allow only that proxy in your cloud firewall.
+`docker-compose.example.yml` shows Fortress in front of an app that has no public port, with Fortress's own
+port reachable only from the machine it runs on (for an HTTPS proxy there) and `GATEWAY_SECRET` required.
 Without `UPSTREAM_URL` the container runs the built-in example app.
 
 ## Deploy on Render
 
-This repository includes a `render.yaml` Blueprint.
+This repository includes a `render.yaml` Blueprint. As shipped it runs the built-in example app; set
+`UPSTREAM_URL` to protect your own. It installs from `requirements.lock` with hash checking, like the Docker image.
 
 1. On render.com: **New** → **Blueprint** → pick this repository → **Apply**.
 2. Render generates `SERVER_SECRET` and sets up the proxy settings for you. When it asks for
@@ -346,8 +365,10 @@ This repository includes a `render.yaml` Blueprint.
 3. Open the address Render shows. "Verifying browser…" should change to "Verified."
 
 Notes: the free plan sleeps when idle (first visit takes ~30–60 s) and its disk is temporary, so saved
-notes are lost on restart or redeploy. For permanent notes, use a paid plan with a persistent disk and
-set `FORTRESS_DATA_DIR` to its mount path. Every push to `main` redeploys automatically.
+notes are lost on restart or redeploy. Bans and limits are lost too, so a banned attacker starts over after
+each sleep. For lasting bans, add a Render Key Value instance and set `STORE=redis` and `REDIS_URL`; for permanent
+notes, use a paid plan with a persistent disk and set `FORTRESS_DATA_DIR` to its mount path. Every push to
+`main` redeploys automatically.
 
 After a deploy, open **Logs** and look for the line `client-ip check: ... chosen=visitor`. That confirms each
 visitor gets their own bans and limits. If it says `chosen=cloudflare-edge`, tell whoever maintains this app.
@@ -490,3 +511,12 @@ accepting `//` and `..`), it found the bypass within seconds.
 
 Defense in depth, not a guarantee. For a system that matters, also get a professional
 penetration test.
+
+## Security reports
+
+Found a way past Fortress? Please report it privately, not in a public issue: see [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache License 2.0: see [LICENSE](LICENSE). You may use, change and build Fortress into your own systems,
+including commercial ones; keep the license and its notices with any copy you pass on.

@@ -1,5 +1,5 @@
 // Package fortress puts Fortress in front of any net/http handler (Gin, Echo, chi, plain http.ServeMux...).
-// Standard library only: copy this file, or use the module in integrations/go.
+// Standard library only: copy this file, or: go get github.com/warnerswork788-star/fortres/integrations/go@main
 //
 //	guard, err := fortress.New(fortress.Options{URL: "http://127.0.0.1:8000"})
 //	if err != nil { log.Fatal(err) }
