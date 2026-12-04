@@ -31,9 +31,16 @@ v18: more places to plug in, and more proof.
      headers could be judged on one copy while the app read the other. Fortress now refuses repeated
      decision headers (config.NO_DUPLICATES).
   5. Coverage measured in CI (unit tests plus the attack suite); mutation testing (tools/mutate.py, weekly in CI):
-     229 deliberately broken security decisions, all caught by the tests.
+     232 deliberately broken security decisions, all caught by the tests.
   6. The Helm chart on a real Kubernetes cluster in CI (kind, the last ingress-nginx release, TLS): attacks through
      the cluster and the NetworkPolicy checked from another pod.
+  7. ingress-nginx is retired upstream, so the chart also targets Traefik (Ingress or Gateway API), Envoy Gateway
+     (Gateway API, SecurityPolicy ext_auth) and Istio (CUSTOM AuthorizationPolicy). Each is attacked on kind in CI.
+  8. Found by MW06 (a fake Fortress sending damaged answers to every middleware): the WSGI middleware let a request
+     through when Fortress's answer was cut off or declared more than 2 MiB. It now answers 503, like the others.
+  9. The Redis store keeps one client per event loop; unit tests and coverage also run against Redis. New tests pin
+     what FAIL_OPEN may skip (counters, bans) and what it never may (Host, honeypots, sessions, CSRF), and that
+     bans and block lists written by another replica, or kept through a store outage, are enforced.
 
 v17: operations, integration and assurance.
   1. Monitoring: Prometheus metrics (METRICS_TOKEN), Slack-compatible alerts for bans, attacks, store and app
