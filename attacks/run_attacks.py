@@ -2818,8 +2818,9 @@ def _():
     c = client()
     gw_login(c)
     codes = [code(c.get("/page/%d" % i, headers=NAV)) for i in range(60)]
-    expect(any(x in (403, 429) for x in codes), "60 page loads in seconds not paced: %s"
-           % sorted(collections.Counter(codes).items()))
+    seen = sorted(collections.Counter(codes).items())
+    expect(any(x in (403, 429) for x in codes), "60 page loads in seconds not paced: %s" % seen)
+    expect(not any(x >= 500 for x in codes), "pacing answered with a server error: %s" % seen)
 
 @fa_attack("FA16 banned visitor still gets the check page (appeal), with a harder challenge")
 def _():

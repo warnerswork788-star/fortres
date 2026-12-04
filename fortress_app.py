@@ -38,7 +38,10 @@ v17: operations, integration and assurance.
   7. Coverage-guided fuzzing of whole requests (fuzz/, atheris): no crash, no 500, no header injection, and no
      request without a session ever allowed outside an open path.
   8. The code is split into the fortress/ package; this file stays the entry point and re-exports every name.
-  9. CI on every push: unit tests, bandit, pip-audit, the attack suite through real nginx, Caddy and Traefik and
+  9. Found by the new middleware tests: in plug-in mode, page pacing crashed (500) instead of answering 429,
+     because the retry time was passed as headers. Requests were still refused; nginx hid it by turning every
+     refusal into 403. FA15 now fails on any server error.
+ 10. CI on every push: unit tests, bandit, pip-audit, the attack suite through real nginx, Caddy and Traefik and
      the three middlewares on memory/SQLite/Redis, the Helm chart, fuzzing and the Docker image.
 
 Fixed in v16 by testing what v15 had left untested (Kubernetes, Traefik, Redis with several copies, real DNS):

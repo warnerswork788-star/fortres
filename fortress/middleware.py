@@ -324,7 +324,7 @@ class Fortress:
             body = GATE_PAGE.replace("__N__", scope["state"]["nonce"])
             return await HTMLResponse(body, status_code=401)(scope, None, send)
         if verdict:
-            return await answer(*verdict)
+            return await answer(verdict[0], verdict[1], retry=verdict[2] if len(verdict) > 2 else None)
         out = {"X-Fortress-Verified": "1" if ctx.get("sid") else "allowlist" if ctx.get("allowlisted") else "0"}
         out["X-Fortress-Crawler"] = ctx.get("crawler") or "none"   # always set: no gap for the proxy to fill
         if GATEWAY_SECRET:
