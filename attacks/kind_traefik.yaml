@@ -1,5 +1,5 @@
-# Traefik as the kind cluster's ingress controller, for CI's `kind` job (controller: traefik). The CRDs and the
-# ClusterRole come from Traefik's own repository, at the same release, checked by sha256 in the workflow, which
+# Traefik as the kind cluster's ingress controller, for CI's `kind` job (controller: traefik and traefik-gateway:
+# Ingress, Gateway API and Middleware providers). The CRDs and the ClusterRoles come from Traefik's own repository, at the same release, checked by sha256 in the workflow, which
 # also creates the namespace.
 apiVersion: v1
 kind: ServiceAccount
@@ -32,6 +32,7 @@ spec:
             - --entryPoints.websecure.address=:8443
             - --providers.kubernetesingress
             - --providers.kubernetescrd
+            - --providers.kubernetesgateway
             - --ping
             - --api.insecure              # the raw configuration on :8080 (not exposed), dumped by CI when a run fails
             - --log.level=INFO

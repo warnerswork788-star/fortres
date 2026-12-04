@@ -1,9 +1,10 @@
 """Checks the Helm chart in charts/fortress with a real `helm` (run in CI): lint, the rendered manifest's hardening,
 refusal of unsafe values, and writes the rendered manifest for the ingress-nginx attack phase:
 
-    python attacks/check_chart.py rendered.yaml [rendered-traefik.yaml]
+    python attacks/check_chart.py rendered.yaml [rendered-traefik.yaml [rendered-gateway.yaml]]
     K8S_MANIFEST=rendered.yaml PHASES=k8s-ingress-nginx python attacks/run_attacks.py memory
     K8S_TRAEFIK_MANIFEST=rendered-traefik.yaml PHASES=k8s-traefik python attacks/run_attacks.py memory
+    K8S_TRAEFIK_MANIFEST=rendered-gateway.yaml PHASES=k8s-traefik python attacks/run_attacks.py memory
 """
 import os
 import subprocess
@@ -112,6 +113,36 @@ def main():
         open(sys.argv[2], "w").write(ttext)
         print("rendered Traefik manifest written to", sys.argv[2])
 
+    # Gateway API: HTTPRoutes on the user's Gateway instead of Ingresses, same Middlewares in the same order.
+    gw = {"ingress.controller": "traefik", "ingress.api": "gateway", "ingress.gateway.parentRefs[0].name": "web",
+          "ingress.gateway.parentRefs[0].namespace": "gateways", "ingress.gateway.parentRefs[0].sectionName": "https"}
+    gtext, gdocs = render(**gw)
+    check(not [d for d in gdocs if d["kind"] == "Ingress"], "gateway: no Ingresses")
+    check({d["metadata"]["name"] for d in gdocs if d["kind"] == "Middleware"}
+          == {"fortress-limits", "fortress-clean", "fortress-auth"}, "gateway: the same three Middlewares")
+    routes = {d["metadata"]["name"]: d["spec"] for d in gdocs if d["kind"] == "HTTPRoute"}
+    check(set(routes) == {"fortress-protected", "fortress-check"}, "gateway: protected and check routes")
+    check(all(r["parentRefs"] == [{"name": "web", "namespace": "gateways", "sectionName": "https"}]
+              and r["hostnames"] == ["example.com"] for r in routes.values()), "gateway: attached to the given Gateway, host only")
+    prot = routes["fortress-protected"]["rules"]
+    check(len(prot) == 1 and prot[0]["matches"] == [{"path": {"type": "PathPrefix", "value": "/"}}]
+          and [(f["type"], f["extensionRef"]) for f in prot[0]["filters"]]
+          == [("ExtensionRef", {"group": "traefik.io", "kind": "Middleware", "name": "fortress-" + x})
+              for x in ("limits", "clean", "auth")]
+          and prot[0]["backendRefs"] == [{"name": "your-app", "port": 80}],
+          "gateway: everything runs limits, clean, auth in that order before the app")
+    chk = routes["fortress-check"]["rules"]
+    check(len(chk) == 1 and "filters" not in chk[0]
+          and chk[0]["matches"] == [{"path": {"type": "Exact", "value": "/.fortress/" + x}}
+                                    for x in ("page", "challenge", "verify", "csrf", "logout")]
+          and chk[0]["backendRefs"] == [{"name": "fortress", "port": 8000}],
+          "gateway: only the exact browser-check pages skip the decision")
+    gdep = [d for d in gdocs if d["kind"] == "Deployment"][0]["spec"]["template"]["spec"]["containers"][0]
+    check({e["name"]: e.get("value") for e in gdep["env"]}["FORWARD_AUTH"] == "traefik", "gateway: Fortress in traefik mode")
+    if len(sys.argv) > 3:
+        open(sys.argv[3], "w").write(gtext)
+        print("rendered Gateway API manifest written to", sys.argv[3])
+
     _, d2 = render(**{"image.digest": "sha256:" + "a" * 64})
     img = [d for d in d2 if d["kind"] == "Deployment"][0]["spec"]["template"]["spec"]["containers"][0]["image"]
     check(img == "fortres@sha256:" + "a" * 64, "image pinned by digest when given")
@@ -124,7 +155,12 @@ def main():
                      ({"fortress.store": "mongo"}, "unknown store"),
                      ({"fortress.allowedHosts": ""}, "no allowed hosts"),
                      ({"ingress.app.service": ""}, "no app service"),
-                     ({"ingress.controller": "haproxy"}, "unknown ingress controller")):
+                     ({"ingress.controller": "haproxy"}, "unknown ingress controller"),
+                     ({"ingress.api": "gateway", "ingress.gateway.parentRefs[0].name": "web"},
+                      "Gateway API without Traefik's Middlewares"),
+                     ({"ingress.api": "gateway", "ingress.controller": "traefik"}, "Gateway API without a Gateway"),
+                     (dict(gw, **{"ingress.tls[0].secretName": "x"}), "ingress.tls with Gateway API (TLS is the Gateway's)"),
+                     ({"ingress.api": "httproute"}, "unknown route API")):
         p = helm("template", "fortress", values=dict(GOOD, **bad), ok=False)
         check(p.returncode != 0, "refused: " + why)
     if len(sys.argv) > 1:

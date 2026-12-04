@@ -1,6 +1,6 @@
 Fortress is running in plug-in mode ({{ .Values.replicaCount }} cop{{ if gt (int .Values.replicaCount) 1 }}ies{{ else }}y{{ end }}, store: {{ .Values.fortress.store }}).
 {{- if .Values.ingress.enabled }}
-https://{{ .Values.ingress.host }}/ now reaches {{ .Values.ingress.app.service }} only after Fortress allows it.
+https://{{ .Values.ingress.host }}/{{ if eq .Values.ingress.api "gateway" }} (through your Gateway){{ end }} now reaches {{ .Values.ingress.app.service }} only after Fortress allows it.
 {{- end }}
 Your app sees X-Fortress-Verified (1 = passed the browser check) and, if you set a gateway secret,
 X-Fortress-Auth: refuse requests that don't carry it, so nothing can reach the app around Fortress.

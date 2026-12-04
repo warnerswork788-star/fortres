@@ -153,7 +153,7 @@ If you already run nginx, Traefik, Caddy, Envoy (or Istio), HAProxy or a Kuberne
 | HAProxy 2.6+ (with Lua) | `examples/haproxy/` (`haproxy.cfg` + `fortress.lua`; Fortress runs with `FORWARD_AUTH=nginx`) | yes, with real HAProxy 2.8 (20 attacks). Chunked uploads are refused (411): HAProxy can't cap a body it streams |
 | Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (20 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
 | Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (20 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
-| Kubernetes with Helm (Traefik or ingress-nginx) | `charts/fortress` | in CI: `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`); the rendered chart through the same 20 attacks on real Traefik and on the ingress-nginx emulation; then installed on a real kind cluster with each controller (attacks over HTTPS, NetworkPolicy probe) |
+| Kubernetes with Helm (Traefik with Ingress or Gateway API, or ingress-nginx) | `charts/fortress` | in CI: `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`); each rendered chart through the same 20 attacks on real Traefik and on the ingress-nginx emulation; then installed on a real kind cluster with each of the three (attacks over HTTPS, NetworkPolicy probe) |
 
 Each one is also checked to fail closed: with Fortress stopped, nothing reaches your app. The configs also
 remove headers a client could use to fool your app, pass WebSockets, and show the
@@ -191,7 +191,18 @@ Ingress (upload limit, removal of forged headers, then Fortress's decision); `in
 existing clusters) gets the `auth-url` annotations. ingress-nginx was retired upstream in March 2026 and gets no
 more security fixes, so move to Traefik when you can. Traefik needs its CRDs installed (its own Helm chart does
 that). With `ingress.tls` set, the chart marks both Ingresses `router.tls` so Traefik serves them over HTTPS
-(Traefik takes the certificate from `tls:` but wouldn't otherwise route HTTPS to them). Pods run
+(Traefik takes the certificate from `tls:` but wouldn't otherwise route HTTPS to them).
+
+With the Gateway API instead of Ingress (`ingress.api=gateway`, needs `ingress.controller=traefik` and
+Traefik's Gateway provider), the chart renders two HTTPRoutes attached to your Gateway: everything for
+`ingress.host` runs the same three Middlewares before your app, and only the exact check pages go straight to
+Fortress. TLS is your Gateway listener's:
+
+```bash
+helm install fortress charts/fortress --namespace web --set ingress.controller=traefik --set ingress.api=gateway \
+  --set 'ingress.gateway.parentRefs[0].name=my-gateway' --set 'ingress.gateway.parentRefs[0].sectionName=https' \
+  ...   # secrets, hosts and app as above
+``` Pods run
 non-root, read-only, with no capabilities and no Kubernetes API token.
 
 The chart refuses unsafe settings: a missing or short secret, several copies without Redis, or no host. Set

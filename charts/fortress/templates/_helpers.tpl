@@ -34,6 +34,12 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (eq .Values.fortress.store "redis") (not .Values.secrets.redisUrl) }}{{ fail "fortress.store=redis needs secrets.redisUrl" }}{{ end -}}
 {{- end -}}
 {{- if not (has .Values.ingress.controller (list "ingress-nginx" "traefik")) }}{{ fail "ingress.controller must be traefik or ingress-nginx" }}{{ end -}}
+{{- if not (has .Values.ingress.api (list "ingress" "gateway")) }}{{ fail "ingress.api must be ingress or gateway" }}{{ end -}}
+{{- if eq .Values.ingress.api "gateway" }}
+{{- if ne .Values.ingress.controller "traefik" }}{{ fail "ingress.api=gateway needs ingress.controller=traefik (the routes use Traefik Middlewares)" }}{{ end -}}
+{{- if and .Values.ingress.enabled (not .Values.ingress.gateway.parentRefs) }}{{ fail "ingress.api=gateway needs ingress.gateway.parentRefs (your Gateway)" }}{{ end -}}
+{{- if .Values.ingress.tls }}{{ fail "ingress.tls does not apply with ingress.api=gateway: TLS is configured on your Gateway's listener" }}{{ end -}}
+{{- end -}}
 {{- if .Values.ingress.enabled }}
 {{- if not .Values.ingress.host }}{{ fail "ingress.host is required" }}{{ end -}}
 {{- if not .Values.ingress.app.service }}{{ fail "ingress.app.service is required (your app's Service)" }}{{ end -}}

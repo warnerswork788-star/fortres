@@ -52,6 +52,42 @@ spec:
     authResponseHeaders: [X-Fortress-Verified, X-Fortress-Crawler, X-Fortress-Auth]
 ---
 {{- end }}
+{{- if eq .Values.ingress.api "gateway" }}
+# Your app, protected (Gateway API): every request runs the three Middlewares above, in order, before your app.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $svc }}-protected
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  parentRefs: {{- toYaml .Values.ingress.gateway.parentRefs | nindent 4 }}
+  hostnames: [{{ .Values.ingress.host | quote }}]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /}}]
+      filters:
+        {{- range list "limits" "clean" "auth" }}
+        - type: ExtensionRef
+          extensionRef: {group: traefik.io, kind: Middleware, name: {{ printf "%s-%s" $svc . }}}
+        {{- end }}
+      backendRefs: [{name: {{ .Values.ingress.app.service }}, port: {{ .Values.ingress.app.port }}}]
+---
+# The browser check, served by Fortress without the decision step: only the exact pages a browser uses (Exact
+# matches take precedence over the PathPrefix above). /.fortress/auth stays behind the protected route.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $svc }}-check
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  parentRefs: {{- toYaml .Values.ingress.gateway.parentRefs | nindent 4 }}
+  hostnames: [{{ .Values.ingress.host | quote }}]
+  rules:
+    - matches:
+        {{- range list "page" "challenge" "verify" "csrf" "logout" }}
+        - {path: {type: Exact, value: /.fortress/{{ . }}}}
+        {{- end }}
+      backendRefs: [{name: {{ $svc }}, port: {{ $port }}}]
+{{- else }}
 # Your app, protected: the ingress controller asks Fortress about every request.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -108,4 +144,5 @@ spec:
             pathType: Exact
             backend: {service: {name: {{ $svc }}, port: {number: {{ $port }}}}}
           {{- end }}
+{{- end }}
 {{- end }}

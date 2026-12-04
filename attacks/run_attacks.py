@@ -2638,6 +2638,20 @@ def _traefik_from_chart(manifest, fortress_port, app_port):
                 if names:
                     r["middlewares"] = names
                 routers["%s-%d" % (d["metadata"]["name"], i)] = r
+    for d in docs:                     # Gateway API: each HTTPRoute match as a router, ExtensionRef filters in order
+        if d["kind"] != "HTTPRoute":
+            continue
+        for ri, rule in enumerate(d["spec"]["rules"]):
+            names = [f["extensionRef"]["name"] for f in rule.get("filters", []) if f["type"] == "ExtensionRef"]
+            if any(f["type"] != "ExtensionRef" for f in rule.get("filters", [])):
+                raise ValueError("unexpected HTTPRoute filter: %r" % rule["filters"])
+            backend = rule["backendRefs"][0]["name"]
+            for mi, m in enumerate(rule["matches"]):
+                match = ("PathPrefix(`%s`)" if m["path"]["type"] == "PathPrefix" else "Path(`%s`)") % m["path"]["value"]
+                r = {"rule": "Host(`127.0.0.1`) && " + match, "service": "fortress" if backend == fortress_svc else "app"}
+                if names:
+                    r["middlewares"] = names
+                routers["%s-%d-%d" % (d["metadata"]["name"], ri, mi)] = r
     return {"http": {"middlewares": mws, "routers": routers, "services": {
         "fortress": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:%d" % fortress_port}]}},
         "app": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:%d" % app_port}]}}}}}
