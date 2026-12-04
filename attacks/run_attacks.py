@@ -3622,8 +3622,27 @@ def _():
     expect("admin from 10.1.2.3" in S.logtext(), "admin changes are not in the log")
 
 
+def _dead_processes():
+    """The stack's processes that have exited, with their exit code and the end of their log: a fixture that dies
+    mid-phase shows up as connection errors in every later attack, so say why once."""
+    out = []
+    proxy = getattr(S, "proxy", None)
+    for what, proc, log in (("fixture/proxy", getattr(proxy, "p", None), getattr(proxy, "log", None)),
+                            ("fortress", getattr(FS, "p", None) if FS is not None else None,
+                             getattr(FS, "log", None) if FS is not None else None)):
+        if proc is not None and proc.poll() is not None:
+            tail = ""
+            try:
+                tail = open(log.name, errors="replace").read()[-2000:] if log is not None else ""
+            except OSError:
+                pass
+            out.append("%s exited with code %s; its log ends:\n%s" % (what, proc.returncode, tail))
+    return out
+
+
 def _run_list(label, attacks):
     results = []
+    told = False
     try:
         for name, fn in attacks:
             t0 = time.time()
@@ -3632,6 +3651,10 @@ def _run_list(label, attacks):
                 results.append((label, name, True, ""))
             except Exception as e:                       # noqa: BLE001
                 results.append((label, name, False, "%s: %s" % (type(e).__name__, e)))
+                if not told:
+                    for d in _dead_processes():
+                        told = True
+                        print("DIAG [%s] %s" % (label, d), flush=True)
             print("%s [%s] %s (%.1fs)%s" % ("PASS" if results[-1][2] else "FAIL", label, name,
                                             time.time() - t0, "" if results[-1][2] else "  <-- " + results[-1][3]),
                   flush=True)

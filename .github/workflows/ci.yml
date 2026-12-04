@@ -204,6 +204,11 @@ jobs:
             --set ingress.host=fortress.test --set ingress.app.service=echo --set ingress.app.port=8080 \
             --set 'ingress.tls[0].secretName=fortress-test-tls' --set 'ingress.tls[0].hosts[0]=fortress.test'
           kubectl -n web wait --for=condition=available deployment/echo --timeout=120s
+          # Ready pods aren't yet routes: the controller picks up endpoints and Middlewares a few seconds later.
+          for i in $(seq 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' --cacert tls.crt https://fortress.test/.fortress/challenge)" = 200 ] && break
+            sleep 2
+          done
       - run: pip install -r requirements-dev.txt
       - name: Attacks through the cluster
         run: python attacks/kind_smoke.py https://fortress.test tls.crt "$GW_SECRET"
