@@ -344,6 +344,18 @@ After changing `requirements.txt`, regenerate the lock:
 `pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o requirements.lock requirements.txt`
 (the comment header is kept by hand).
 
+## Code layout
+
+`fortress_app.py` is the entry point (`uvicorn fortress_app:app`) and holds the full changelog. The code is in
+`fortress/`, one module per concern:
+
+- `config` (settings, checked at startup), `observability` (metrics, alerts), `stores` (memory, SQLite, Redis)
+- `acl` (block and allow lists), `helpers` (client address, sessions, strikes and bans), `crawlers` (search engines)
+- `gateway` (forwarding to your app), `admin_api`, `middleware` (the gate), `protocol` (slowloris guard), `routes`
+
+`integrations/` is the drop-in middleware, `charts/` the Helm chart, `examples/` the proxy configs, `attacks/` the
+attack suite and benchmark, `fuzz/` the coverage-guided fuzzer and `tools/` the admin CLI.
+
 ## Tests
 
 ```bash
@@ -357,7 +369,7 @@ TEST_STORE=sqlite pytest -q     # sqlite store
 ```bash
 pip install -r requirements-dev.txt bandit pip-audit
 HYPOTHESIS_PROFILE=deep pytest -q tests/test_fuzz.py   # 20,000 random inputs per parser
-bandit -r fortress_app.py                             # static security analysis
+bandit -r fortress_app.py fortress/                   # static security analysis
 pip-audit -r requirements.txt                         # known vulnerabilities in dependencies
 ```
 

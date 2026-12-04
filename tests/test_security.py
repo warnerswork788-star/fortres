@@ -30,6 +30,14 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import fortress_app as F  # noqa: E402
 
+
+def patch(monkeypatch, name, value):
+    """Replace a name wherever Fortress's modules use it (the code lives in the fortress/ package; fortress_app
+    only re-exports it)."""
+    for m in (F,) + F.MODULES:
+        if hasattr(m, name):
+            monkeypatch.setattr(m, name, value)
+
 _ip = [0]
 
 
@@ -318,10 +326,10 @@ def _fake_dns(monkeypatch, ptr, fwd):
         if addr not in ptr:
             raise OSError("no ptr")
         return ptr[addr]
-    monkeypatch.setattr(F, "_resolve_ptr", p)
-    monkeypatch.setattr(F, "_resolve_fwd", lambda name: set(fwd.get(name, ())))
-    monkeypatch.setattr(F, "_crawl_cache", {})
-    monkeypatch.setattr(F, "_crawl_budget", [0, 0])
+    patch(monkeypatch, "_resolve_ptr", p)
+    patch(monkeypatch, "_resolve_fwd", lambda name: set(fwd.get(name, ())))
+    patch(monkeypatch, "_crawl_cache", {})
+    patch(monkeypatch, "_crawl_budget", [0, 0])
     return calls
 
 
@@ -371,7 +379,7 @@ def test_crawler_lookups_cached_and_capped(monkeypatch):
 
 
 def test_verified_crawler_reads_pages_but_cannot_write(monkeypatch):
-    monkeypatch.setattr(F, "verified_crawler", lambda addr, ua: asyncio.sleep(0, "googlebot"))
+    patch(monkeypatch, "verified_crawler", lambda addr, ua: asyncio.sleep(0, "googlebot"))
     h = {"host": "127.0.0.1", "user-agent": GBOT, "accept": "text/html"}
 
     async def gate(method):

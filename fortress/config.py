@@ -1,0 +1,302 @@
+"""Fortress: config. Part of the fortress package; see fortress_app.py for the documentation."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import hashlib
+import heapq
+import hmac
+import ipaddress
+import logging
+import math
+import os
+import posixpath
+import re
+import secrets
+import socket
+import sqlite3
+import stat
+import sys
+import threading
+import time
+import json
+import h11
+from urllib.parse import unquote, unquote_plus, urlsplit
+
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from starlette.datastructures import MutableHeaders
+
+log = logging.getLogger("fortress")
+
+
+class JsonFormatter(logging.Formatter):
+    converter = time.gmtime
+    """LOG_FORMAT=json: one JSON object per line for log pipelines (Loki, ELK, CloudWatch, Datadog...).
+    Security events carry their fields under "event"; attacker-controlled text is just a JSON string value."""
+    def format(self, record):
+        out = {"ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S") + ".%03dZ" % record.msecs,
+               "level": record.levelname, "logger": record.name, "msg": record.getMessage()}
+        if isinstance(getattr(record, "ev", None), dict):
+            out["event"] = record.ev
+        if record.exc_info:
+            out["exc"] = self.formatException(record.exc_info)
+        return json.dumps(out, default=str)
+
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+# httpx logs every request URL at INFO: alert webhook URLs are secrets (Slack, Teams) and upstream URLs can carry
+# credentials, so keep it to warnings, before any client exists
+logging.getLogger("httpx").setLevel(logging.WARNING)
+if os.getenv("LOG_FORMAT", "text").lower() == "json":
+    # uvicorn has configured its own loggers by the time it imports the app: its access lines (which carry the
+    # client-chosen path) become JSON too, so a path with a newline can't forge a log line
+    for _name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        for _handler in logging.getLogger(_name).handlers:
+            _handler.setFormatter(JsonFormatter())
+elif os.getenv("LOG_FORMAT", "text").lower() != "text":
+    sys.exit("LOG_FORMAT must be text or json.")
+
+def _int(name, default, lo=None, hi=None):
+    try:
+        v = int(os.getenv(name, default))
+    except ValueError:
+        sys.exit("Invalid integer for " + name)
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        sys.exit("%s must be between %s and %s" % (name, lo, hi))
+    return v
+
+def _flag(name, default):
+    return os.getenv(name, str(default)).lower() in ("1", "true", "yes")
+
+_secret = os.getenv("SERVER_SECRET", "")
+if len(_secret) < 32:
+    sys.exit("SERVER_SECRET must be set (32+ chars). Refusing to start.")
+SECRET = _secret.encode("utf-8", "surrogatepass")
+
+# Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
+# that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
+UPSTREAM_URL = os.getenv("UPSTREAM_URL", "").strip()
+GATEWAY = bool(UPSTREAM_URL)
+if GATEWAY:
+    try:
+        _u = urlsplit(UPSTREAM_URL)
+        _u.port                                  # raises ValueError on a bad port
+    except ValueError:
+        sys.exit("Invalid UPSTREAM_URL.")
+    if (_u.scheme not in ("http", "https") or not _u.hostname or _u.query or _u.fragment
+            or _u.username or _u.password or "\\" in UPSTREAM_URL):
+        sys.exit("UPSTREAM_URL must look like http://app:3000 (no query, fragment or credentials).")
+
+RATE_LIMIT_MAX = _int("RATE_LIMIT_MAX", 60, 1)
+RATE_LIMIT_WINDOW = _int("RATE_LIMIT_WINDOW", 10, 1, 3600)
+AUTH_RATE_MAX = _int("AUTH_RATE_MAX", 20, 1)          # per minute per IP, /security/* only
+# Forward-auth (plug-in) mode: your existing proxy (nginx, Traefik, Caddy, Kubernetes ingress) keeps routing and
+# asks Fortress about every request at /.fortress/auth. The value names the proxy, so Fortress reads ONLY that
+# proxy's description of the original request (a client-sent copy of another proxy's headers is refused).
+FORWARD_AUTH = os.getenv("FORWARD_AUTH", "").strip().lower()
+if FORWARD_AUTH not in ("", "nginx", "traefik", "caddy"):
+    sys.exit("FORWARD_AUTH must be nginx, traefik or caddy (Kubernetes ingress-nginx: nginx).")
+if FORWARD_AUTH and GATEWAY:
+    sys.exit("Use either UPSTREAM_URL (Fortress forwards traffic) or FORWARD_AUTH (your proxy asks Fortress), not both.")
+EDGE = GATEWAY or bool(FORWARD_AUTH)          # Fortress guards another app (gateway or forward-auth)
+SESSION_RATE_MAX = _int("SESSION_RATE_MAX", 1200 if EDGE else 120, 1)   # per session per minute, all IPs
+BAN_TTL = _int("BAN_TTL", 3600, 1)
+STRIKE_LIMIT = _int("STRIKE_LIMIT", 10, 1)
+STRIKE_TTL = _int("STRIKE_TTL", 600, 1)
+MAX_BODY = _int("MAX_BODY_BYTES", 65536, 1, 64 * 1024 * 1024)
+POW_BITS = _int("POW_BITS", 4 * _int("POW_DIFFICULTY", 4, 1, 8), 1, 32)   # leading zero bits (16 = ~65k hashes)
+SESSION_TTL = _int("SESSION_TTL", 28800 if EDGE else 1800, 60)
+COOKIE_SECURE = _flag("COOKIE_SECURE", True)
+FAIL_OPEN = _flag("FAIL_OPEN", False)
+BIND_IP = _flag("BIND_IP", False)
+TRUST_UNIX = _flag("TRUST_UNIX_SOCKET", False)
+GLOBAL_RATE_MAX = _int("GLOBAL_RATE_MAX", 500, 1)     # unauthenticated requests/sec, all IPs combined
+GLOBAL_MINT_SOFT = _int("GLOBAL_MINT_SOFT", 300, 1)   # sessions minted/min before PoW gets harder
+SOFT_LIMIT = _int("SOFT_LIMIT", 30, 1)                # browser-forced hits/min before a short throttle
+SOFT_TTL = 60
+FORCED_RATE_MAX = _int("FORCED_RATE_MAX", 20, 1)      # per window, browser-forced requests only (own bucket)
+OVERLOAD_IP_MAX = _int("OVERLOAD_IP_MAX", 6, 1)       # per-IP cap on unauthenticated requests while overloaded
+OVERLOAD_CEILING = 5                                  # x GLOBAL_RATE_MAX: hard stop for unknown IPs
+NOTES_PER_OWNER = _int("NOTES_PER_OWNER", 100, 1)
+NOTES_TOTAL = _int("NOTES_TOTAL", 100000, 1)
+NOTES_PER_IP_HOUR = _int("NOTES_PER_IP_HOUR", 300, 1)
+STORE_KIND = os.getenv("STORE", "").lower()
+STORE_TIMEOUT = _int("STORE_TIMEOUT", 2, 1, 60)       # seconds a store call may take before failing closed (503)
+MAX_CHALLENGE_LEN = 256
+HEADER_TIMEOUT = _int("HEADER_TIMEOUT", 10, 1, 300)      # seconds to send a complete request head
+BODY_TIMEOUT = _int("BODY_TIMEOUT", 10, 1, 300)          # max seconds between request body chunks
+CONN_PER_IP_MAX = _int("CONN_PER_IP_MAX", 32, 1)        # open connections per client IP (proxies exempt)
+APPEAL_BITS = 3                                           # banned IPs may re-verify with 8x harder PoW
+APPEAL_MAX = _int("APPEAL_MAX", 10, 0)                    # ... at most this many times per IP per hour
+# A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
+MAX_URL_BYTES = 8192                                      # path + query (common proxy default)
+MAX_HEADER_BYTES = 16384                                  # all request headers together
+
+
+def _data_dir():
+    """State lives OUTSIDE the working directory/webroot, in an owner-only folder."""
+    d = os.getenv("FORTRESS_DATA_DIR")
+    if not d:
+        base = (os.getenv("XDG_DATA_HOME") or (os.getenv("LOCALAPPDATA") if os.name == "nt" else None)
+                or os.path.join(os.path.expanduser("~"), ".local", "share"))
+        d = os.path.join(base, "fortress")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.exit("Data dir %s is not a real directory (symlink?). Set FORTRESS_DATA_DIR." % d)
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            # Mounted volumes are often owned by root (Kubernetes emptyDir/fsGroup, Docker volumes, NFS): keep
+            # our state in a private subfolder that we create and own, with the same checks.
+            d = os.path.join(d, "fortress-%d" % os.geteuid())
+            try:
+                os.mkdir(d, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+                sys.exit("Data dir %s is owned by another user or not a real directory. Set FORTRESS_DATA_DIR."
+                         % d)
+        if st.st_mode & 0o077:
+            os.chmod(d, 0o700)
+    except OSError as e:
+        sys.exit("Cannot use data dir %s (%s). Set FORTRESS_DATA_DIR." % (d, e))
+    return d
+
+
+DATA_DIR = _data_dir()
+STORE_PATH = os.getenv("STORE_PATH", os.path.join(DATA_DIR, "state.db"))
+APP_DB = os.getenv("APP_DB", os.path.join(DATA_DIR, "notes.db"))
+# __Host- prefix pins the cookie to this exact host over HTTPS (blocks subdomain overwrite)
+COOKIE_NAME = "__Host-zt_clearance" if COOKIE_SECURE else "zt_clearance"
+if not COOKIE_SECURE:
+    log.warning("COOKIE_SECURE=false: plain-HTTP dev mode only (no __Host- cookie, no HSTS).")
+
+try:
+    TRUSTED = [ipaddress.ip_network(x.strip(), strict=False)
+               for x in os.getenv("TRUSTED_PROXIES", "").split(",") if x.strip()]
+except ValueError as e:
+    sys.exit("Invalid TRUSTED_PROXIES (%s)." % e)
+# Cloudflare's published edge ranges (cloudflare.com/ips). Override with CLOUDFLARE_IPS if they change.
+_CF_DEFAULT = ("173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,"
+               "190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,"
+               "104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,"
+               "2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32")
+TRUST_CLOUDFLARE = _flag("TRUST_CLOUDFLARE", True)    # only acts when the proxy saw a Cloudflare edge
+try:
+    CLOUDFLARE = [ipaddress.ip_network(x.strip(), strict=False)
+                  for x in os.getenv("CLOUDFLARE_IPS", _CF_DEFAULT).split(",") if x.strip()]
+except ValueError as e:
+    sys.exit("Invalid CLOUDFLARE_IPS (%s)." % e)
+if FORWARD_AUTH and not TRUSTED and not _flag("TRUST_UNIX_SOCKET", False):
+    sys.exit("FORWARD_AUTH needs TRUSTED_PROXIES (your proxy's address) so only your proxy can ask Fortress.")
+_hosts_raw = os.getenv("ALLOWED_HOSTS", "").strip()
+if _hosts_raw == "*":       # explicit opt-out only; an unset variable is a deployment mistake
+    ALLOWED_HOSTS = set()
+    log.warning("ALLOWED_HOSTS='*': Host header is NOT validated (DNS-rebinding exposure).")
+elif not _hosts_raw:
+    sys.exit("ALLOWED_HOSTS must be set (comma-separated hostnames), or '*' to disable Host validation.")
+else:
+    ALLOWED_HOSTS = {x.strip().lower().rstrip(".") for x in _hosts_raw.split(",") if x.strip()}
+
+
+def _is_local_host(name):
+    """IP literals and localhost have no sibling subdomains, so plain (non-__Host-) cookies are safe there."""
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(name.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+# Without Secure + __Host-, a sibling subdomain can plant its own session cookie in a visitor's browser.
+# Plain-HTTP dev mode is therefore only allowed where no subdomains exist: IP addresses and localhost.
+if not COOKIE_SECURE and (not ALLOWED_HOSTS or not all(_is_local_host(x) for x in ALLOWED_HOSTS)):
+    sys.exit("COOKIE_SECURE=false is for local development only: ALLOWED_HOSTS must then contain only "
+             "IP addresses or localhost. Serve real domains over HTTPS with COOKIE_SECURE=true.")
+
+# Exact trap paths (any hit = ban). Override with HONEYPOTS=comma,list if one is a real page of your app.
+HONEYPOTS = {x.strip().lower() for x in os.getenv("HONEYPOTS", "/admin-backup.zip,/backup.sql,"
+             "/wp-admin/setup-config.php,/actuator/env,/server-status,/config.json").split(",") if x.strip()}
+HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
+# The gate's own endpoints. In gateway mode they move under /.fortress/ so they can't clash with your app.
+SEC = "/.fortress" if EDGE else "/security"
+HEALTH = SEC + "/healthz" if EDGE else "/healthz"
+ADMIN_PATH = SEC + "/admin/"             # admin API: ADMIN_TOKEN + ADMIN_NETWORKS
+METRICS_PATH = SEC + "/metrics"           # served only with METRICS_TOKEN, to a scraper presenting it
+_OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
+PUBLIC = _OWN | {HEALTH} | (set() if EDGE else {"/", "/robots.txt"})
+# A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
+APPEAL_PATHS = _OWN | (set() if EDGE else {"/", "/robots.txt"})
+ALLOWED_METHODS = {"GET", "POST", "HEAD"}
+_ALL_GW_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+GATEWAY_METHODS = {m.strip().upper() for m in os.getenv("GATEWAY_METHODS", ",".join(sorted(_ALL_GW_METHODS))).split(",")
+                   if m.strip()}
+if not GATEWAY_METHODS <= _ALL_GW_METHODS:
+    sys.exit("GATEWAY_METHODS may only contain " + ",".join(sorted(_ALL_GW_METHODS)))
+GATEWAY_MAX_BODY = _int("GATEWAY_MAX_BODY_BYTES", 10 * 1024 * 1024, 1, 1024 * 1024 * 1024)
+GATEWAY_TIMEOUT = _int("GATEWAY_TIMEOUT", 60, 1, 3600)
+GATEWAY_SECRET = os.getenv("GATEWAY_SECRET", "")
+# Your app on a unix socket can't be reached from any network at all: nobody can go around the gate.
+UPSTREAM_SOCKET = os.getenv("UPSTREAM_UNIX_SOCKET", "").strip()
+if UPSTREAM_SOCKET and not GATEWAY:
+    sys.exit("UPSTREAM_UNIX_SOCKET needs UPSTREAM_URL too (its host is sent as the Host header, e.g. http://app).")
+# Search engines (verified by reverse + forward DNS, never by User-Agent alone) may read pages without the check.
+VERIFIED_CRAWLERS = _flag("VERIFIED_CRAWLERS", True)
+CRAWLER_DNS_MAX = _int("CRAWLER_DNS_MAX", 60, 0)          # DNS verifications per minute per process
+# Browser-driving bots: a person rarely opens more than a page a second; long sessions re-verify.
+SESSION_NAV_MAX = _int("SESSION_NAV_MAX", 60, 1)          # page loads per session per minute (gateway)
+SESSION_NAV_BUDGET = _int("SESSION_NAV_BUDGET", 500, 1)   # page loads before the session must re-verify
+ALLOW_AUTOMATION = _flag("ALLOW_AUTOMATION", False)       # true = don't refuse WebDriver/headless browsers
+# WebSockets (gateway mode): same gate as pages, plus limits on size, rate, idle time and open connections.
+WS_MAX_MESSAGE = _int("WS_MAX_MESSAGE_BYTES", 1024 * 1024, 1, 64 * 1024 * 1024)
+WS_RATE_MAX = _int("WS_RATE_MAX", 100, 1)                 # client messages per 10 seconds per connection
+WS_IDLE_TIMEOUT = _int("WS_IDLE_TIMEOUT", 300, 1)         # seconds without a message in either direction
+WS_PER_SESSION = _int("WS_PER_SESSION", 8, 1)             # open WebSockets per session (per process)
+WS_PER_IP = _int("WS_PER_IP", 32, 1)                      # open WebSockets per client address (per process)
+
+
+def _warn_public_upstream():
+    """Anyone who can reach your app directly skips every check. Warn loudly if its address is public."""
+    if not GATEWAY or UPSTREAM_SOCKET:
+        return
+    host = urlsplit(UPSTREAM_URL).hostname
+    found = []
+
+    def look():
+        try:
+            found.extend({i[4][0] for i in socket.getaddrinfo(host, None)})
+        except OSError:
+            pass
+    t = threading.Thread(target=look, daemon=True)
+    t.start()
+    t.join(3)
+    public = [x for x in found if ipaddress.ip_address(x.split("%")[0]).is_global]
+    if public:
+        log.warning("UPSTREAM_URL %s resolves to a PUBLIC address (%s). Make sure your app can't be reached from "
+                    "the internet except through Fortress (firewall, private network, or UPSTREAM_UNIX_SOCKET), "
+                    "and have it check X-Fortress-Auth.", host, ", ".join(sorted(public)))
+    elif not GATEWAY_SECRET:
+        log.info("Tip: set GATEWAY_SECRET and have your app reject requests without a matching X-Fortress-Auth.")
+
+
+_warn_public_upstream()
+if GATEWAY_SECRET and (len(GATEWAY_SECRET) < 32 or not re.fullmatch(r"[!-~]+", GATEWAY_SECRET)):
+    sys.exit("GATEWAY_SECRET must be 32+ printable ASCII characters without spaces.")
+# Paths machine clients must reach without proof-of-work (webhooks, public APIs). Exact plain prefixes only.
+_OPEN_RE = re.compile(r"/[A-Za-z0-9_~-][A-Za-z0-9_~./-]*")
+GATEWAY_OPEN_PATHS = tuple(x.strip() for x in os.getenv("GATEWAY_OPEN_PATHS", "").split(",") if x.strip())
+for _p in GATEWAY_OPEN_PATHS:
+    if not _OPEN_RE.fullmatch(_p) or "//" in _p or "/./" in _p + "/" or "/../" in _p + "/":
+        sys.exit("GATEWAY_OPEN_PATHS entries must be plain paths like /webhooks/stripe (got %r)." % _p)
+# Raw request paths that may use an open prefix: no encoding, no dot segments, no ';' or '\\' tricks,
+# so the path your app routes is exactly the path the gate checked.
+_PLAIN_PATH = re.compile(rb"/[A-Za-z0-9_~./-]*")
+NO_DUPLICATES = {"host", "content-length", "content-type", "x-csrf-token", "transfer-encoding"}
+CTRL = re.compile(r"[\x00-\x1f\x7f]")
+CTRL_ALL = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")   # incl. bidi tricks
+CL_RE = re.compile(r"[0-9]{1,12}")          # ASCII digits only (str.isdigit() accepts '²' etc.)

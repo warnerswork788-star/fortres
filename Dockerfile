@@ -22,6 +22,7 @@ WORKDIR /app
 COPY requirements.lock .
 RUN pip install --no-compile --require-hashes --no-deps -r requirements.lock
 COPY fortress_app.py .
+COPY fortress/ fortress/
 
 USER 10001
 EXPOSE 8000

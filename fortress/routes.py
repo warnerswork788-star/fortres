@@ -1,0 +1,229 @@
+"""Fortress: routes. Part of the fortress package; see fortress_app.py for the documentation."""
+from __future__ import annotations
+import math
+import re
+import secrets
+import time
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, COOKIE_NAME, COOKIE_SECURE, EDGE, FAIL_OPEN,
+    GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, NOTES_PER_IP_HOUR, POW_BITS, SEC, SESSION_TTL, STRIKE_LIMIT, log)
+from .observability import (METRICS)
+from .stores import (StoreDown, notes, store)
+from .helpers import (BadJSON, _eq, _h, _ua_hash, client_ip, cookie_value, issue_session, pow_ok, read_json,
+    safe_strike)
+from .gateway import (GATE_PAGE)
+from .middleware import (Fortress)
+
+# redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+app.add_middleware(Fortress)
+
+@app.get(SEC + "/page", response_class=HTMLResponse, include_in_schema=False)
+async def check_page(request: Request):
+    """The browser-check page, for proxies that show it via an internal redirect (nginx error_page 401)."""
+    if not EDGE:
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    return HTMLResponse(GATE_PAGE.replace("__N__", request.scope["state"]["nonce"]), status_code=401)
+
+@app.get(HEALTH)
+async def healthz():
+    return {"ok": True}
+
+@app.get("/robots.txt", response_class=PlainTextResponse)
+async def robots():
+    return "User-agent: *\nDisallow: /\n"
+
+@app.get(SEC + "/challenge")
+async def challenge(request: Request):
+    ua = request.headers.get("user-agent", "")
+    ts, rnd, d = int(time.time()), secrets.token_hex(8), POW_BITS
+    try:   # harder only when many SOLVED sessions were issued (never from challenge spam), max +3 bits (8x)
+        n = await store.incr("gm:%d" % (ts // 60), 120, 0)
+        if n > GLOBAL_MINT_SOFT:
+            d += min(3, 1 + int(math.log2(n / GLOBAL_MINT_SOFT)))
+    except StoreDown:
+        pass
+    if request.scope["state"].get("appeal"):
+        d += APPEAL_BITS
+    return {"challenge": "%d.%s.%d.%s" % (ts, rnd, d, _h("ch", ts, rnd, d, _ua_hash(ua))), "difficulty": d}
+
+@app.post(SEC + "/verify")
+async def verify(request: Request):
+    ip, ua = client_ip(request.scope), request.headers.get("user-agent", "")
+    ch, ok, data = "", False, None
+    try:
+        data = await read_json(request)
+        ch, nonce = data["challenge"], data["nonce"]
+        if (not isinstance(ch, str) or isinstance(nonce, bool) or not isinstance(nonce, (str, int))
+                or len(ch) > MAX_CHALLENGE_LEN):
+            raise ValueError("bad types")
+        nonce = str(nonce)[:32]
+        ts_s, rnd, d_s, sig = ch.split(".", 3)
+        if not (ts_s.isascii() and ts_s.isdigit() and d_s.isascii() and d_s.isdigit()):
+            raise ValueError("bad fields")
+        d = int(d_s)
+        ok = (0 <= time.time() - int(ts_s) <= 120 and POW_BITS <= d <= POW_BITS + 3 + APPEAL_BITS
+              and _eq(sig, _h("ch", ts_s, rnd, d_s, _ua_hash(ua)))
+              and pow_ok(ch, nonce, d))
+    except Exception:
+        ok = False
+    if not ok:
+        await safe_strike(ip, 2, "bad-challenge", SEC + "/verify")
+        return JSONResponse({"detail": "Verification failed."}, status_code=403)
+    # Browsers driven by automation tools announce it (WebDriver flag, headless build). Stealth tools can hide
+    # this, so it only stops off-the-shelf bots; pacing, budgets and bans handle the rest.
+    env = data.get("env") if isinstance(data, dict) else None
+    if not ALLOW_AUTOMATION and ("headless" in ua.lower() or (
+            isinstance(env, dict) and any(env.get(k) is True for k in ("wd", "hl")))):
+        log.info("automated browser refused ip=%s", ip)
+        return JSONResponse({"detail": "Automated browsers are not allowed."}, status_code=403)
+    appeal = request.scope["state"].get("appeal")
+    if d < POW_BITS + (APPEAL_BITS if appeal else 0):
+        # Honest work, but this IP was banned after the challenge was issued: ask for the harder one, no strike.
+        return JSONResponse({"detail": "Harder verification required.", "retry": True}, status_code=403)
+    if appeal:
+        try:
+            if await store.incr("ap:%s:%d" % (ip, int(time.time() // 3600)), 7200) > APPEAL_MAX:
+                return JSONResponse({"detail": "Too many requests."}, status_code=429)
+        except StoreDown:
+            return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    try:
+        fresh = await store.add("used:" + ch, 180)   # single-use: no replay
+    except StoreDown:                                # replay protection unavailable: never mint blind
+        log.error("verify refused: security store unavailable")
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    if not fresh:
+        await safe_strike(ip, 2, "replayed-challenge", SEC + "/verify")
+        return JSONResponse({"detail": "Verification failed."}, status_code=403)
+    try:
+        await store.incr("gm:%d" % (int(time.time()) // 60), 120)   # count solved, issued sessions only
+        if not appeal:                                               # banned IPs get no overload priority
+            await store.set("ok:" + ip, 3600)                        # verified recently: kept alive under overload
+    except StoreDown:
+        pass
+    token, csrf = issue_session(ua, ip)
+    METRICS.inc("fortress_sessions_total", appeal=str(bool(appeal)).lower())
+    resp = JSONResponse({"csrf": csrf})
+    resp.set_cookie(COOKIE_NAME, token, max_age=SESSION_TTL, httponly=True,
+                    secure=COOKIE_SECURE, samesite="strict", path="/")
+    return resp
+
+@app.post(SEC + "/logout")
+async def logout(request: Request):
+    """Revoke this session server-side until it would have expired, and clear the cookie.
+    Not public: the gate requires a valid session AND the CSRF header, so other sites can't log users out."""
+    sid = request.scope["state"]["sid"]
+    token = cookie_value(request.headers.get("cookie", ""), COOKIE_NAME) or ""
+    try:
+        ttl = max(1, int(token.split(".", 1)[0]) - int(time.time()) + 1)
+    except ValueError:
+        ttl = SESSION_TTL
+    try:
+        await store.set("rev:" + sid, min(ttl, SESSION_TTL + 1))
+    except StoreDown:       # can't guarantee the revocation: say so instead of pretending
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_NAME, path="/", secure=COOKIE_SECURE, httponly=True, samesite="strict")
+    return resp
+
+@app.get(SEC + "/csrf")
+async def csrf_refresh(request: Request):
+    """Returning visitors (valid cookie) get their CSRF token back WITHOUT redoing proof-of-work.
+    Public on purpose: no cookie is a normal first visit, not an offence. Same-origin read only
+    (no CORS headers are ever sent, and forced requests never get a token)."""
+    # The gate sets sid only for a valid, NOT revoked, NOT forced session: a logged-out cookie gets nothing.
+    if not request.scope["state"].get("sid"):
+        return {"csrf": None}
+    token = cookie_value(request.headers.get("cookie", ""), COOKIE_NAME) or ""
+    return {"csrf": token.split(".", 2)[1] if token.count(".") >= 2 else None}
+
+@app.post("/api/search")
+async def search(request: Request):
+    ip = client_ip(request.scope)
+    try:
+        data = await read_json(request)
+        q, trap = data.get("q", ""), data.get("hp_confirm")
+        if not isinstance(q, str) or (trap is not None and not isinstance(trap, str)):
+            raise BadJSON("bad types")
+        q = q[:200]
+    except Exception:
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    if trap:  # hidden honey field: humans never fill it
+        sid = request.scope["state"].get("sid")
+        await safe_strike(ip, STRIKE_LIMIT, "honey-field", "/api/search", "s:" + sid if sid else None)
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    # Real protection lives here: validate, then use parameterized queries only.
+    return {"echo": q}
+
+BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")    # "Trojan Source" text-direction spoofing
+TEXT_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")   # C0 + C1 controls, Unicode line separators
+
+def clean_text(v):
+    """Strict validation: must be a str, 1..200 chars, no control or bidi-override characters."""
+    if not isinstance(v, str):
+        return None
+    v = v.strip()
+    return v if 1 <= len(v) <= 200 and not TEXT_CTRL.search(v) and not BIDI.search(v) else None
+
+@app.post("/api/notes")
+async def add_note(request: Request):
+    try:
+        data = await read_json(request)
+        text = clean_text(data.get("text"))
+    except Exception:
+        text = None
+    if text is None:
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    try:   # per-IP hourly cap: minting many sessions from one address can't multiply the quota
+        if await store.incr("nq:%s:%d" % (client_ip(request.scope), int(time.time() // 3600)), 7200) > NOTES_PER_IP_HOUR:
+            return JSONResponse({"detail": "Quota reached."}, status_code=429)
+    except StoreDown:
+        if not FAIL_OPEN:
+            return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    result = await notes.add(request.scope["state"]["sid"], text)   # owner comes from the verified session
+    if result != "ok":
+        return JSONResponse({"detail": "Quota reached."}, status_code=429)
+    return {"ok": True}
+
+@app.get("/api/notes")
+async def list_notes(request: Request):
+    return {"notes": await notes.recent(request.scope["state"]["sid"])}
+
+PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Secure Portal</title>
+<style nonce="__N__">body{font-family:system-ui,sans-serif;max-width:32rem;margin:2rem auto;padding:0 1rem}
+.hp{position:absolute;left:-9999px}</style></head><body>
+<h1>Secure Portal</h1><p id="st">Verifying browser…</p>
+<div id="ap" hidden><input id="q" placeholder="Search" maxlength="200">
+<input id="hp" class="hp" name="hp_confirm" tabindex="-1" autocomplete="off" aria-hidden="true">
+<button id="go">Search</button> <button id="lo">Log out</button><pre id="out"></pre></div>
+<script nonce="__N__">
+const $=i=>document.getElementById(i);
+const lz=b=>{let n=0;for(const x of new Uint8Array(b)){if(x===0){n+=8;continue}return n+Math.clz32(x)-24}return n};
+async function solve(c,d){const e=new TextEncoder();
+for(let n=0;;n++){if(lz(await crypto.subtle.digest("SHA-256",e.encode(c+":"+n)))>=d)return String(n);}}
+let csrf="";
+async function start(){
+const t=await fetch("/security/csrf");
+if(t.ok){const j=await t.json();if(j.csrf){csrf=j.csrf;return;}}   // returning visitor: no proof-of-work
+for(let i=0;i<3;i++){                       // retry if the server asks for a harder challenge
+const c=await (await fetch("/security/challenge")).json();
+const r=await fetch("/security/verify",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty),env:{wd:navigator.webdriver===true,hl:/Headless/.test(navigator.userAgent)}})});
+const j=await r.json();if(r.ok){csrf=j.csrf;return;}if(!j.retry)throw 0;}
+throw 0;}
+start().then(()=>{$("st").textContent="Verified.";$("ap").hidden=false;}).catch(()=>{$("st").textContent="Verification failed.";});
+$("lo").onclick=async()=>{await fetch("/security/logout",{method:"POST",
+headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:"{}"});location.reload();};
+$("go").onclick=async()=>{const r=await fetch("/api/search",{method:"POST",
+headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},
+body:JSON.stringify({q:$("q").value,hp_confirm:$("hp").value})});
+$("out").textContent=r.ok?(await r.json()).echo:"Error "+r.status;};
+</script></body></html>"""
+
+PAGE = PAGE.replace('"/security/', '"%s/' % SEC)
+
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
+    return HTMLResponse(PAGE.replace("__N__", request.scope["state"]["nonce"]))

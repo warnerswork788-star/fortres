@@ -32,7 +32,7 @@ os.environ.update(
     GLOBAL_RATE_MAX="1000000000", RATE_LIMIT_MAX="1000000",
 )
 
-with atheris.instrument_imports(include=["fortress_app"]):
+with atheris.instrument_imports(include=["fortress_app", "fortress"]):
     import fortress_app as F
 
 
@@ -40,7 +40,7 @@ def _no_dns(*a, **k):
     raise OSError("no DNS while fuzzing")       # crawler checks fail closed, as with a broken resolver
 
 
-F._resolve_ptr = F._resolve_fwd = _no_dns
+F.crawlers._resolve_ptr = F.crawlers._resolve_fwd = _no_dns
 
 LOOP = asyncio.new_event_loop()
 _ips = itertools.count(1)
