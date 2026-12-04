@@ -256,8 +256,9 @@ If your app sits behind a load balancer or CDN, pass its address ranges as `trus
 
 The attack suite runs all forward-auth attacks, plus five aimed at the middleware itself, through each one in a real
 server: an ASGI app under uvicorn, gunicorn, Express, Go `net/http`, PHP's server (8 workers), Rack under Puma and a
-Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). The PHP, Rack and Servlet fixtures relay
-plain HTTP only, so their WebSocket attack is skipped.
+Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). Every one refuses WebSockets without a
+session or from a foreign site; the WSGI, PHP, Rack and Servlet fixtures relay plain HTTP only, so only the check
+that a verified WebSocket works is skipped for them.
 
 ## Monitoring, alerts and admin
 

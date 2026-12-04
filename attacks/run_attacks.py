@@ -2537,7 +2537,7 @@ def _ingress_nginx_conf(port, fortress_port, app_port):
 
 
 MIDDLEWARE = ("asgi", "wsgi", "express", "go", "php", "ruby", "java")
-NO_WEBSOCKETS = ("wsgi", "php", "ruby", "java")     # these fixtures relay plain HTTP only (FA12 skipped)
+NO_WEBSOCKETS = ("wsgi", "php", "ruby", "java")     # these fixtures relay plain HTTP only (FA12b skipped)
 ENVOY_PINNED = "envoyproxy/envoy:v1.36-latest@sha256:93e25ef06d87a908a1114e8dff9a2b3a3046fbbfda7e644d448d752332633de6"
 ENVOY_IMAGE = os.getenv("ENVOY_IMAGE", ENVOY_PINNED)   # CI pulls ENVOY_PINNED (one line: the workflow greps it)
 
@@ -2964,13 +2964,17 @@ def _():
     codes = [code(c.get("/p", headers=NAV)) for _ in range(90)]
     expect(429 in codes or 403 in codes, "no rate limit through the proxy")
 
-@fa_attack("FA12 WebSockets: refused without session or from a foreign origin, work when verified")
+@fa_attack("FA12 WebSockets: refused without session or from a foreign origin")
 def _():
     m = tag()
     expect(ws_refused("/ws/" + m), "websocket without session accepted")
     ip, tok = ws_session()
     expect(ws_refused("/ws/" + m, ip=ip, tok=tok, origin="https://evil.example"), "foreign origin accepted")
     expect(not reached(m), "refused websocket reached the app")
+
+@fa_attack("FA12b WebSockets: work when verified")
+def _():
+    ip, tok = ws_session()
     with ws_open("/ws/ok", ip=ip, tok=tok) as w:
         w.send("hi")
         expect(w.recv(timeout=5) == "hi", "verified websocket broken")
@@ -3606,15 +3610,15 @@ def run(store):
                                           (store + "+envoy", False, FORWARD + FA_LAST, "envoy"),
                                           (store + "+haproxy", False, FORWARD + FA_LAST, "haproxy"),
                                           (store + "+asgi", False, FORWARD + MIDDLEWARE_ATTACKS, "asgi"),
-                                          (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+wsgi", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "wsgi"),
                                           (store + "+express", False, FORWARD + MIDDLEWARE_ATTACKS, "express"),
                                           (store + "+go", False, FORWARD + MIDDLEWARE_ATTACKS, "go"),
-                                          (store + "+php", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+php", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "php"),
-                                          (store + "+ruby", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+ruby", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "ruby"),
-                                          (store + "+java", False, [a for a in FORWARD if not a[0].startswith("FA12")]
+                                          (store + "+java", False, [a for a in FORWARD if not a[0].startswith("FA12b")]
                                            + MIDDLEWARE_ATTACKS, "java"),
                                           (store + "+replicas", False, REPLICAS if store == "redis" else [], "replicas"),
                                           (store + "+observe", False, OBSERVE, "observe"),
@@ -3628,7 +3632,7 @@ def run(store):
             global SOURCE_FROM_IP
             SOURCE_FROM_IP = extra == "caddy"
             if extra in NO_WEBSOCKETS:
-                print("SKIP [%s] FA12 WebSockets: not relayed by the %s fixture" % (label, extra))
+                print("SKIP [%s] FA12b WebSockets: not relayed by the %s fixture (FA12, refusals, still runs)" % (label, extra))
             if extra in MIDDLEWARE and not middleware_available(extra):
                 print("SKIP [%s] %s not installed" % (label, extra))
                 continue
