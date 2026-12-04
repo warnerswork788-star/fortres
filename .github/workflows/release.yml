@@ -1,4 +1,4 @@
-# On a version tag (git tag v17 && git push origin v17): build the image, publish it to GitHub's container registry
+# On a version tag (git tag v18 && git push origin v18): build the image, publish it to GitHub's container registry
 # with an SBOM and build provenance, sign it with Sigstore (keyless: the signature names this repository's workflow,
 # no key to steal), then verify the signature. Check an image yourself:
 #   cosign verify ghcr.io/OWNER/REPO@sha256:... \

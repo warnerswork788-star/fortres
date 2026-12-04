@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v17 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v18 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,22 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v18: more places to plug in, and more proof.
+  1. Envoy and Istio (FORWARD_AUTH=envoy, examples/envoy.yaml): ext_authz describes the request in the path;
+     tested through real Envoy 1.36. HAProxy (examples/haproxy/, a Lua action, FORWARD_AUTH=nginx) through real
+     HAProxy 2.8. Apache in front of gateway mode (examples/apache.conf): all 58 gateway attacks through Apache.
+  2. Every proxy must fail closed: with Fortress stopped, nothing reaches the app (FA20). FA06 also tries ten
+     spellings of the decision path from outside.
+  3. Drop-in middleware for Go (net/http), PHP, Ruby (Rack) and Java (Servlet filter), each tested in a real
+     server (Go, PHP's server, Puma, Jetty 12) with the forward-auth and middleware attacks.
+  4. Found by fuzzing with real sessions: a request carrying two User-Agent (or Host, Origin, Sec-Fetch-*...)
+     headers could be judged on one copy while the app read the other. Fortress now refuses repeated
+     decision headers (config.NO_DUPLICATES).
+  5. Coverage measured in CI (unit tests plus the attack suite); mutation testing (tools/mutate.py, weekly in CI):
+     229 deliberately broken security decisions, all caught by the tests.
+  6. The Helm chart on a real Kubernetes cluster in CI (kind, the last ingress-nginx release, TLS): attacks through
+     the cluster and the NetworkPolicy checked from another pod.
 
 v17: operations, integration and assurance.
   1. Monitoring: Prometheus metrics (METRICS_TOKEN), Slack-compatible alerts for bans, attacks, store and app
@@ -60,7 +76,7 @@ Fixed in v16 by testing what v15 had left untested (Kubernetes, Traefik, Redis w
   6. Real Traefik 3.6 (19 attacks): the example Traefik config set no upload limit, so an 11 MB upload reached the
      app; it now has a 10 MB buffering limit like the nginx and Caddy examples.
 
-Plug-in mode (v15): FORWARD_AUTH=nginx|traefik|caddy. Your existing proxy (nginx auth_request, Traefik
+Plug-in mode (v15, envoy v18): FORWARD_AUTH=nginx|traefik|caddy|envoy. Your existing proxy (nginx auth_request, Traefik
   forwardAuth, Caddy forward_auth, Kubernetes ingress-nginx auth-url) keeps routing and asks Fortress about every
   request at /.fortress/auth; Fortress serves only its browser check under /.fortress/. Ready configs: examples/.
   - Only TRUSTED_PROXIES may ask (required setting). The named proxy's headers are the ONLY description of the
