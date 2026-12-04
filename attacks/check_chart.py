@@ -22,6 +22,9 @@ GOOD = {"secrets.serverSecret": "s" * 64, "secrets.gatewaySecret": "g" * 40, "fo
 def helm(*args, values=None, ok=True):
     sets = []
     for k, v in (values if values is not None else GOOD).items():
+        if v is None:                   # null: helm removes the key
+            sets += ["--set", "%s=null" % k]
+            continue
         sets += ["--set-string" if isinstance(v, str) else "--set", "%s=%s" % (k, v)]
     p = subprocess.run([HELM, *args, CHART, *sets], capture_output=True, text=True)
     if ok and p.returncode:
@@ -143,6 +146,37 @@ def main():
         open(sys.argv[3], "w").write(gtext)
         print("rendered Gateway API manifest written to", sys.argv[3])
 
+    # Istio: a VirtualService for routing, an AuthorizationPolicy (CUSTOM) on the gateway pods for the decision.
+    ist = {"ingress.controller": "istio", "ingress.istio.gateways[0]": "istio-ingress/web"}
+    _, idocs = render(**ist)
+    ik = {d["kind"]: d for d in idocs}
+    check(not [d for d in idocs if d["kind"] in ("Ingress", "Middleware", "HTTPRoute")], "istio: no Ingress objects")
+    idep = ik["Deployment"]["spec"]["template"]["spec"]["containers"][0]
+    check({e["name"]: e.get("value") for e in idep["env"]}["FORWARD_AUTH"] == "envoy", "istio: Fortress in envoy mode")
+    vs = ik["VirtualService"]["spec"]
+    check(vs["hosts"] == ["example.com"] and vs["gateways"] == ["istio-ingress/web"], "istio: on the given Gateway, host only")
+    check([r["name"] for r in vs["http"]] == ["check", "app"]
+          and vs["http"][0]["match"] == [{"uri": {"exact": "/.fortress/" + x}}
+                                         for x in ("page", "challenge", "verify", "csrf", "logout")]
+          and vs["http"][0]["route"] == [{"destination": {"host": "fortress", "port": {"number": 8000}}}]
+          and "match" not in vs["http"][1]
+          and vs["http"][1]["route"] == [{"destination": {"host": "your-app", "port": {"number": 80}}}],
+          "istio: exact check pages to Fortress, everything else to the app")
+    check({"x-original-url", "x-forwarded-uri", "x-http-method-override", "forwarded"}
+          <= {h.lower() for h in vs["http"][1]["headers"]["request"]["remove"]}
+          and not any(h.lower().startswith("x-fortress") for h in vs["http"][1]["headers"]["request"]["remove"]),
+          "istio: request-description headers removed before the app (Fortress's own kept)")
+    ap = ik["AuthorizationPolicy"]
+    check(ap["metadata"]["namespace"] == "istio-ingress" and ap["spec"]["selector"]["matchLabels"] == {"istio": "ingress"}
+          and ap["spec"]["action"] == "CUSTOM" and ap["spec"]["provider"] == {"name": "fortress"},
+          "istio: CUSTOM policy on the gateway pods, asking the fortress provider")
+    op = ap["spec"]["rules"][0]["to"][0]["operation"]
+    check(len(ap["spec"]["rules"]) == 1 and op["hosts"] == ["example.com", "example.com:*"]
+          and op["notPaths"] == ["/.fortress/" + x for x in ("page", "challenge", "verify", "csrf", "logout")]
+          and set(op) == {"hosts", "notPaths"}, "istio: every path of the host judged except the exact check pages")
+    check(ik["NetworkPolicy"]["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]
+          == {"kubernetes.io/metadata.name": "istio-ingress"}, "istio: NetworkPolicy lets only the gateway's namespace in")
+
     _, d2 = render(**{"image.digest": "sha256:" + "a" * 64})
     img = [d for d in d2 if d["kind"] == "Deployment"][0]["spec"]["template"]["spec"]["containers"][0]["image"]
     check(img == "fortres@sha256:" + "a" * 64, "image pinned by digest when given")
@@ -160,7 +194,10 @@ def main():
                       "Gateway API without Traefik's Middlewares"),
                      ({"ingress.api": "gateway", "ingress.controller": "traefik"}, "Gateway API without a Gateway"),
                      (dict(gw, **{"ingress.tls[0].secretName": "x"}), "ingress.tls with Gateway API (TLS is the Gateway's)"),
-                     ({"ingress.api": "httproute"}, "unknown route API")):
+                     ({"ingress.api": "httproute"}, "unknown route API"),
+                     ({"ingress.controller": "istio"}, "Istio without a Gateway"),
+                     (dict(ist, **{"ingress.tls[0].secretName": "x"}), "ingress.tls with Istio (TLS is the Gateway's)"),
+                     (dict(ist, **{"ingress.istio.gatewaySelector": None}), "Istio policy without a pod selector")):
         p = helm("template", "fortress", values=dict(GOOD, **bad), ok=False)
         check(p.returncode != 0, "refused: " + why)
     if len(sys.argv) > 1:

@@ -153,7 +153,7 @@ If you already run nginx, Traefik, Caddy, Envoy (or Istio), HAProxy or a Kuberne
 | HAProxy 2.6+ (with Lua) | `examples/haproxy/` (`haproxy.cfg` + `fortress.lua`; Fortress runs with `FORWARD_AUTH=nginx`) | yes, with real HAProxy 2.8 (20 attacks). Chunked uploads are refused (411): HAProxy can't cap a body it streams |
 | Traefik | `examples/traefik.yml` | yes, with real Traefik 3.6 (20 attacks + browser test), plus 6 attacks shaped like Traefik's requests including direct internet exposure |
 | Kubernetes (ingress-nginx) | `examples/kubernetes.yaml` | yes, emulated: real nginx running what ingress-nginx renders from the shipped manifest (20 attacks + browser test); Fortress's image run with the manifest's pod restrictions (read-only, no capabilities, uid 10001, root-owned volume); no real cluster: this workspace's sandbox can't run Kubernetes (kind failed: no nested containers) |
-| Kubernetes with Helm (Traefik with Ingress or Gateway API, or ingress-nginx) | `charts/fortress` | in CI: `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`); each rendered chart through the same 20 attacks on real Traefik and on the ingress-nginx emulation; then installed on a real kind cluster with each of the three (attacks over HTTPS, NetworkPolicy probe) |
+| Kubernetes with Helm (Traefik with Ingress or Gateway API, Istio, or ingress-nginx) | `charts/fortress` | in CI: `helm lint --strict`, pod hardening and unsafe-value checks (`attacks/check_chart.py`); each rendered chart through the same 20 attacks on real Traefik and on the ingress-nginx emulation; then installed on a real kind cluster with each of the four (attacks over HTTPS, NetworkPolicy probe) |
 
 Each one is also checked to fail closed: with Fortress stopped, nothing reaches your app. The configs also
 remove headers a client could use to fool your app, pass WebSockets, and show the
@@ -169,9 +169,13 @@ CSRF, page pacing, search engines, automation, Host checks and attack patterns.
 Envoy's `ext_authz` filter keeps the visitor's method and puts their path after `/.fortress/auth`, so Fortress
 reads the request from there (`FORWARD_AUTH=envoy`). `examples/envoy.yaml` also keeps `/.fortress/auth` itself
 unreachable from outside, fails closed if Fortress is down, and gives WebSockets the same checks.
-In Istio, register Fortress as an `envoyExtAuthzHttp` extension provider in the mesh config, with the same
-`pathPrefix: /.fortress/auth`, `includeRequestHeadersInCheck` and `headersToUpstreamOnAllow: [x-fortress-*]`,
-then attach it with an `AuthorizationPolicy` (`action: CUSTOM`). Only the plain Envoy config is tested here.
+In Istio, use the Helm chart with `ingress.controller=istio` and `ingress.istio.gateways` (your Istio Gateway): it
+renders a VirtualService (check pages to Fortress, everything else to your app, request-description headers
+removed) and an `AuthorizationPolicy` with `action: CUSTOM` on the gateway pods, so Fortress judges every request
+for your host except the check pages. Register Fortress as an `envoyExtAuthzHttp` extension provider in istiod's
+mesh config (the install NOTES print the exact snippet; `attacks/kind_istio.yaml` is a working example). Tested on a
+real cluster with Istio 1.30 in CI. Istio has no simple per-route upload limit: set one on the gateway (or in your
+app) if you need it.
 
 ### Helm
 

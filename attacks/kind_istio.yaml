@@ -1,0 +1,33 @@
+# Istio on CI's kind cluster (controller: istio). istiod gets Fortress as an ext_authz extension provider (the
+# snippet the chart's NOTES print); the ingress gateway listens on node ports 30080/30443, which kind maps to the
+# runner's 80/443; the Gateway terminates TLS with the test certificate.
+# --- istiod values (helm -f, document 1) and gateway values (document 2) are split out by the workflow.
+meshConfig:
+  extensionProviders:
+    - name: fortress
+      envoyExtAuthzHttp:
+        service: fortress.web.svc.cluster.local
+        port: 8000
+        pathPrefix: /.fortress/auth
+        includeRequestHeadersInCheck: [cookie, user-agent, "accept*", origin, referer, "sec-*", "x-*", "content-*",
+          authorization, cache-control, pragma, upgrade-insecure-requests, priority, dnt, "if-*", forwarded, via]
+        headersToUpstreamOnAllow: [x-fortress-verified, x-fortress-crawler, x-fortress-auth]
+        headersToDownstreamOnDeny: [content-type, retry-after, cache-control, set-cookie, content-security-policy,
+          x-frame-options, x-content-type-options, referrer-policy]
+---
+service:
+  type: NodePort
+  ports:
+    - {name: status-port, port: 15021, protocol: TCP, targetPort: 15021}
+    - {name: http2, port: 80, protocol: TCP, targetPort: 80, nodePort: 30080}
+    - {name: https, port: 443, protocol: TCP, targetPort: 443, nodePort: 30443}
+---
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: web, namespace: istio-ingress}
+spec:
+  selector: {istio: ingress}
+  servers:
+    - port: {number: 443, name: https, protocol: HTTPS}
+      hosts: [fortress.test]
+      tls: {mode: SIMPLE, credentialName: fortress-test-tls}

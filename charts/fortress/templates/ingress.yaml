@@ -1,4 +1,4 @@
-{{- if .Values.ingress.enabled }}
+{{- if and .Values.ingress.enabled (ne .Values.ingress.controller "istio") }}
 {{- $svc := include "fortress.fullname" . }}
 {{- $port := .Values.service.port }}
 {{- $ns := .Release.Namespace }}

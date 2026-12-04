@@ -8,6 +8,22 @@ X-Fortress-Auth: refuse requests that don't carry it, so nothing can reach the a
 NetworkPolicy: only namespace "{{ include "fortress.controllerNamespace" . }}" may reach Fortress. Change
 networkPolicy.ingressControllerNamespace if your controller runs elsewhere.
 {{- end }}
+{{- if eq .Values.ingress.controller "istio" }}
+Istio: register Fortress in istiod's meshConfig (e.g. helm upgrade istiod ... -f), named as ingress.istio.provider:
+  meshConfig:
+    extensionProviders:
+      - name: {{ .Values.ingress.istio.provider }}
+        envoyExtAuthzHttp:
+          service: {{ include "fortress.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
+          port: {{ .Values.service.port }}
+          pathPrefix: /.fortress/auth
+          includeRequestHeadersInCheck: [cookie, user-agent, "accept*", origin, referer, "sec-*", "x-*", "content-*",
+            authorization, cache-control, pragma, upgrade-insecure-requests, priority, dnt, "if-*", forwarded, via]
+          headersToUpstreamOnAllow: [x-fortress-verified, x-fortress-crawler, x-fortress-auth]
+          headersToDownstreamOnDeny: [content-type, retry-after, cache-control, set-cookie, content-security-policy,
+            x-frame-options, x-content-type-options, referrer-policy]
+Register it before sending traffic: the AuthorizationPolicy names it.
+{{- end }}
 {{- if eq .Values.ingress.controller "ingress-nginx" }}
 Note: ingress-nginx was retired upstream in March 2026 and gets no more security fixes. Consider
 ingress.controller=traefik.

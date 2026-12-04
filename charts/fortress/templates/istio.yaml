@@ -1,0 +1,47 @@
+{{- if and .Values.ingress.enabled (eq .Values.ingress.controller "istio") }}
+{{- $svc := include "fortress.fullname" . }}
+{{- $checkPages := list "page" "challenge" "verify" "csrf" "logout" }}
+# Routing on your Istio Gateway: the exact browser-check pages to Fortress, everything else to your app. Headers that
+# could make your app see another request are removed on the way to it.
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: {{ $svc }}
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  hosts: [{{ .Values.ingress.host | quote }}]
+  gateways: {{- toYaml .Values.ingress.istio.gateways | nindent 4 }}
+  http:
+    - name: check
+      match:
+        {{- range $checkPages }}
+        - uri: {exact: /.fortress/{{ . }}}
+        {{- end }}
+      route: [{destination: {host: {{ $svc }}, port: {number: {{ .Values.service.port }}}}}]
+    - name: app
+      route: [{destination: {host: {{ .Values.ingress.app.service }}, port: {number: {{ .Values.ingress.app.port }}}}}]
+      headers:
+        request:
+          remove: [X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Host, X-Original-URL, X-Original-URI,
+                   X-Rewrite-URL, X-HTTP-Method-Override, X-Method-Override, Forwarded]
+---
+# Fortress decides about every request for your host except the check pages. (Envoy's ext_authz replaces any
+# client-sent X-Fortress-* header with Fortress's own on the way to your app.) Requests Fortress refuses, or that
+# arrive while Fortress is down, never reach your app.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: {{ $svc }}
+  namespace: {{ .Values.ingress.istio.gatewayNamespace }}
+  labels: {{- include "fortress.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- toYaml .Values.ingress.istio.gatewaySelector | nindent 6 }}
+  action: CUSTOM
+  provider: {name: {{ .Values.ingress.istio.provider }}}
+  rules:
+    - to:
+        - operation:
+            hosts: [{{ .Values.ingress.host | quote }}, {{ printf "%s:*" .Values.ingress.host | quote }}]
+            notPaths: [{{ range $i, $p := $checkPages }}{{ if $i }}, {{ end }}/.fortress/{{ $p }}{{ end }}]
+{{- end }}

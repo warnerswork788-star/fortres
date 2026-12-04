@@ -138,7 +138,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        controller: [traefik, traefik-gateway, ingress-nginx]
+        controller: [traefik, traefik-gateway, istio, ingress-nginx]
     env:
       HELM_VERSION: v3.22.1
       KIND_VERSION: v0.33.0           # go install: checked against Go's checksum database
@@ -149,6 +149,10 @@ jobs:
       TRAEFIK_RBAC_SHA256: 01e592c73d42c225351fe41b40162fc77ec5239773e7d7be81d40bba08f65f27
       TRAEFIK_GATEWAY_RBAC_SHA256: 902f7c693f7b0328e9ef8455f30990e6222a1691bb53bde0e28b18abde41f5f9
       GATEWAY_API: v1.4.0               # the version Traefik v3.6 is built against
+      ISTIO: 1.30.9                     # Helm charts checked against the digests in Istio's chart index
+      ISTIO_BASE_SHA256: 126d1089721879cf1e374ec6064c30afd625a44b7ab9a6bced6819a91cb61763
+      ISTIO_ISTIOD_SHA256: f69f9a534f5ceee98fefda0442e73ea349099a5868433c993717bd612f680709
+      ISTIO_GATEWAY_SHA256: a24a4bafa1cc59ad93fe6650afa36deffa534eda06b1331da861d757637be2b3
       CONTROLLER: ${{ matrix.controller }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
@@ -177,12 +181,29 @@ jobs:
             - role: control-plane
               labels: {ingress-ready: "true"}
               extraPortMappings:
-                - {containerPort: 80, hostPort: 80}
-                - {containerPort: 443, hostPort: 443}
+                - {containerPort: HTTP_PORT, hostPort: 80}
+                - {containerPort: HTTPS_PORT, hostPort: 443}
           YAML
+          # Istio's gateway is a NodePort Service; the other controllers bind the node's ports directly.
+          if [ "$CONTROLLER" = istio ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
+          else sed -i 's/HTTP_PORT/80/; s/HTTPS_PORT/443/' kind.yaml; fi
           kind create cluster --config kind.yaml --wait 120s
           kind load docker-image fortres:ci echo:ci
-          if [ "$CONTROLLER" != ingress-nginx ]; then
+          if [ "$CONTROLLER" = istio ]; then
+            for c in base istiod gateway; do
+              curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
+            done
+            printf '%s  %s\n' "$ISTIO_BASE_SHA256" base-$ISTIO.tgz "$ISTIO_ISTIOD_SHA256" istiod-$ISTIO.tgz \
+              "$ISTIO_GATEWAY_SHA256" gateway-$ISTIO.tgz | sha256sum -c
+            # attacks/kind_istio.yaml: istiod values, gateway values, the Gateway (three YAML documents)
+            awk 'BEGIN{n=0} /^---$/{n++; next} {print > ("istio-part" n ".yaml")}' attacks/kind_istio.yaml
+            mv istio-part0.yaml istiod-values.yaml && mv istio-part1.yaml gateway-values.yaml
+            mv istio-part2.yaml istio-gateway.yaml
+            helm install istio-base base-$ISTIO.tgz -n istio-system --create-namespace --wait
+            helm install istiod istiod-$ISTIO.tgz -n istio-system -f istiod-values.yaml --wait --timeout 300s
+            kubectl create namespace istio-ingress
+            helm install istio-ingress gateway-$ISTIO.tgz -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
+          elif [ "$CONTROLLER" != ingress-nginx ]; then
             T=https://raw.githubusercontent.com/traefik/traefik/$TRAEFIK/docs/content/reference/dynamic-configuration
             curl -fsSLo crd.yaml $T/kubernetes-crd-definition-v1.yml
             curl -fsSLo rbac.yaml $T/kubernetes-crd-rbac.yml
@@ -218,6 +239,11 @@ jobs:
             echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
             kubectl apply -f ingress.yaml
             kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+            # A ready controller pod isn't yet a listening admission webhook: wait until it accepts an Ingress.
+            for i in $(seq 60); do
+              kubectl create ingress probe --rule=probe.test/=probe:80 --dry-run=server -o name >/dev/null 2>&1 && break
+              sleep 2
+            done
           fi
       - name: The app, a TLS certificate, and the chart
         run: |
@@ -230,7 +256,12 @@ jobs:
           kubectl -n web expose deployment echo --port 8080
           echo "GW_SECRET=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
           GW=$(grep GW_SECRET "$GITHUB_ENV" | tail -1 | cut -d= -f2)
-          if [ "$CONTROLLER" = traefik-gateway ]; then
+          if [ "$CONTROLLER" = istio ]; then
+            # The Gateway's certificate lives next to the gateway pods.
+            kubectl -n istio-ingress create secret tls fortress-test-tls --cert tls.crt --key tls.key
+            kubectl apply -f istio-gateway.yaml
+            ROUTES=(--set ingress.controller=istio --set 'ingress.istio.gateways[0]=istio-ingress/web')
+          elif [ "$CONTROLLER" = traefik-gateway ]; then
             kubectl apply -f attacks/kind_gateway.yaml
             ROUTES=(--set ingress.controller=traefik --set ingress.api=gateway
                     --set 'ingress.gateway.parentRefs[0].name=web' --set 'ingress.gateway.parentRefs[0].sectionName=https')
@@ -267,6 +298,10 @@ jobs:
           kubectl -n web logs deployment/fortress --tail=200 || true
           kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
           kubectl -n traefik logs -l app=traefik --tail=300 || true
+          if [ "$CONTROLLER" = istio ]; then
+            kubectl -n istio-ingress logs -l istio=ingress --tail=200 || true
+            kubectl get virtualservices,authorizationpolicies,gateways.networking.istio.io -A -o yaml || true
+          fi
           if [ "$CONTROLLER" != ingress-nginx ]; then
             kubectl get middlewares.traefik.io -A -o yaml || true
             kubectl get gateways,httproutes -A -o yaml || true
