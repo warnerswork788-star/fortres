@@ -1775,9 +1775,12 @@ API_KEY = "fk_" + "k" * 43                 # the attack suite's own client key; 
 API_KEY_NAME = "attack-client"
 
 
+KEY_ENV = {"API_KEYS": "%s=%s" % (API_KEY_NAME, hashlib.sha256(API_KEY.encode()).hexdigest()),
+           "API_KEY_PATHS": "/svc/"}
+
+
 def gw_extra(up_port):
-    return {"API_KEYS": "%s=%s" % (API_KEY_NAME, hashlib.sha256(API_KEY.encode()).hexdigest()),
-            "API_KEY_PATHS": "/svc/","UPSTREAM_URL": "http://127.0.0.1:%d" % up_port, "GATEWAY_SECRET": GW_SECRET,
+    return {**KEY_ENV,"UPSTREAM_URL": "http://127.0.0.1:%d" % up_port, "GATEWAY_SECRET": GW_SECRET,
             "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "GATEWAY_MAX_BODY_BYTES": "100000",
             "GATEWAY_TIMEOUT": "2", "BODY_TIMEOUT": "3", "SESSION_RATE_MAX": "300", "WS_IDLE_TIMEOUT": "4", "SESSION_NAV_MAX": "40",
             "HEADER_TIMEOUT": "5", "LOGIN_PATHS": "/signin"}
@@ -3048,7 +3051,7 @@ class FAStack:
         global FS
         extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else
                  "traefik" if kind == "ktraefik" else kind, "GATEWAY_SECRET": GW_SECRET,
-                 "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"}
+                 "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40", **KEY_ENV}
         if kind == "envoy":
             # The attacks play "a load balancer in front of Envoy" by sending X-Forwarded-For. Envoy appends the
             # address it saw, which under some Docker setups is this machine's own address rather than 127.0.0.1.
@@ -3938,7 +3941,7 @@ def _dead_processes():
     for what, proc, log in (("fixture/proxy", getattr(proxy, "p", None), getattr(proxy, "log", None)),
                             ("fortress", getattr(FS, "p", None) if FS is not None else None,
                              getattr(FS, "log", None) if FS is not None else None)):
-        if proc is not None and proc.poll() is not None:
+        if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
             tail = ""
             try:
                 tail = open(log.name, errors="replace").read()[-2000:] if log is not None else ""
