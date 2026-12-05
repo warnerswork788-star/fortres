@@ -47,18 +47,51 @@ def free_port():
     return p
 
 
+class BlockList:
+    """A stand-in block-list publisher (BLOCKLIST_URLS) for every Fortress the attacks start. Besides real public
+    ranges it lists poisoned entries (half the internet, private networks, loopback, the range every simulated
+    attacker comes from): if Fortress obeyed those, the whole suite would break, so every phase checks they are
+    ignored. mode: "ok", "down" (HTTP 500) or "garbage" (an HTML error page)."""
+    LISTED = ["45.155.205.0/24", "2a0d:5600:1::/48"]
+    POISON = ["0.0.0.0/1", "128.0.0.0/1", "10.0.0.0/8", "127.0.0.0/8", "198.18.0.0/15", "::/1"]
+    mode = "ok"
+    url = None
+
+    @classmethod
+    def start(cls):
+        import http.server
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = {"ok": "# test list\n" + "\n".join(cls.LISTED) + "\n; poisoned:\n" + "\n".join(cls.POISON),
+                        "down": "unavailable", "garbage": "<html><body>Rate limited</body></html>"}[cls.mode].encode()
+                self.send_response(500 if cls.mode == "down" else 200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        cls.url = "http://127.0.0.1:%d/drop.txt" % srv.server_address[1]
+
+
 class Server:
-    def __init__(self, store, secure=False, extra=None, flush=True):
+    def __init__(self, store, secure=False, extra=None, flush=True, data_dir=None):
         self.port = free_port()
-        self.dir = tempfile.mkdtemp()
+        self.dir = data_dir or tempfile.mkdtemp()
         env = dict(os.environ, SERVER_SECRET=SECRET, ALLOWED_HOSTS="127.0.0.1", TRUSTED_PROXIES="127.0.0.1/32",
                    COOKIE_SECURE="true" if secure else "false", FORTRESS_DATA_DIR=self.dir, STORE=store,
                    POW_BITS="8", NOTES_PER_OWNER=str(NOTES_PER_OWNER), LOG_LEVEL="WARNING")
+        if BlockList.url:
+            env["BLOCKLIST_URLS"] = BlockList.url
         env.update(extra or {})
+        self.store, self.extra = store, extra
         if store == "redis" and flush:   # every test server starts from an empty shared store
             import redis
             redis.Redis.from_url(os.environ["REDIS_URL"]).flushdb()
-        self.log = open(os.path.join(self.dir, "server.log"), "w")
+        self.log = open(os.path.join(self.dir, "server.log"), "a")
         self.p = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "fortress_app:app", "--host", "127.0.0.1", "--port", str(self.port),
              "--http", "fortress_app:GuardedH11Protocol", "--no-proxy-headers", "--no-server-header", "--timeout-keep-alive", "5", "--limit-concurrency", "200",
@@ -2196,6 +2229,39 @@ def _():
     expect(json.loads(hits[0]["body"]) == {"username": "j-" + m, "password": "right"}, hits[0]["body"][:200])
     expect(hits[1]["body"] == "username=f-%s&password=right&x=%%26" % m, hits[1]["body"][:200])
 
+@gw_attack("W40 an address on a block list is refused, IPv4 and IPv6; the list's poisoned entries are ignored")
+def _():
+    _blocklist_checks()
+    m = tag()
+    expect(code(client(ip="2a0d:5600:1::7").get("/page/" + m, headers=NAV)) == 403 and not reached(m),
+           "listed IPv6 address served")
+
+@gw_attack("W41 block list survives a restart while the list's publisher is down or sends garbage")
+def _():
+    if not isinstance(S, Server):        # Apache phase: Fortress sits behind Apache; W40 already ran there
+        return
+    _listed_answer("45.155.205.250")    # make sure this Fortress has downloaded and saved the list
+    for mode in ("down", "garbage"):
+        BlockList.mode = mode
+        try:
+            fresh = Server(S.store, extra=S.extra, flush=False, data_dir=S.dir)
+            try:
+                url = "http://127.0.0.1:%d" % fresh.port
+                h = {"x-forwarded-for": "45.155.205.251", "user-agent": UA, "sec-fetch-site": "same-origin"}
+                first = httpx.get(url + "/.fortress/challenge", headers=h, timeout=10)
+                time.sleep(2)                                     # its refresh attempt has failed by now
+                again = httpx.get(url + "/.fortress/challenge", headers=h, timeout=10)
+                expect(first.status_code == 403 and again.status_code == 403,
+                       "publisher %s: saved list not used after restart (%s, %s)" % (mode, first.status_code,
+                                                                                     again.status_code))
+                ok = httpx.get(url + "/.fortress/challenge", headers=dict(h, **{"x-forwarded-for": new_ip()}),
+                               timeout=10)
+                expect(ok.status_code == 200, "publisher %s: ordinary visitor refused" % mode)
+            finally:
+                fresh.stop()
+        finally:
+            BlockList.mode = "ok"
+
 # ---- X: WebSockets through the gateway
 from websockets.sync.client import connect as ws_connect          # noqa: E402
 from websockets.exceptions import InvalidStatus, InvalidHandshake, InvalidURI, ConnectionClosed  # noqa: E402
@@ -3150,6 +3216,38 @@ def _():
     client(ua="Googlebot/2.1 (+http://www.google.com/bot.html)").get("/p/" + m, headers=NAV)
     expect(not reached(m), "fake Googlebot reached the app")
 
+_bl = itertools.count(1)
+
+
+def _listed_answer(ip, deadline=20):
+    """Fortress downloads its block list in the background after its first request: ask from a listed address
+    until it is refused (or give up)."""
+    end = time.time() + deadline
+    while True:
+        r = client(ip=ip).get("/.fortress/challenge")
+        if r.status_code != 200 or time.time() > end:
+            return r
+        time.sleep(0.5)
+
+
+def _blocklist_checks():
+    if SOURCE_FROM_IP:      # Caddy phase: visitors really connect from 127.x addresses, which no list may block
+        return
+    r = _listed_answer("45.155.205.%d" % (next(_bl) % 250 + 1))
+    expect(r.status_code in (401, 403) and "challenge" not in r.text,
+           "address on the block list was served: %s %r" % (r.status_code, r.text[:80]))
+    expect(code(client().get("/.fortress/challenge")) == 200,
+           "an ordinary visitor was refused: a poisoned block-list entry was obeyed")
+    m = tag()
+    c = client(ip="45.155.205.%d" % (next(_bl) % 250 + 1))
+    expect(blocked(c.get("/page/" + m, headers=NAV)) and not reached(m), "listed address reached the app")
+
+
+@fa_attack("FA21 an address on a block list is refused through the proxy; the list's poisoned entries are ignored")
+def _():
+    _blocklist_checks()
+
+
 @fa_last("FA20 Fortress down: the proxy refuses instead of letting everyone in (fail closed; runs last)")
 def _():
     c = client()
@@ -3872,6 +3970,7 @@ def run(store):
 
 
 def main():
+    BlockList.start()
     stores = sys.argv[1:] or ["memory", "sqlite"]
     allr = []
     for st in stores:

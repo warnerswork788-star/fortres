@@ -39,6 +39,17 @@ for _n in ALLOW_IPS:
         sys.exit("ALLOW_IPS entry %s is too broad (at most /8 for IPv4, /32 for IPv6)." % _n)
 
 
+def as_network(value):
+    """An address ("2001:db8::5", "::ffff:1.2.3.4") or address group ("2001:db8::/64") as a network; None if neither."""
+    try:
+        net = ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+    if net.version == 6 and net.prefixlen == 128 and net.network_address.ipv4_mapped:
+        return ipaddress.ip_network(net.network_address.ipv4_mapped)
+    return net
+
+
 class ACL:
     """Allow/block lists: static ones from the environment plus the admin API's (kept in the shared store and
     re-read every ACL_REFRESH seconds, so all instances agree). A store outage keeps the last good lists."""
@@ -69,12 +80,13 @@ class ACL:
                 pass
             finally:
                 cls.loaded, cls.loading = now, None
-        try:
-            a = ipaddress.ip_address(ip)
-        except ValueError:
+        a = as_network(ip)
+        if a is None:
             return None
-        if any(a in n for n in BLOCK_IPS) or any(a in n for n in cls.nets["block"]):
+        # An address group (an IPv6 /64, as bans use) is blocked if any blocked entry touches it, and allowed
+        # only if an allowed entry covers all of it: unsure always means not allowed.
+        if any(a.overlaps(n) for n in BLOCK_IPS + cls.nets["block"] if n.version == a.version):
             return "block"
-        if any(a in n for n in ALLOW_IPS) or any(a in n for n in cls.nets["allow"]):
+        if any(a.subnet_of(n) for n in ALLOW_IPS + cls.nets["allow"] if n.version == a.version):
             return "allow"
         return None
