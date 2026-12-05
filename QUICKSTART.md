@@ -38,10 +38,10 @@ signed image that runs on both x86-64 and ARM (arm64) servers.
    curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/warnerswork788-star/fortres/main/docker-compose.release.yml
    ```
    It runs the image pinned to its exact fingerprint, so it can never change underneath you:
-   `ghcr.io/warnerswork788-star/fortres@sha256:eb3ff80b59245b43493f4595cf7a9d4f5800a62eff2dcf32655609d1ca5a0958`.
+   `ghcr.io/warnerswork788-star/fortres@sha256:2d9d5f12714e7f4f972a7c90f9ecd593c62fda6407146ad6f35d8677b2a77f74`.
 2. (Optional) check that the image was built by this repository's release workflow:
    ```bash
-   cosign verify ghcr.io/warnerswork788-star/fortres@sha256:eb3ff80b59245b43493f4595cf7a9d4f5800a62eff2dcf32655609d1ca5a0958 \
+   cosign verify ghcr.io/warnerswork788-star/fortres@sha256:2d9d5f12714e7f4f972a7c90f9ecd593c62fda6407146ad6f35d8677b2a77f74 \
      --certificate-identity-regexp '^https://github.com/warnerswork788-star/fortres/.github/workflows/release.yml@refs/tags/v' \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com
    ```
@@ -71,7 +71,7 @@ signed image that runs on both x86-64 and ARM (arm64) servers.
 ## B. Without Docker (Linux or macOS, Python 3.11+)
 
 ```bash
-git clone --branch v20 https://github.com/warnerswork788-star/fortres && cd fortres
+git clone --branch v21 https://github.com/warnerswork788-star/fortres && cd fortres
 python3 -m venv .venv
 .venv/bin/pip install --require-hashes --no-deps -r requirements.lock
 
