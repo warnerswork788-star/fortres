@@ -1008,3 +1008,73 @@ def test_overload_detected_just_after_a_second_boundary(monkeypatch):
         return await F.Fortress(None).gate("10.78.0.1", "/", "GET", h, set(), ctx)
     v = asyncio.run(run())
     assert v is not None and v[0] == 503, v
+
+
+from fortress import helpers as FH  # noqa: E402
+from fortress import routes as FR  # noqa: E402
+
+
+def test_sliding_count_no_double_burst_at_boundary():
+    """Per-connection counter (WebSocket messages): a burst just before the boundary still counts just after it,
+    and is forgotten once a whole period has passed."""
+    c = FH.SlidingCount(10)
+    for _ in range(100):
+        c.hit(9.9)
+    assert c.hit(10.1) == pytest.approx(100)  # 100 x 99% still counted + 1; a fixed window would say 1
+    old = FH.SlidingCount(10)
+    for _ in range(100):
+        old.hit(9.9)
+    assert old.hit(25.0) == 1                # more than a whole period later: nothing carried over
+
+
+def test_appeal_cap_holds_across_hour_boundary(monkeypatch):
+    """A banned address can't get 2x APPEAL_MAX tries at the appeal by timing the hour boundary."""
+    patch(monkeypatch, "RATE_LIMIT_MAX", 10_000)
+    patch(monkeypatch, "AUTH_RATE_MAX", 10_000)                          # isolate the appeal cap under test
+    t = _clock(monkeypatch, (int(time.time()) // 3600 + 1) * 3600 - 0.5)
+    ip = "10.79.0.%d" % (_ip[0] % 250 + 1)
+    _ip[0] += 1
+    asyncio.run(F.store.set("ban:" + ip, 7200))
+    ok = 0
+    for i in range(2 * F.APPEAL_MAX):
+        if i == F.APPEAL_MAX - 2:
+            t[0] += 1.0                                                     # 0.5 s into the next hour
+        ok += login(client(ip=ip))[0] is not None
+    assert ok <= F.APPEAL_MAX, ok
+
+
+def test_pow_boost_does_not_lapse_at_minute_boundary(monkeypatch):
+    """During a session-minting flood the harder proof-of-work must not drop back at the start of each minute."""
+    t = _clock(monkeypatch, (int(time.time()) // 60 + 1) * 60 - 0.5)
+    asyncio.run(F.store.incr("gm:%d" % int(t[0] // 60), 120, 4 * F.GLOBAL_MINT_SOFT))
+    t[0] += 1.0
+    assert client().get("/security/challenge").json()["difficulty"] > F.POW_BITS
+
+
+def test_overload_share_holds_across_window_boundary(monkeypatch):
+    """While overloaded, an unknown address that used up its share can't get a fresh one at the window boundary."""
+    W = F.RATE_LIMIT_WINDOW
+    t = _clock(monkeypatch, (int(time.time()) // W + 1) * W + 0.05)
+    ip = "10.80.0.%d" % (_ip[0] % 250 + 1)
+    _ip[0] += 1
+
+    async def run():
+        await F.store.incr("ov:%s:%d" % (ip, int(t[0] // W) - 1), 2 * W, F.OVERLOAD_IP_MAX + 5)
+        for _ in range(F.GLOBAL_RATE_MAX + 50):
+            await F.store.incr("gl:%d" % int(t[0]), 3)
+        h = {"host": "127.0.0.1", "user-agent": "pytest", "sec-fetch-site": "same-origin", "accept": "text/html"}
+        ctx = {"upstream": F.GATEWAY, "open": False, "addr": ip}
+        return await F.Fortress(None).gate(ip, "/", "GET", h, set(), ctx)
+    v = asyncio.run(run())
+    assert v is not None and v[0] == 503, v
+
+
+def test_notes_quota_holds_across_hour_boundary(monkeypatch):
+    t = _clock(monkeypatch, (int(time.time()) // 3600 + 1) * 3600 + 1.0)   # 1 s into a new hour
+    ip = "10.81.0.%d" % (_ip[0] % 250 + 1)
+    _ip[0] += 1
+    c = client(ip=ip)
+    csrf = login(c)[0]
+    monkeypatch.setattr(FR.notes, "add", lambda owner, text: asyncio.sleep(0, "ok"))   # only the per-IP cap matters
+    asyncio.run(F.store.incr("nq:%s:%d" % (ip, int(t[0] // 3600) - 1), 7200, F.NOTES_PER_IP_HOUR))
+    assert c.post("/api/notes", json={"text": "hi"}, headers=H(csrf)).status_code == 429

@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v19 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v20 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,13 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v20: every limit is a sliding window.
+  1. Following v19's fix, the remaining fixed clock windows were replaced, so none of these can be doubled by timing
+     requests around a boundary: appeals by banned addresses (APPEAL_MAX per hour), the proof-of-work boost during a
+     minting flood (GLOBAL_MINT_SOFT; it used to lapse at the start of every minute), each address's share while
+     overloaded (OVERLOAD_IP_MAX), WebSocket messages per connection (WS_RATE_MAX) and the example app's notes
+     quota (NOTES_PER_IP_HOUR). Each has a regression test that pins the clock to the boundary and fails on v19.
 
 v19: limits that hold at every moment, ARM images, a tested install guide.
   1. Found by attack B17 on a CI run that crossed a minute boundary: the cap on sessions per address

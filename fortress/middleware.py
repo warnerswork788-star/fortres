@@ -148,6 +148,7 @@ class Fortress:
             add("ok", ("x", "ok:" + ip))
             if not forced:              # forced traffic can't use up the visitor's overload share
                 add("ov", ("i", "ov:%s:%d" % (ip, b), 2 * W, 1))
+                add("ov_prev", ("g", "ov:%s:%d" % (ip, b - 1)))
         # Only real verification attempts (same-origin JSON POSTs, which no other site can send) count here.
         # Challenge GETs are free to serve and can be embedded by any page, so they never touch this counter.
         if path == SEC + "/verify" and method == "POST" and not forced:
@@ -197,7 +198,7 @@ class Fortress:
         # first requests of every second through as if there were no overload.
         gl = g("gl_prev") * (1 - now % 1) + g("gl") if public else 0
         if public and gl > GLOBAL_RATE_MAX and not g("ok", False):
-            if forced or gl > OVERLOAD_CEILING * GLOBAL_RATE_MAX or g("ov") > OVERLOAD_IP_MAX:
+            if forced or gl > OVERLOAD_CEILING * GLOBAL_RATE_MAX or g("ov_prev") * (1 - (now % W) / W) + g("ov") > OVERLOAD_IP_MAX:
                 return 503, "Busy, retry shortly.", 5
 
         # Sliding window: with fixed minutes a bot timing the boundary could mint 2x AUTH_RATE_MAX sessions.
