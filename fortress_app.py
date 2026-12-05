@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v22 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v23 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -19,6 +19,34 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
 
+v23: apps and scripts with API keys, attacks spread over many addresses, the firewall, and honest test numbers.
+  1. API_KEYS (gateway and plug-in mode): apps, scripts and other servers send X-Fortress-Key instead of solving the
+     browser check. Fortress keeps only hashes; each key has its own rate limit (API_KEY_RATE_MAX), strikes and bans,
+     and can be limited to paths (API_KEY_PATHS). A wrong key is an offence; cross-site requests never use a key.
+     `python tools/fortress_admin.py new-key NAME` makes one. Your app sees X-Fortress-Verified: key:NAME.
+  2. Per network (a /24 for IPv4, a /48 for IPv6): a request limit for visitors without a session (NET_RATE_MAX), a
+     limit on verification attempts (NET_SESSION_MAX), and a network ban once NET_BAN_AFTER of its addresses are
+     banned. Never for private networks or ones holding your proxies; sessions keep working; the appeal stays open.
+  3. Optional network-owner database (ASN_DB, iptoasn.com's file): BLOCK_ASNS refused outright, HOSTING_ASNS (cloud
+     and hosting companies, where most bots run) must do HOSTING_BITS more proof-of-work.
+  4. tools/fortress_firewall.py copies bans and block lists into nftables, so a banned attacker is also shut out of
+     SSH, databases and everything else on the machine. One table of its own, replaced in a single step.
+  5. Fixed: bans on IPv6 visitors could not be lifted with `unban` (the admin API now takes the address, its /64,
+     net:<range> and k:<key name>).
+  6. Fixed: under connection pressure, each new connection closed up to 16 waiting connections instead of only the
+     excess (closed connections leave uvicorn's list later, and were counted again). Found by the new tests.
+  7. Correction: the mutation-testing results published since v18 ("232 ... all caught", v22's "310 in all") were
+     wrong. tools/mutate.py copied only part of the project, so one test file failed to import in every copy and
+     every planted bug looked caught. The tool now copies everything and refuses to run unless an unbroken copy
+     passes its tests. Run properly over every function of the security modules, the old tests caught 690 of
+     1,377 planted bugs: the request gate, the gateway proxy, the WebSocket relay, plug-in mode and the connection
+     guard were checked only by the attack suite, not by unit tests.
+  8. 293 new unit tests check each of those decisions at its exact edge (592 in all). Of the 1,319 planted bugs
+     the tool now makes, 88 change nothing a test could observe (a buffer size, a longer store lifetime, a log
+     line); each is listed with its reason in tools/mutation-accepted.txt and stops being skipped as soon as its
+     line changes. All 1,231 others are caught. Removing a statement that only logs no longer counts as a bug.
+  9. Attacks W42, W43, FA22: API keys through the gateway and every proxy, and attackers renting a whole network.
+
 v22: IPv6 visitors and the address lists; more proof for v21's features.
   1. Found by attack W40: BLOCK_IPS, ALLOW_IPS, the admin block/allow lists and BLOCKLIST_URLS were matched against
      the address as grouped for bans (an IPv6 /64), which matched nothing, so they never applied to IPv6 visitors.
@@ -28,7 +56,7 @@ v22: IPv6 visitors and the address lists; more proof for v21's features.
      networks, loopback, the attackers' own range) that must be ignored; listed addresses are attacked through every
      proxy and middleware (FA21, W40), and a restart with the list's publisher down or sending garbage (W41).
   3. Mutation testing covers sign-in protection, block lists, the sliding-window helpers and the gateway's proxy
-     step: 83 more planted bugs, all caught (310 in all).
+     step: 83 more planted bugs, all caught (310 in all). [Not true: see v23, item 7.]
 
 v21: sign-in protection, block lists of known-bad networks, weekly security patches.
   1. LOGIN_PATHS (gateway mode): failed sign-ins are limited per account (LOGIN_ACCOUNT_MAX in LOGIN_WINDOW), so
@@ -74,7 +102,7 @@ v18: more places to plug in, and more proof.
      headers could be judged on one copy while the app read the other. Fortress now refuses repeated
      decision headers (config.NO_DUPLICATES).
   5. Coverage measured in CI (unit tests plus the attack suite); mutation testing (tools/mutate.py, weekly in CI):
-     232 deliberately broken security decisions, all caught by the tests.
+     232 deliberately broken security decisions, all caught by the tests. [Not true: see v23, item 7.]
   6. The Helm chart on a real Kubernetes cluster in CI (kind, the last ingress-nginx release, TLS): attacks through
      the cluster and the NetworkPolicy checked from another pod.
   7. ingress-nginx is retired upstream, so the chart also targets Traefik (Ingress or Gateway API), Envoy Gateway

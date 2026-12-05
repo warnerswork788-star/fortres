@@ -1,6 +1,7 @@
 # Weekly (and on demand): mutation testing. tools/mutate.py plants one bug at a time in every function of the security
 # modules (flipped comparisons, swapped and/or, removed "not", refusals turned into "allow", numbers off by one,
 # deleted statements) and fails if the tests still pass. Split by module so each part fits in a runner's time.
+# Planted bugs reviewed as changing nothing observable are listed, each with its reason, in tools/mutation-accepted.txt.
 name: Mutation testing
 on:
   schedule:

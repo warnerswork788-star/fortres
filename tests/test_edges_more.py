@@ -111,7 +111,7 @@ def load_counters():
 
 
 def test_overload_edge_and_who_is_exempt(clock, load_counters):
-    now = int(clock[0]) + random.randrange(1000, 10 ** 6)           # a second no other test counted requests in
+    now = int(clock[0]) + random.randrange(1000, 10 ** 6) // 2 * 2       # unused by other tests; odd on purpose
     clock[0] = now + 0.5                                              # half of the last second counts
     setv("gl:%d" % (now - 1), 2 * (F.GLOBAL_RATE_MAX - 1), 30)
     xs = {"sec-fetch-site": "cross-site"}                             # forced requests are shed first
@@ -601,3 +601,76 @@ def test_admin_status_marks_permanent_entries(monkeypatch):
     for k in ("block", "allow"):
         asyncio.run(F.store.delete("acl:%s:%s" % (k, net)))
     assert ipaddress.ip_network(net)
+
+
+def test_overload_sheds_neither_health_checks_nor_verified_visitors(clock, load_counters):
+    now = int(clock[0]) + random.randrange(10 ** 6, 2 * 10 ** 6)
+    clock[0] = now + 0.0
+    setv("gl:%d" % (now - 1), int(F.OVERLOAD_CEILING * F.GLOBAL_RATE_MAX) + 50, 30)   # far past the ceiling
+    xs = {"sec-fetch-site": "cross-site"}
+    assert gate(new_ip(), "/", h=xs)[0] == 503 and gate(new_ip(), "/")[0] == 503
+    assert gate(new_ip(), "/healthz", h=xs) is None                   # monitoring keeps working
+    ip = new_ip()
+    h, _, _ = session(ip)
+    assert gate(ip, "/p", upstream=True, h=h) is None
+    assert gate(ip, "/api/notes", h=h) is None
+
+
+class _Conn:
+    def __init__(self, log):
+        self.transport = type("T", (), {"close": lambda s, me=self: log.append(me)})()
+
+
+def _evictor(monkeypatch, limit, open_, waiting):
+    log = []
+    monkeypatch.setattr(P.GuardedH11Protocol, "_waiting", collections.OrderedDict())
+    g = P.GuardedH11Protocol.__new__(P.GuardedH11Protocol)
+    g.limit_concurrency = limit
+    g.connections = set(range(open_))
+    victims = [_Conn(log) for _ in range(waiting)]
+    for v in victims:
+        g._waiting[v] = 1.0
+    return g, victims, log
+
+
+@pytest.mark.parametrize("open_,closed", [(8, 0), (9, 1), (11, 3), (40, 16)])
+def test_eviction_closes_just_the_excess(monkeypatch, open_, closed):
+    g, victims, log = _evictor(monkeypatch, 10, open_, 20)          # pressure starts above 8 (80% of 10)
+    g._evict_waiters()
+    assert log == victims[:closed]                                    # oldest first, at most 16 at a time
+
+
+def test_eviction_skips_the_new_connection_itself(monkeypatch):
+    g, victims, log = _evictor(monkeypatch, 10, 10, 1)
+    g._waiting.clear()
+    g._waiting[g] = 1.0                                               # only the new connection is waiting
+    g._evict_waiters()
+    assert log == [] and list(g._waiting) == [g]
+    g._waiting[victims[0]] = 1.0
+    g._waiting.move_to_end(g, last=False)
+    g._evict_waiters()
+    assert log == [victims[0]]
+
+
+def test_answer_cancels_the_old_header_timer(monkeypatch):
+    monkeypatch.setattr(P._H11Protocol, "on_response_complete", lambda self: None)
+    g, cancelled = _guard(monkeypatch)
+    armed = []
+    monkeypatch.setattr(P.GuardedH11Protocol, "_arm_header_timer", lambda self: armed.append(1))
+    g.on_response_complete()
+    assert cancelled == [1] and armed == [1]
+
+
+def test_appeal_counter_down_is_503(monkeypatch):
+    ip = "10.76.%d.%d" % (random.randrange(250), random.randrange(1, 250))
+    asyncio.run(F.store.set("ban:" + ip, 600))
+    c = client(ip=ip)
+    ch = c.get("/security/challenge").json()
+    n = 0
+    while not F.pow_ok(ch["challenge"], str(n), ch["difficulty"]):
+        n += 1
+
+    async def down(*a, **k):
+        raise F.StoreDown("down")
+    monkeypatch.setattr(FR, "sliding_incr", down)
+    assert c.post("/security/verify", json={"challenge": ch["challenge"], "nonce": str(n)}).status_code == 503

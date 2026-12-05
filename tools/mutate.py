@@ -50,6 +50,20 @@ SECURITY_MODULES = ["fortress/middleware.py", "fortress/helpers.py", "fortress/g
 # Calls whose removal or numbers no security test should depend on: logging and monitoring.
 QUIET = {"log", "logging", "METRICS", "security_event", "ALERTS", "gauge", "print", "record_verdict", "store_down",
          "upstream_down", "_diag"}
+# Reviewed planted bugs that change nothing a test could observe (see the file for each reason).
+ACCEPTED_FILE = os.path.join(ROOT, "tools", "mutation-accepted.txt")
+
+
+def accepted():
+    out = set()
+    if os.path.exists(ACCEPTED_FILE):
+        for line in open(ACCEPTED_FILE, encoding="utf-8"):
+            if line.strip() and not line.startswith("#"):
+                path, fn, kind, col, rest = (x.strip() for x in line.split(" | ", 4))
+                out.add((path, fn, kind, int(col), rest.rsplit(" | ", 1)[0].strip()))
+    return out
+
+
 SWAP = {ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt, ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
         ast.In: ast.NotIn, ast.NotIn: ast.In, ast.Is: ast.IsNot, ast.IsNot: ast.Is}
 
@@ -70,10 +84,14 @@ def _quiet_call(node):
     return isinstance(f, ast.Name) and f.id in QUIET
 
 
+skipped = [0]          # mutants left out because they are in ACCEPTED_FILE
+
+
 def mutants(path, funcs):
     """funcs: names to mutate, or None for every function in the file."""
     src = open(os.path.join(ROOT, path)).read()
     tree = ast.parse(src)
+    lines, ok = src.splitlines(), accepted()
     out = []
     for fn in ast.walk(tree):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or (funcs is not None and fn.name not in funcs):
@@ -104,6 +122,10 @@ def mutants(path, funcs):
                     isinstance(t, (ast.Attribute, ast.Subscript)) for t in node.targets)):
                 kinds.append("delete")
             for k in kinds:
+                key = (path, fn.name, k, node.col_offset, lines[node.lineno - 1].strip())
+                if key in ok:
+                    skipped[0] += 1
+                    continue
                 out.append((path, fn.name, node.lineno, node.col_offset, k))
     return src, out
 
@@ -195,6 +217,8 @@ def main():
             print("%-8s #%d %s:%d %s() %s" % ("caught" if caught else "SURVIVED", i, m[0], m[2], m[1], m[4]), flush=True)
     print("\n%d mutants, %d caught, %d survived: %s" % (len(todo), len(todo) - len(survivors), len(survivors),
                                                        ",".join(map(str, sorted(survivors)))))
+    print("(%d more were reviewed and accepted as changing nothing: %s)" % (skipped[0],
+                                                                           os.path.relpath(ACCEPTED_FILE, ROOT)))
     sys.exit(1 if survivors else 0)
 
 
