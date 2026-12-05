@@ -109,10 +109,12 @@ class Fortress:
             return 403, "Cross-site request refused."
         # Admin lists: blocked addresses are refused outright; allowlisted ones (your own machines) skip the
         # check, bans and limits but still had to pass every stateless check above.
-        acl = await ACL.match(ip)
+        # Lists are matched against the exact address: `ip` collapses IPv6 to its /64 (for bans and limits).
+        exact = ctx.get("addr") or ip
+        acl = await ACL.match(exact)
         if acl == "block":
             return 403, "Access denied."
-        if acl != "allow" and Feeds.blocked(ip):   # known-bad networks (BLOCKLIST_URLS); your allowlist wins
+        if acl != "allow" and Feeds.blocked(exact):   # known-bad networks (BLOCKLIST_URLS); your allowlist wins
             return 403, "Access denied."
         if acl == "allow" and (upstream or path in PUBLIC):
             ctx["allowlisted"] = True

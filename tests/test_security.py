@@ -1303,3 +1303,44 @@ def test_blocklist_settings_validated(value, ok):
     env = dict(os.environ, BLOCKLIST_URLS=value)
     p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
     assert (p.returncode == 0) == ok, p.stderr[-300:]
+
+
+# ---------------------------------------------------------------- IPv6 visitors and the allow/block lists
+def test_ipv6_visitor_matched_by_block_and_allow_lists(monkeypatch):
+    """Bans group IPv6 by /64, but the lists must see the exact address (found by attack W40: an IPv6 visitor on
+    a block list, BLOCK_IPS or the admin block list was let through, and IPv6 allowlisting never applied)."""
+    from fortress import acl as A
+    monkeypatch.setattr(A, "BLOCK_IPS", [ipaddress.ip_network("2a0d:5600:1::7/128")])
+    assert client(ip="2a0d:5600:1::7").get("/healthz").status_code == 403
+    assert client(ip="2a0d:5600:2::7").get("/healthz").status_code == 200
+    monkeypatch.setattr(A, "BLOCK_IPS", [])
+    monkeypatch.setattr(FD, "URLS", ["https://lists.example/drop"])
+    monkeypatch.setattr(FD.Feeds, "next_refresh", time.time() + 3600)
+    monkeypatch.setattr(FD.Feeds, "matcher", FD.Matcher([ipaddress.ip_network("2a0d:5600:1::/48")]))
+    assert client(ip="2a0d:5600:1:9::1").get("/healthz").status_code == 403
+    monkeypatch.setattr(A, "ALLOW_IPS", [ipaddress.ip_network("2a0d:5600:1:9::1/128")])
+    assert client(ip="2a0d:5600:1:9::1").get("/healthz").status_code == 200        # allowlist wins, exactly
+    assert client(ip="2a0d:5600:1:9::2").get("/healthz").status_code == 403        # ...for that address only
+
+
+@pytest.mark.parametrize("value,block,allow,expected", [
+    ("2001:db8:1:2::/64", ["2001:db8:1:2::5/128"], [], "block"),        # a group touching a blocked address
+    ("2001:db8:1:2::/64", [], ["2001:db8:1:2::5/128"], None),           # ...but one allowed address doesn't allow it
+    ("2001:db8:1:2::/64", [], ["2001:db8:1::/48"], "allow"),            # an allow entry covering the whole group
+    ("::ffff:203.0.113.5", ["203.0.113.0/24"], [], "block"),            # IPv4-mapped IPv6 is the IPv4 address
+    ("not-an-ip", ["0.0.0.0/0"], [], None),
+])
+def test_acl_match_address_groups(monkeypatch, value, block, allow, expected):
+    from fortress import acl as A
+    monkeypatch.setattr(A, "BLOCK_IPS", [ipaddress.ip_network(x) for x in block])
+    monkeypatch.setattr(A, "ALLOW_IPS", [ipaddress.ip_network(x) for x in allow])
+    monkeypatch.setattr(A.ACL, "nets", {"block": [], "allow": []})
+    monkeypatch.setattr(A.ACL, "loaded", time.time() + 3600)
+    assert asyncio.run(A.ACL.match(value)) == expected
+
+
+def test_blocklist_matcher_overlaps_address_groups():
+    m = FD.Matcher([ipaddress.ip_network(x) for x in ("2001:db8:1::/48", "2001:db8:9:9::5/128")])
+    ov = lambda n: m.overlaps(ipaddress.ip_network(n))                         # noqa: E731
+    assert ov("2001:db8:1:2::/64") and ov("2001:db8:9:9::/64") and not ov("2001:db8:9:8::/64")
+    assert not ov("2001:db8:2::/64")

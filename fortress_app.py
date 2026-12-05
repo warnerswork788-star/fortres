@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v21 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v22 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,17 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v22: IPv6 visitors and the address lists; more proof for v21's features.
+  1. Found by attack W40: BLOCK_IPS, ALLOW_IPS, the admin block/allow lists and BLOCKLIST_URLS were matched against
+     the address as grouped for bans (an IPv6 /64), which matched nothing, so they never applied to IPv6 visitors.
+     They now see the exact address; a /64 given anyway is blocked if any entry touches it and allowed only if an
+     entry covers all of it.
+  2. Every Fortress in the attack suite loads a block list with poisoned entries (half the internet, private
+     networks, loopback, the attackers' own range) that must be ignored; listed addresses are attacked through every
+     proxy and middleware (FA21, W40), and a restart with the list's publisher down or sending garbage (W41).
+  3. Mutation testing covers sign-in protection, block lists, the sliding-window helpers and the gateway's proxy
+     step: 83 more planted bugs, all caught (310 in all).
 
 v21: sign-in protection, block lists of known-bad networks, weekly security patches.
   1. LOGIN_PATHS (gateway mode): failed sign-ins are limited per account (LOGIN_ACCOUNT_MAX in LOGIN_WINDOW), so

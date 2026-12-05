@@ -4,6 +4,7 @@ every bug the tests did NOT catch ("survivors"). Each survivor is a check no tes
 
     python tools/mutate.py                       # default targets, unit tests, 4 workers
     python tools/mutate.py --list                # only list the mutants
+    python tools/mutate.py --files fortress/login.py   # only one file's mutants
     python tools/mutate.py --cmd "python attacks/run_attacks.py memory" --only 12,40   # re-check survivors
 """
 import argparse
@@ -20,9 +21,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGETS = {
     "fortress/middleware.py": ["gate", "forward_auth"],
     "fortress/helpers.py": ["client_ip", "client_addr", "check_session", "forced_request", "strike", "_trusted",
-                            "hostname", "canon", "suspicious"],
-    "fortress/gateway.py": ["_is_open", "foreign_ws_origin", "forward_headers"],
-    "fortress/acl.py": ["match", "_too_broad"],
+                            "hostname", "canon", "suspicious", "sliding_incr", "hit"],
+    "fortress/gateway.py": ["_is_open", "foreign_ws_origin", "forward_headers", "proxy"],
+    "fortress/acl.py": ["match", "_too_broad", "as_network"],
+    "fortress/login.py": ["is_login", "account_name", "allowed", "judge"],
+    "fortress/feeds.py": ["_urls", "_unsafe", "parse", "overlaps", "__contains__", "refresh", "_schedule", "blocked"],
 }
 SWAP = {ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt, ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
         ast.In: ast.NotIn, ast.NotIn: ast.In, ast.Is: ast.IsNot, ast.IsNot: ast.Is}
@@ -106,9 +109,13 @@ def main():
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--only", default="")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--files", default="", help="only these files, e.g. fortress/login.py,fortress/feeds.py")
     a = ap.parse_args()
     jobs, srcs = [], {}
+    files = {x for x in a.files.split(",") if x}
     for path, funcs in TARGETS.items():
+        if files and path not in files:
+            continue
         src, ms = mutants(path, funcs)
         srcs[path] = src
         jobs += ms

@@ -17,7 +17,7 @@ import re
 import sys
 import time
 from .config import DATA_DIR, TRUSTED, log
-from .acl import ALLOW_IPS
+from .acl import ALLOW_IPS, as_network
 from .observability import gauge
 
 KNOWN = {
@@ -82,6 +82,18 @@ class Matcher:
             bits = 32 if n.version == 4 else 128
             self.tables[n.version].setdefault(n.prefixlen, set()).add(int(n.network_address) >> (bits - n.prefixlen))
         self.size = sum(len(s) for t in self.tables.values() for s in t.values())
+
+    def overlaps(self, net):
+        """True if any listed entry lies inside or around net (an address group such as an IPv6 /64)."""
+        bits = 32 if net.version == 4 else 128
+        a = int(net.network_address)
+        for plen, s in self.tables[net.version].items():
+            if plen <= net.prefixlen:
+                if (a >> (bits - plen)) in s:
+                    return True
+            elif any((e << (bits - plen)) >> (bits - net.prefixlen) == a >> (bits - net.prefixlen) for e in s):
+                return True
+        return False
 
     def __contains__(self, addr):
         if addr.version == 6 and addr.ipv4_mapped:
@@ -179,10 +191,12 @@ class Feeds:
         if not URLS:
             return False
         cls._schedule()
-        try:
-            return ipaddress.ip_address(ip) in cls.matcher
-        except ValueError:
+        net = as_network(ip)
+        if net is None:
             return False
+        if net.num_addresses == 1:
+            return net.network_address in cls.matcher
+        return cls.matcher.overlaps(net)        # an address group: blocked if any listed entry touches it
 
 
 if URLS:
