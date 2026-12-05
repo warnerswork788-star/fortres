@@ -42,8 +42,8 @@ class UpstreamError(Exception):
 
 
 class _UpstreamResponse:
-    def __init__(self, pool, conn, status, headers, head):
-        self.pool, self.conn, self.status_code, self.headers, self.head = pool, conn, status, headers, head
+    def __init__(self, pool, conn, status, headers):
+        self.pool, self.conn, self.status_code, self.headers = pool, conn, status, headers
         self.done = False
 
     async def aiter_raw(self):
@@ -70,7 +70,7 @@ class _UpstreamResponse:
                 raise UpstreamBroke("unexpected %s" % type(ev).__name__)
 
     async def aclose(self):
-        await self.pool.release(self.conn, reuse=self.done or self.head)
+        await self.pool.release(self.conn, reuse=self.done)
 
 
 class Upstream:
@@ -173,7 +173,7 @@ class Upstream:
                 if isinstance(ev, h11.InformationalResponse):       # 100 Continue etc.
                     continue
                 if isinstance(ev, h11.Response):
-                    return _UpstreamResponse(self, conn, ev.status_code, list(ev.headers), method == b"HEAD")
+                    return _UpstreamResponse(self, conn, ev.status_code, list(ev.headers))
                 raise h11.RemoteProtocolError("unexpected %s" % type(ev).__name__)
         except asyncio.TimeoutError:
             writer.close()
@@ -333,8 +333,10 @@ async def proxy(scope, receive, send, reject, ctx):
                 headers.append((name.encode(), v.encode()))
         scope["state"]["proxied"] = True
         await send({"type": "http.response.start", "status": resp.status_code, "headers": headers})
-        if scope["method"] != "HEAD":
-            async for chunk in resp.aiter_raw():
+        head = scope["method"] == "HEAD"
+        # Read a HEAD answer to its end too (it has no body): the connection to your app can then be reused.
+        async for chunk in resp.aiter_raw():
+            if not head:
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
     finally:

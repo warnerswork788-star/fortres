@@ -23,6 +23,7 @@ import ast
 import concurrent.futures as cf
 import os
 import shutil
+import signal
 # A developer tool: it runs the test command on copies of this repo.
 import subprocess  # nosec B404
 import sys
@@ -162,12 +163,21 @@ def run_one(job):
                         ignore=shutil.ignore_patterns(".git", "__pycache__", "corpus", "*.egg-info", "node_modules"))
         if kind != "none":                      # "none": the baseline, an unbroken copy
             open(os.path.join(work, path), "w").write(apply(src, lineno, col, kind))
+        # Its own process group: on a hang, kill everything it started, not just the shell (a left-over test
+        # run would keep a CPU busy and slow, or change, the results of the mutants after it).
+        p = subprocess.Popen(cmd, shell=True, cwd=work, stdout=subprocess.DEVNULL,  # nosec B602
+                             stderr=subprocess.DEVNULL, start_new_session=True,
+                             env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         try:
-            p = subprocess.run(cmd, shell=True, cwd=work, capture_output=True, timeout=timeout,  # nosec B602
-                               env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
-            caught = p.returncode != 0
+            caught = p.wait(timeout=timeout) != 0
         except subprocess.TimeoutExpired:
             caught = True                       # a hang is noticed too
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
         return idx, caught
     finally:
         shutil.rmtree(work, ignore_errors=True)
