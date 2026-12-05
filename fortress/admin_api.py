@@ -9,7 +9,7 @@ from .config import (ADMIN_PATH)
 from .observability import (ALERTS, security_event)
 from .stores import (StoreDown, store)
 from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, _too_broad)
-from .helpers import (BAN_CACHE)
+from .helpers import (BAN_CACHE, normalize_ip)
 
 def _in_nets(ip, nets):
     try:
@@ -19,13 +19,14 @@ def _in_nets(ip, nets):
     return any(a in n for n in nets)
 
 
-_WHO_RE = re.compile(r"s:[0-9a-f]{16}")
+# A session, an API client or a network ban; anything else must be an address.
+_WHO_RE = re.compile(r"s:[0-9a-f]{16}|k:[a-z0-9][a-z0-9_-]{0,31}")
 ADMIN_FOREVER = 10 * 365 * 86400
 
 
 async def admin(scope, receive, send, admin_ip):
     """GET  status                      -> bans, blocked and allowed ranges (from the shared store)
-       POST unban  {"who": ip | "s:<session id>"}
+       POST unban  {"who": ip | "net:<range>" | "k:<API key name>" | "s:<session id>"}
        POST block  {"cidr": "...", "ttl": seconds (0 or absent = until removed)}
        POST allow  {"cidr": "...", "ttl": ...}
        POST remove {"list": "block"|"allow", "cidr": "..."}"""
@@ -65,9 +66,20 @@ async def admin(scope, receive, send, admin_ip):
             who = str(data.get("who", ""))
             if not _WHO_RE.fullmatch(who):
                 try:
-                    who = str(ipaddress.ip_address(who))
+                    if who.startswith("net:"):          # a banned network, as listed by status
+                        net = ipaddress.ip_network(who[4:])
+                        who = "net:" + str(net)
+                        await store.delete("pb:" + str(net))
+                    elif "/" in who:                     # an IPv6 /64, as bans record IPv6 visitors
+                        net = ipaddress.ip_network(who)
+                        if net.version != 6 or net.prefixlen != 64:
+                            raise ValueError
+                        who = str(net)
+                    else:                               # an IPv6 address lifts the ban on its /64
+                        who = normalize_ip(who) or str(ipaddress.ip_address(who))
                 except ValueError:
-                    return await reply(400, {"detail": "who must be an IP address or s:<session id>."})
+                    return await reply(400, {"detail": "who must be an IP address, net:<range>, k:<key name> or "
+                                                       "s:<session id>."})
             for k in ("ban:" + who, "st:" + who):
                 await store.delete(k)
             BAN_CACHE.pop(who, None)

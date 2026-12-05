@@ -291,15 +291,15 @@ Security fixes in v8 (vs v7):
  10. HSTS is only sent when COOKIE_SECURE is on (it could pin a dev host to HTTPS); challenge input
      length is capped before any hashing.
 """
-# The code lives in the fortress/ package (config, observability, stores, acl, feeds, helpers, crawlers, login, gateway,
-# admin_api, middleware, protocol, routes). This module stays the entry point and re-exports every name, so
+# The code lives in the fortress/ package (config, observability, stores, acl, feeds, networks, apikeys, helpers,
+# crawlers, login, gateway, admin_api, middleware, protocol, routes). This module stays the entry point and re-exports every name, so
 # `uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol` and `import fortress_app` keep working.
 # To replace something at runtime (tests), patch it in the fortress module that uses it, not here.
-from fortress import (acl, admin_api, config, crawlers, feeds, gateway, helpers, login,  # noqa: F401
-                      middleware, observability, protocol, routes, stores)
+from fortress import (acl, admin_api, apikeys, config, crawlers, feeds, gateway, helpers, login,  # noqa: F401
+                      middleware, networks, observability, protocol, routes, stores)
 
-MODULES = (config, observability, stores, acl, feeds, helpers, crawlers, login, gateway, admin_api, middleware, protocol,
-           routes)
+MODULES = (config, observability, stores, acl, feeds, networks, apikeys, helpers, crawlers, login, gateway, admin_api,
+           middleware, protocol, routes)
 for _m in MODULES:
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("__")})
 del _m

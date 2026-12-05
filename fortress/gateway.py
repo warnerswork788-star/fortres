@@ -205,6 +205,16 @@ def _private_cache(value):
     keep = [x for x in parts if x.split("=", 1)[0].strip().lower() not in ("public", "s-maxage", "private")]
     return ", ".join(["private"] + keep)
 
+def verified_value(ctx):
+    """What the gate verified, for your app: 1 (a visitor who passed the check), key:NAME (an API client),
+    allowlist (ALLOW_IPS / admin allowlist) or 0 (nothing: open paths, search engines)."""
+    if ctx.get("sid"):
+        return "1"
+    if ctx.get("api_key"):
+        return "key:" + ctx["api_key"]
+    return "allowlist" if ctx.get("allowlisted") else "0"
+
+
 def forward_headers(scope, ctx, drop=()):
     """Headers for your app: the client's, minus everything spoofable, plus what the gate verified."""
     hin = scope["headers"]
@@ -231,7 +241,7 @@ def forward_headers(scope, ctx, drop=()):
     secure = COOKIE_SECURE or scope.get("scheme") in ("https", "wss")
     out += [(b"x-forwarded-proto", b"https" if secure else b"http"),
             (b"x-forwarded-host", host.encode("latin1")),
-            (b"x-fortress-verified", b"1" if ctx.get("sid") else b"allowlist" if ctx.get("allowlisted") else b"0")]
+            (b"x-fortress-verified", verified_value(ctx).encode())]
     # Always present ("none" for people): proxies that copy headers then never leave a gap a client could fill.
     out.append((b"x-fortress-crawler", (ctx.get("crawler") or "none").encode()))
     if GATEWAY_SECRET:
