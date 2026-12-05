@@ -31,14 +31,6 @@ def new_net():
     return "45.%d.%d" % (100 + R % 100, _n[0] % 250)
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    """Frozen clock in the middle of a fresh rate window and minute (multiples of 60 are multiples of W)."""
-    t = [(int(F.time.time()) // 600 + 1) * 600 + 5.0]
-    monkeypatch.setattr(F.time, "time", lambda: t[0])
-    return t
-
-
 def gate(ip, path="/", method="GET", h=None, dup=(), upstream=False, open_path=False, addr=None, ctx=None):
     hh = {"host": "127.0.0.1", "user-agent": UA, "sec-fetch-site": "same-origin"}
     hh.update(h or {})
@@ -427,14 +419,6 @@ def test_page_pace_and_budget(clock):
 
 # ---------------------------------------------------------------- API keys
 KEY = "fk_" + "g" * 43
-
-
-@pytest.fixture
-def keyed(monkeypatch):
-    name = "gate-%d" % random.randrange(10 ** 6)
-    monkeypatch.setattr(apikeys, "KEYS", {apikeys.key_hash(KEY): name})
-    monkeypatch.setattr(apikeys, "RATE_MAX", 3)
-    return name
 
 
 def test_api_key_client(keyed, clock):

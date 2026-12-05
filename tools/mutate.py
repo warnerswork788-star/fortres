@@ -48,7 +48,8 @@ SECURITY_MODULES = ["fortress/middleware.py", "fortress/helpers.py", "fortress/g
                     "fortress/login.py", "fortress/feeds.py", "fortress/networks.py", "fortress/apikeys.py",
                     "fortress/routes.py", "fortress/admin_api.py", "fortress/crawlers.py", "fortress/protocol.py"]
 # Calls whose removal or numbers no security test should depend on: logging and monitoring.
-QUIET = {"log", "logging", "METRICS", "security_event", "ALERTS", "gauge", "print", "record_verdict", "store_down"}
+QUIET = {"log", "logging", "METRICS", "security_event", "ALERTS", "gauge", "print", "record_verdict", "store_down",
+         "upstream_down", "_diag"}
 SWAP = {ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt, ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
         ast.In: ast.NotIn, ast.NotIn: ast.In, ast.Is: ast.IsNot, ast.IsNot: ast.Is}
 

@@ -300,7 +300,7 @@ class Fortress:
         ctx["api_key"] = name
         return None
 
-    async def forward_auth(self, scope, send, reject):
+    async def forward_auth(self, scope, send):
         """Judge the request your proxy describes. 200 = let it through; anything else = your proxy refuses it.
         nginx's auth_request only understands 2xx/401/403, so for nginx every refusal is 401 (show the check page)
         or 403, and the real reason is in X-Fortress-Status."""
@@ -421,9 +421,7 @@ class Fortress:
             elif msg["type"] == "http.response.body":
                 await send(dict(msg, type="websocket.http.response.body"))
 
-        async def reject(status, detail, retry=None):
-            await JSONResponse({"detail": detail}, status_code=status)(scope, None, as_denial)
-        await self.forward_auth(scope, as_denial, reject)
+        await self.forward_auth(scope, as_denial)
 
     async def websocket(self, scope, receive, send):
         async def deny(code=1008):
@@ -544,7 +542,7 @@ class Fortress:
         if FORWARD_AUTH:
             if scope["path"] == SEC + "/auth" or (FORWARD_AUTH == "envoy" and (scope.get("raw_path") or b"")
                                                    .startswith(ENVOY_PREFIX.encode() + b"/")):
-                return await self.forward_auth(scope, send_w, reject)
+                return await self.forward_auth(scope, send_w)
             if not scope["path"].startswith(SEC + "/"):
                 return await reject(404, "Not found.")     # your proxy serves your app; Fortress only judges
         ctx = {}

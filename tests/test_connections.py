@@ -68,16 +68,25 @@ def closed(s, wait=0.5):
         return True
 
 
-def answered(s):
-    s.sendall(REQ)
+def read_answer(s):
+    """One whole HTTP answer (head and Content-Length body); b"" if the connection closed first."""
     s.settimeout(3)
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = s.recv(4096)
         if not chunk:
-            break
+            return b""
         data += chunk
-    return data.startswith(b"HTTP/1.1 ")
+    head, _, body = data.partition(b"\r\n\r\n")
+    n = next((int(x.split(b":")[1]) for x in head.lower().split(b"\r\n") if x.startswith(b"content-length:")), 0)
+    while len(body) < n:
+        body += s.recv(4096)
+    return head
+
+
+def answered(s):
+    s.sendall(REQ)
+    return read_answer(s).startswith(b"HTTP/1.1 ")
 
 
 def test_connections_per_address(server):
