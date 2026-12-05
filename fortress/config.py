@@ -291,3 +291,29 @@ NO_DUPLICATES = {"host", "content-length", "content-type", "x-csrf-token", "tran
 CTRL = re.compile(r"[\x00-\x1f\x7f]")
 CTRL_ALL = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")   # incl. bidi tricks
 CL_RE = re.compile(r"[0-9]{1,12}")          # ASCII digits only (str.isdigit() accepts '²' etc.)
+
+# Login protection (gateway mode): Fortress reads the account name from sign-in requests to LOGIN_PATHS and your
+# app's answer, then limits failed sign-ins per account (password guessing spread over many addresses) and per
+# visitor (one visitor trying many accounts: credential stuffing). Places that already signed in to an account
+# (same session or address) keep access while it is locked, so an attacker can't lock its owner out.
+LOGIN_PATHS = tuple(x.strip() for x in os.getenv("LOGIN_PATHS", "").split(",") if x.strip())
+for _p in LOGIN_PATHS:
+    if not _OPEN_RE.fullmatch(_p):
+        sys.exit("LOGIN_PATHS entries must be plain paths like /login (got %r)." % _p)
+if LOGIN_PATHS and not GATEWAY:
+    sys.exit("LOGIN_PATHS needs gateway mode (UPSTREAM_URL): Fortress must see the sign-in request and your app's "
+             "answer.")
+LOGIN_FIELDS = tuple(x.strip() for x in os.getenv("LOGIN_FIELDS", "username,email,login,user").split(",")
+                     if x.strip())
+try:
+    LOGIN_FAIL_STATUS = frozenset(int(x) for x in os.getenv("LOGIN_FAIL_STATUS", "400,401,403,422").split(",")
+                                  if x.strip())
+except ValueError:
+    sys.exit("LOGIN_FAIL_STATUS must be HTTP status codes, e.g. 401,403 (add 200 if your app answers a wrong "
+             "password with 200).")
+if not LOGIN_FAIL_STATUS or any(not 100 <= s <= 599 for s in LOGIN_FAIL_STATUS):
+    sys.exit("LOGIN_FAIL_STATUS must be HTTP status codes between 100 and 599.")
+LOGIN_WINDOW = _int("LOGIN_WINDOW", 900, 60, 86400)          # seconds the failure counts below cover
+LOGIN_ACCOUNT_MAX = _int("LOGIN_ACCOUNT_MAX", 10, 1)         # failures per account before it is locked for new places
+LOGIN_VISITOR_MAX = _int("LOGIN_VISITOR_MAX", 20, 1)         # failures per visitor (any accounts) before a ban
+LOGIN_MAX_BODY = 65536                                       # sign-in forms are small; larger ones are refused

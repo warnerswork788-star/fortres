@@ -6,6 +6,7 @@ HTTP paths:
               and a Set-Cookie trying to overwrite the gate's session cookie)
   /slow       waits 5 seconds before answering
   /big        streams 3 MB
+  /signin     a sign-in form: 302 when the body has password=right, else 401
   anything    JSON {method, target, headers, body_len, body_sha}
 WebSocket: any path; echoes every message back, and records the handshake like an HTTP request
 (method "WS"). A message "headers?" is answered with the handshake headers as JSON.
@@ -74,6 +75,12 @@ async def app(scope, receive, send):
     path = scope["path"]
     if path.startswith("/slow"):
         await asyncio.sleep(5)
+    if path.startswith("/signin"):          # a sign-in page: right password -> redirect, anything else -> 401
+        ok = b"password=right" in body
+        await send({"type": "http.response.start", "status": 302 if ok else 401,
+                    "headers": [(b"content-length", b"0")] + ([(b"location", b"/home")] if ok else [])})
+        await send({"type": "http.response.body", "body": b""})
+        return
     if path.startswith("/big"):
         data = b"x" * (3 * 1024 * 1024)
         await send({"type": "http.response.start", "status": 200,

@@ -19,6 +19,7 @@ from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, A
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, store_down)
 from .stores import (StoreDown, store)
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN)
+from .feeds import Feeds
 from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, client_addr, client_ip, cookie_value,
     forced_request, hostname, parse_headers, security_headers, strike, suspicious)
 from .crawlers import (crawler_claim, verified_crawler)
@@ -110,6 +111,8 @@ class Fortress:
         # check, bans and limits but still had to pass every stateless check above.
         acl = await ACL.match(ip)
         if acl == "block":
+            return 403, "Access denied."
+        if acl != "allow" and Feeds.blocked(ip):   # known-bad networks (BLOCKLIST_URLS); your allowlist wins
             return 403, "Access denied."
         if acl == "allow" and (upstream or path in PUBLIC):
             ctx["allowlisted"] = True

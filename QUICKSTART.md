@@ -49,7 +49,10 @@ signed image that runs on both x86-64 and ARM (arm64) servers.
    - under `app:`, replace `image: nginxdemos/hello` with your app's image. Keep it **without** a `ports:` line, so
      the internet can only reach it through Fortress;
    - set `UPSTREAM_URL` to your app's internal address, e.g. `http://app:3000`;
-   - set `ALLOWED_HOSTS` to your domain names, e.g. `example.com,www.example.com`.
+   - set `ALLOWED_HOSTS` to your domain names, e.g. `example.com,www.example.com`;
+   - recommended: remove the `#` in front of `LOGIN_PATHS` and set it to the path your sign-in form posts to (e.g.
+     `/login`), so password guessing is limited per account; and in front of `BLOCKLIST_URLS: spamhaus-drop`, so
+     known-bad networks are refused.
 
    `TRUSTED_PROXIES` is already set to Docker's internal network, which is where your HTTPS proxy's requests come
    from. Keep it: without it every visitor looks like the same address, so banning one attacker would lock
@@ -104,6 +107,8 @@ Run Fortress as in B but with `FORWARD_AUTH` instead of `UPSTREAM_URL`:
 
 Also set `TRUSTED_PROXIES` to your proxy's address, e.g. `TRUSTED_PROXIES=127.0.0.1`. Apache goes in front
 of way B (gateway mode): use `examples/apache.conf`.
+`BLOCKLIST_URLS` works in this mode too. Sign-in protection (`LOGIN_PATHS`) needs Fortress to see your app's
+answers, so it works only in ways A and B.
 
 ---
 
@@ -145,7 +150,11 @@ Run Fortress next to your app as in B, with `FORWARD_AUTH=nginx TRUSTED_PROXIES=
       going live, Fortress's log shows `client-ip check: ... chosen=visitor` when it sees real visitor addresses.
 - [ ] Running more than one copy of Fortress, or on a host that wipes its disk on restart? Use Redis
       (`STORE=redis`, `REDIS_URL=...`) so bans are shared and kept.
+- [ ] Recommended: `LOGIN_PATHS` set to your sign-in path (gateway mode) and `BLOCKLIST_URLS=spamhaus-drop`.
 - [ ] Optional but recommended: alerts (`ALERT_WEBHOOK_URL`) and metrics (`METRICS_TOKEN`). See README.md.
+- [ ] Security patches: the image is rebuilt weekly on the newest base image as `ghcr.io/warnerswork788-star/fortres:vN`
+      (signed). Follow that tag to get patches automatically, or update the pinned digest yourself. See README.md,
+      "Supply chain".
 
 ---
 

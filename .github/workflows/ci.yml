@@ -54,6 +54,13 @@ jobs:
       - run: ruff check --select E9,F,B --output-format concise .
       - run: bandit -q -r fortress_app.py fortress/ tools/ integrations/
       - run: pip-audit -r requirements.txt
+      # The real published block lists still parse (a publisher's format change would silently block nothing).
+      # Their sites can be down: on pull requests this only warns; the weekly scheduled run fails.
+      - name: Built-in block lists download and parse
+        continue-on-error: ${{ github.event_name != 'schedule' }}
+        run: |
+          pip install --require-hashes --no-deps -r requirements.lock
+          python tools/check_blocklists.py
 
   coverage:
     runs-on: ubuntu-24.04

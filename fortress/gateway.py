@@ -8,11 +8,13 @@ import re
 import time
 from fastapi.responses import HTMLResponse
 from urllib.parse import urlsplit
-from .config import (ALLOWED_HOSTS, COOKIE_SECURE, GATEWAY_OPEN_PATHS, GATEWAY_SECRET, GATEWAY_TIMEOUT,
-    MAX_HEADER_BYTES, SEC, UPSTREAM_SOCKET, UPSTREAM_URL, WS_IDLE_TIMEOUT, WS_MAX_MESSAGE, WS_RATE_MAX, _PLAIN_PATH,
+from .config import (ALLOWED_HOSTS, COOKIE_SECURE, FAIL_OPEN, GATEWAY_OPEN_PATHS, GATEWAY_SECRET, GATEWAY_TIMEOUT,
+    LOGIN_MAX_BODY, LOGIN_WINDOW, MAX_HEADER_BYTES, SEC, UPSTREAM_SOCKET, UPSTREAM_URL, WS_IDLE_TIMEOUT, WS_MAX_MESSAGE, WS_RATE_MAX, _PLAIN_PATH,
     log)
 from .observability import (gauge, upstream_down)
-from .helpers import (BAN_CACHE, SlidingCount, client_addr, hostname, safe_strike)
+from .helpers import (BAN_CACHE, SlidingCount, client_addr, client_ip, hostname, safe_strike)
+from .stores import StoreDown
+from . import login as _login
 
 class UpstreamBroke(Exception):
     """Your app's connection failed after its response had started: the client connection is just closed."""
@@ -259,6 +261,32 @@ async def proxy(scope, receive, send, reject, ctx):
                     return
         content = body()
 
+    acct, sign_in = None, _login.is_login(scope["path"], scope["method"])
+    if sign_in:     # read the (small) sign-in form to learn the account, then forward exactly those bytes
+        raw = b""
+        if content is not None:
+            async for chunk in content:
+                raw += chunk
+                if len(raw) > LOGIN_MAX_BODY:
+                    return await reject(413, "Payload too large.")
+        name = _login.account_name(raw, next((v.decode("latin1") for k, v in hin if k == b"content-type"), ""))
+        acct = _login.account_key(name) if name else None
+        try:
+            ok = await _login.allowed(acct, client_ip(scope), ctx.get("sid"))
+        except StoreDown:
+            log.error("sign-in refused: security store unavailable")
+            if not FAIL_OPEN:
+                return await reject(503, "Service unavailable.")
+            ok = True
+        if not ok:
+            return await reject(429, "Too many failed sign-ins for this account. Try again later, or from a "
+                                     "device that signed in to it before.", LOGIN_WINDOW)
+        out = [(k, v) for k, v in out if k != b"content-length"] + [(b"content-length", str(len(raw)).encode())]
+
+        async def once():
+            yield raw
+        content = once() if raw else None
+
     global _upstream
     _upstream = _upstream or Upstream(UPSTREAM_URL, UPSTREAM_SOCKET)
     target = scope.get("raw_path") or scope["path"].encode()
@@ -268,6 +296,11 @@ async def proxy(scope, receive, send, reject, ctx):
     except UpstreamError as e:
         upstream_down(e.why)
         return await (reject(504, "Upstream timed out.") if e.timeout else reject(502, "Upstream unavailable."))
+    if sign_in:
+        try:
+            await _login.judge(acct, client_ip(scope), ctx.get("sid"), resp.status_code, scope["path"])
+        except StoreDown:
+            log.error("sign-in result not recorded: security store unavailable")
     try:
         headers = []
         seen = set()
