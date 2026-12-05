@@ -974,6 +974,20 @@ def test_gateway_response_headers_hsts_and_stripping():
 
 
 # ---------------------------------------------------------------- limits hold across window boundaries
+@pytest.fixture
+def forget_load():
+    """These tests fake a flood (global and per-address load counters, the minting count). Wipe those counters
+    afterwards: with a shared store (Redis) they would make the next tests, and Fortress processes started by
+    them, think the site is overloaded for a few seconds."""
+    yield
+
+    async def wipe():
+        for prefix in ("gl:", "ov:", "gm:"):
+            for key, _ttl in await F.store.scan(prefix, 100000):
+                await F.store.delete(key)
+    asyncio.run(wipe())
+
+
 def _clock(monkeypatch, start):
     t = [start]
     monkeypatch.setattr(F.time, "time", lambda: t[0])
@@ -994,7 +1008,7 @@ def test_session_minting_cap_holds_across_minute_boundary(monkeypatch):
     assert minted <= F.AUTH_RATE_MAX, minted
 
 
-def test_overload_detected_just_after_a_second_boundary(monkeypatch):
+def test_overload_detected_just_after_a_second_boundary(monkeypatch, forget_load):
     """Overload is judged on a sliding second: a flood can't slip forced requests in at the start of each second
     (found by attack O03)."""
     t = _clock(monkeypatch, int(time.time()) + 0.9)
@@ -1043,7 +1057,7 @@ def test_appeal_cap_holds_across_hour_boundary(monkeypatch):
     assert ok <= F.APPEAL_MAX, ok
 
 
-def test_pow_boost_does_not_lapse_at_minute_boundary(monkeypatch):
+def test_pow_boost_does_not_lapse_at_minute_boundary(monkeypatch, forget_load):
     """During a session-minting flood the harder proof-of-work must not drop back at the start of each minute."""
     t = _clock(monkeypatch, (int(time.time()) // 60 + 1) * 60 - 0.5)
     asyncio.run(F.store.incr("gm:%d" % int(t[0] // 60), 120, 4 * F.GLOBAL_MINT_SOFT))
@@ -1051,7 +1065,7 @@ def test_pow_boost_does_not_lapse_at_minute_boundary(monkeypatch):
     assert client().get("/security/challenge").json()["difficulty"] > F.POW_BITS
 
 
-def test_overload_share_holds_across_window_boundary(monkeypatch):
+def test_overload_share_holds_across_window_boundary(monkeypatch, forget_load):
     """While overloaded, an unknown address that used up its share can't get a fresh one at the window boundary."""
     W = F.RATE_LIMIT_WINDOW
     t = _clock(monkeypatch, (int(time.time()) // W + 1) * W + 0.05)
@@ -1082,8 +1096,10 @@ def test_notes_quota_holds_across_hour_boundary(monkeypatch):
 
 # ---------------------------------------------------------------- login protection (gateway mode)
 LOGIN_PROBE = r"""
-import http.server, json, os, threading, urllib.parse
+import http.server, json, os, random, threading, urllib.parse
+R = random.randrange(1, 200)          # fresh accounts and addresses each run: a shared Redis remembers old ones
 HITS = []
+A = "alice%d" % random.randrange(10**9)
 class App(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -1115,25 +1131,26 @@ async def post(ip, data=None, json_=None, path="/login"):
 
 async def main():
     out = {}
-    out["owner_first"] = await post("198.51.100.1", {"username": "alice", "password": "right"})
+    out["owner_first"] = await post("198.51.%d.1" % R, {"username": A, "password": "right"})
     before = len(HITS)
-    out["spread"] = [await post("203.0.113.%d" % i, {"username": "alice", "password": "guess%d" % i})
+    out["spread"] = [await post("203.0.%d.%d" % (R, i), {"username": A, "password": "guess%d" % i})
                      for i in range(1, 11)]
     n = len(HITS)
-    out["locked_new_place"] = await post("203.0.113.50", {"username": "alice", "password": "right"})
-    out["locked_variants"] = [await post("203.0.113.51", {"username": "  ALICE "}),
-                              await post("203.0.113.52", {"email": "ａlice"}),          # fullwidth a
-                              await post("203.0.113.53", json_={"username": "Alice", "password": "x"}),
-                              await post("203.0.113.54", {"username": "alice"}, path="/login/")]
+    out["locked_new_place"] = await post("203.0.%d.50" % R, {"username": A, "password": "right"})
+    out["locked_variants"] = [await post("203.0.%d.51" % R, {"username": "  " + A.upper() + " "}),
+                              await post("203.0.%d.52" % R, {"email": "ａ" + A[1:]}),   # fullwidth a
+                              await post("203.0.%d.53" % R, json_={"username": A.capitalize(), "password": "x"}),
+                              await post("203.0.%d.54" % R, {"username": A}, path="/login/")]
     out["reached_app_while_locked"] = len(HITS) - n
-    out["owner_still_in"] = await post("198.51.100.1", {"username": "alice", "password": "right"})
-    out["other_account_ok"] = await post("203.0.113.60", {"username": "bob", "password": "right"})
+    out["owner_still_in"] = await post("198.51.%d.1" % R, {"username": A, "password": "right"})
+    out["other_account_ok"] = await post("203.0.%d.60" % R, {"username": "bob" + A, "password": "right"})
     out["forwarded_body"] = HITS[before].decode()
-    stuffing = [await post("192.0.2.9", {"username": "user%d" % i, "password": "x"}) for i in range(25)]
+    stuffing = [await post("192.0.%d.9" % R, {"username": "user%d-%s" % (i, A), "password": "x"}) for i in range(25)]
     out["stuffing"] = stuffing
-    t = httpx.ASGITransport(app=F.app, client=("192.0.2.9", 5000))
+    t = httpx.ASGITransport(app=F.app, client=("192.0.%d.9" % R, 5000))
     async with httpx.AsyncClient(transport=t, base_url="http://127.0.0.1") as c:
         out["stuffer_after"] = (await c.get("/hooks/x", headers={"user-agent": "Mozilla/5.0"})).status_code
+    out["account"] = A
     print(json.dumps(out))
 
 asyncio.run(main())
@@ -1150,14 +1167,15 @@ def test_login_protection_end_to_end():
     p = subprocess.run([sys.executable, "-c", LOGIN_PROBE], cwd=ROOT, env=env, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr[-1500:]
     out = json.loads(p.stdout.strip().splitlines()[-1])
-    assert out["owner_first"] == 302
-    assert out["spread"] == [401] * 10                                  # each guess reached the app and failed
-    assert out["locked_new_place"] == 429                               # even the right password, from a new place
-    assert out["locked_variants"] == [429] * 4
+    log = p.stderr[-3000:]                                              # Fortress's own log, shown on a failure
+    assert out["owner_first"] == 302, log
+    assert out["spread"] == [401] * 10, (out, log)   # each guess reached the app and failed
+    assert out["locked_new_place"] == 429, (out, log)   # even the right password, from a new place
+    assert out["locked_variants"] == [429] * 4, (out, log)
     assert out["reached_app_while_locked"] == 0
     assert out["owner_still_in"] == 302                                 # the owner's own address still gets in
     assert out["other_account_ok"] == 302                               # other accounts unaffected
-    assert out["forwarded_body"] == "username=alice&password=guess1"
+    assert out["forwarded_body"] == "username=%s&password=guess1" % out["account"]
     assert out["stuffing"][:20] == [401] * 20 and 403 in out["stuffing"]   # banned after LOGIN_VISITOR_MAX
     assert out["stuffer_after"] == 403
 
