@@ -1,5 +1,6 @@
-# Weekly (and on demand): mutation testing. tools/mutate.py breaks each security decision on purpose (flipped
-# comparisons, swapped and/or, removed "not", refusals turned into "allow") and fails if the tests still pass.
+# Weekly (and on demand): mutation testing. tools/mutate.py plants one bug at a time in every function of the security
+# modules (flipped comparisons, swapped and/or, removed "not", refusals turned into "allow", numbers off by one,
+# deleted statements) and fails if the tests still pass. Split by module so each part fits in a runner's time.
 name: Mutation testing
 on:
   schedule:
@@ -14,7 +15,15 @@ concurrency:
 jobs:
   mutate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        files:
+          - fortress/middleware.py
+          - fortress/gateway.py,fortress/protocol.py
+          - fortress/helpers.py,fortress/routes.py,fortress/admin_api.py
+          - fortress/acl.py,fortress/login.py,fortress/feeds.py,fortress/networks.py,fortress/apikeys.py,fortress/crawlers.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with: {persist-credentials: false}
@@ -23,6 +32,8 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Mutants (fails if any survives)
         shell: bash          # -o pipefail: the tee must not hide the result
-        run: python tools/mutate.py --workers 4 --timeout 240 | tee mutation.log
+        env:
+          FILES: ${{ matrix.files }}
+        run: set -o pipefail; python tools/mutate.py --all --files "$FILES" --workers 4 --timeout 240 | tee mutation.log
       - if: always()
         run: tail -n 3 mutation.log >> "$GITHUB_STEP_SUMMARY"
