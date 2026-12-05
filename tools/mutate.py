@@ -132,12 +132,11 @@ def run_one(job):
     idx, (path, fn, lineno, col, kind), src, cmd, timeout = job
     work = tempfile.mkdtemp(prefix="mut%d_" % idx)
     try:
-        for d in ("fortress", "tests", "attacks", "integrations", "examples", "fuzz"):
-            shutil.copytree(os.path.join(ROOT, d), os.path.join(work, d), ignore=shutil.ignore_patterns("__pycache__", "corpus"))
-        for f in ("fortress_app.py", "requirements.txt", "requirements.lock", "Dockerfile"):
-            shutil.copy(os.path.join(ROOT, f), work)
-        os.makedirs(os.path.join(work, ".github", "workflows"))
-        open(os.path.join(work, path), "w").write(apply(src, lineno, col, kind))
+        # The whole project (tests read workflows, compose files, docs...), minus git data and caches.
+        shutil.copytree(ROOT, work, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".git", "__pycache__", "corpus", "*.egg-info", "node_modules"))
+        if kind != "none":                      # "none": the baseline, an unbroken copy
+            open(os.path.join(work, path), "w").write(apply(src, lineno, col, kind))
         try:
             p = subprocess.run(cmd, shell=True, cwd=work, capture_output=True, timeout=timeout,  # nosec B602
                                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
@@ -176,6 +175,12 @@ def main():
         for i, m in todo:
             print(i, *m)
         return
+    # The copy must pass the tests before any bug is planted. Otherwise every mutant "fails" for an unrelated reason
+    # (a file the tests need wasn't copied, a broken test) and the run reports everything as caught.
+    if todo:
+        _, ok = run_one((-1, (todo[0][1][0], "-", 0, 0, "none"), srcs[todo[0][1][0]], a.cmd, a.timeout))
+        if ok:
+            sys.exit("The tests fail on an unbroken copy of the project: fix that first (no mutant was run).")
     survivors = []
     with cf.ThreadPoolExecutor(a.workers) as ex:
         futs = [ex.submit(run_one, (i, m, srcs[m[0]], a.cmd, a.timeout)) for i, m in todo]

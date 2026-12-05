@@ -19,7 +19,6 @@ import hashlib
 import hmac
 import os
 import re
-import secrets
 import sys
 from .config import _int
 
@@ -30,10 +29,6 @@ KEY_RE = re.compile(r"fk_[A-Za-z0-9_-]{32,64}")
 
 def key_hash(key):
     return hashlib.sha256(key.encode("ascii", "replace")).hexdigest()
-
-
-def new_key():
-    return "fk_" + secrets.token_urlsafe(32)
 
 
 def _parse(raw):
