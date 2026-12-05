@@ -10,7 +10,7 @@ from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, COOKIE_NAME, COO
     GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, NOTES_PER_IP_HOUR, POW_BITS, SEC, SESSION_TTL, STRIKE_LIMIT, log)
 from .observability import (METRICS)
 from .stores import (StoreDown, notes, store)
-from .helpers import (BadJSON, _eq, _h, _ua_hash, client_ip, cookie_value, issue_session, pow_ok, read_json,
+from .helpers import (sliding_incr, BadJSON, _eq, _h, _ua_hash, client_ip, cookie_value, issue_session, pow_ok, read_json,
     safe_strike)
 from .gateway import (GATE_PAGE)
 from .middleware import (Fortress)
@@ -39,7 +39,7 @@ async def challenge(request: Request):
     ua = request.headers.get("user-agent", "")
     ts, rnd, d = int(time.time()), secrets.token_hex(8), POW_BITS
     try:   # harder only when many SOLVED sessions were issued (never from challenge spam), max +3 bits (8x)
-        n = await store.incr("gm:%d" % (ts // 60), 120, 0)
+        n = await sliding_incr("gm", 60, 0)     # sliding: the boost can't lapse at the start of each minute
         if n > GLOBAL_MINT_SOFT:
             d += min(3, 1 + int(math.log2(n / GLOBAL_MINT_SOFT)))
     except StoreDown:
@@ -84,7 +84,7 @@ async def verify(request: Request):
         return JSONResponse({"detail": "Harder verification required.", "retry": True}, status_code=403)
     if appeal:
         try:
-            if await store.incr("ap:%s:%d" % (ip, int(time.time() // 3600)), 7200) > APPEAL_MAX:
+            if await sliding_incr("ap:" + ip, 3600) > APPEAL_MAX:
                 return JSONResponse({"detail": "Too many requests."}, status_code=429)
         except StoreDown:
             return JSONResponse({"detail": "Service unavailable."}, status_code=503)
@@ -176,7 +176,7 @@ async def add_note(request: Request):
     if text is None:
         return JSONResponse({"detail": "Bad request."}, status_code=400)
     try:   # per-IP hourly cap: minting many sessions from one address can't multiply the quota
-        if await store.incr("nq:%s:%d" % (client_ip(request.scope), int(time.time() // 3600)), 7200) > NOTES_PER_IP_HOUR:
+        if await sliding_incr("nq:" + client_ip(request.scope), 3600) > NOTES_PER_IP_HOUR:
             return JSONResponse({"detail": "Quota reached."}, status_code=429)
     except StoreDown:
         if not FAIL_OPEN:

@@ -12,7 +12,7 @@ from .config import (ALLOWED_HOSTS, COOKIE_SECURE, GATEWAY_OPEN_PATHS, GATEWAY_S
     MAX_HEADER_BYTES, SEC, UPSTREAM_SOCKET, UPSTREAM_URL, WS_IDLE_TIMEOUT, WS_MAX_MESSAGE, WS_RATE_MAX, _PLAIN_PATH,
     log)
 from .observability import (gauge, upstream_down)
-from .helpers import (BAN_CACHE, client_addr, hostname, safe_strike)
+from .helpers import (BAN_CACHE, SlidingCount, client_addr, hostname, safe_strike)
 
 class UpstreamBroke(Exception):
     """Your app's connection failed after its response had started: the client connection is just closed."""
@@ -346,7 +346,7 @@ async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
     reason = [1000]
 
     async def client_to_app():
-        window, n = int(time.time() // 10), 0
+        rate = SlidingCount(10)
         while True:
             m = await receive()
             if m["type"] != "websocket.receive":
@@ -359,10 +359,7 @@ async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
                 reason[0] = 1009
                 return
             now = time.time()
-            if int(now // 10) != window:
-                window, n = int(now // 10), 0
-            n += 1
-            if n > WS_RATE_MAX:
+            if rate.hit(now) > WS_RATE_MAX:
                 await safe_strike(ip, 1, "websocket-flood", scope["path"], "s:" + sid if sid else None)
                 reason[0] = 1008
                 return

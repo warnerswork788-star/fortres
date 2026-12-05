@@ -227,6 +227,34 @@ async def strike(ip, weight, reason, path, who=None):
         if who != ip:
             await strike(ip, 5, "session-banned", path)
 
+class SlidingCount:
+    """In-process sliding-window counter (one per connection): this period plus the unexpired share of the last,
+    so a burst timed around the clock boundary can't count twice the limit."""
+    __slots__ = ("period", "window", "n", "prev")
+
+    def __init__(self, period):
+        self.period, self.window, self.n, self.prev = period, None, 0, 0
+
+    def hit(self, now):
+        w = int(now // self.period)
+        if w != self.window:
+            self.prev = self.n if self.window is not None and w == self.window + 1 else 0
+            self.window, self.n = w, 0
+        self.n += 1
+        return self.prev * (1 - (now % self.period) / self.period) + self.n
+
+
+async def sliding_incr(prefix, period, amount=1):
+    """Count an event per `period` seconds as a sliding window: this period plus the unexpired share of the last.
+    A fixed window restarts at zero on the clock boundary, so timing requests around it gets twice the limit.
+    One store round trip. Raises StoreDown like the store does."""
+    now = time.time()
+    w = int(now // period)
+    cur, prev = await store.multi([("i", "%s:%d" % (prefix, w), 2 * period, amount),
+                                   ("g", "%s:%d" % (prefix, w - 1))])
+    return prev * (1 - (now % period) / period) + cur
+
+
 async def safe_strike(*a, **k):
     """Strike from a route handler: a store outage must not turn into an unhandled 500."""
     try:
