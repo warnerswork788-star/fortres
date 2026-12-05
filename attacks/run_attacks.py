@@ -3317,7 +3317,8 @@ def _key_checks():
     for path, key in (("/svc/", "fk_" + "x" * 43), ("/page/", API_KEY), ("/svc/", "")):
         m = tag()
         st = code(client(ip=new_ip(), modern=False).get(path + m, headers={"x-fortress-key": key}))
-        expect(st in (401, 403) and not reached(m), "%s with key %r: %s" % (path, key[:6], st))
+        # Refused: 401/403, or ingress-nginx's 302 to the check page. What matters is that the app never saw it.
+        expect(st in (302, 401, 403) and not reached(m), "%s with key %r: %s" % (path, key[:6], st))
 
 
 def _blocklist_checks():
