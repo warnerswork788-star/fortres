@@ -85,6 +85,8 @@ def mutants(path, funcs):
         for node in ast.walk(fn):
             if id(node) in nested or id(node) in quiet or node is first:
                 continue
+            if isinstance(node, ast.Expr) and id(getattr(node.value, "value", node.value)) in quiet:
+                continue                        # a statement that only logs: removing it changes no decision
             kinds = []
             if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in SWAP:
                 kinds.append("compare")
