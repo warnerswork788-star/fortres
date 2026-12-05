@@ -78,6 +78,28 @@ network, or firewall it; then optionally reject requests whose `X-Fortress-Auth`
 | `SESSION_NAV_MAX` / `SESSION_NAV_BUDGET` | `60` / `500` | Page loads per session per minute / before re-checking |
 | `ALLOW_AUTOMATION` | `false` | `true` lets WebDriver/headless browsers get sessions (e.g. for your own tests) |
 | `WS_MAX_MESSAGE_BYTES` / `WS_RATE_MAX` / `WS_IDLE_TIMEOUT` | `1048576` / `100` / `300` | WebSocket message size, messages per 10 s, idle seconds |
+
+### Protect your sign-in page (password guessing and credential stuffing)
+
+Attackers guessing passwords spread their tries over thousands of addresses, so a limit per address alone doesn't
+stop them. Tell Fortress where your sign-in form posts, and it limits failed sign-ins **per account** as well:
+
+```bash
+LOGIN_PATHS=/login            # where your sign-in form or API posts (comma-separated)
+```
+
+- **Per account:** after `LOGIN_ACCOUNT_MAX` (10) failed sign-ins in `LOGIN_WINDOW` (15 minutes), from anywhere, the
+  account is locked for places that haven't signed in to it before. They get `429` and your app never sees the try.
+- **The owner keeps access:** a browser session or address that signed in to the account successfully stays able to
+  sign in while it is locked (for 30 days), so an attacker can't lock the real person out from the outside.
+- **Per visitor:** a visitor with `LOGIN_VISITOR_MAX` (20) failures in the window, whatever the accounts, is banned
+  (credential stuffing: one visitor trying a leaked list of many accounts).
+- Fortress reads the account from the form or JSON body field `username`, `email`, `login` or `user`
+  (`LOGIN_FIELDS`), however it is typed (case, spaces, look-alike Unicode letters). It stores only a keyed hash of it.
+- A failure is your app answering with a status in `LOGIN_FAIL_STATUS` (`400,401,403,422`). If your app answers a
+  wrong password with `200` and a right one with a redirect, set `LOGIN_FAIL_STATUS=200`.
+- Gateway mode only: Fortress has to see the sign-in request and your app's answer. The body reaches your app
+  byte for byte. Metrics: `fortress_login_total{result="failed"|"ok"}`; a locked account is logged as `login-locked`.
 | `WS_PER_SESSION` / `WS_PER_IP` | `8` / `32` | Open WebSockets per session / per address (per worker) |
 
 The gate's own endpoints live under `/.fortress/` (health check: `/.fortress/healthz`).
@@ -319,6 +341,7 @@ that a verified WebSocket works is skipped for them.
 
 | `ADMIN_TOKEN` | Turns on the admin API (32+ characters): list bans, unban, block or allowlist addresses and ranges. Only answers requests carrying the token from `ADMIN_NETWORKS` (default: private networks; `*` = anywhere). Changes reach every instance within 5 seconds and are logged and alerted. |
 | `BLOCK_IPS` / `ALLOW_IPS` | Fixed lists (comma-separated addresses/ranges). Blocked: always refused. Allowlisted (your own machines, e.g. uptime monitors): no check, bans or rate limits, but still subject to the Host, request-smuggling and cross-site checks; your app sees `X-Fortress-Verified: allowlist`. |
+| `BLOCKLIST_URLS` | Lists of known-bad addresses, refused outright and kept up to date. `spamhaus-drop` (networks hijacked or run by criminals; recommended), `tor-exits` (Tor exit nodes; this also blocks people who use Tor for privacy), or your own `https://` URLs with one address or range per line. Downloaded again every `BLOCKLIST_REFRESH` seconds (default 21600, 6 hours) in the background. A list that can't be downloaded, comes back empty or shrinks suddenly keeps its last good copy, which is also saved in the data folder for restarts. Entries covering private networks, your `TRUSTED_PROXIES`, your `ALLOW_IPS` or a huge share of the internet are ignored, so a bad list can't lock everyone out. Your allowlists always win. Metric: `fortress_blocklist_entries`. |
 
 Admin from the command line (standard library only):
 ```bash
@@ -442,6 +465,17 @@ The full list is in the docstring at the top of `fortress_app.py`.
 - **Releases:** pushing a tag `v...` runs `.github/workflows/release.yml`. It publishes the image to `ghcr.io` with
   an SBOM and build provenance, signs it with Sigstore, and verifies the signature. Keyless signing means there is no
   signing key to steal. The workflow file has the `cosign verify` command for checking an image yourself.
+- **Weekly security patches:** every Monday `.github/workflows/rebuild.yml` rebuilds the latest release on the newest
+  `python:3.15-slim` base image (operating-system and Python fixes), checks it, and publishes it signed for x86-64
+  and ARM as `ghcr.io/warnerswork788-star/fortres:vN` (the tag moves to the patched build) and `:vN-pYYYYMMDD`. It
+  never changes Fortress's code, and publishes nothing when the base image hasn't changed. Follow the `:vN` tag (for
+  example with Watchtower or your platform's image updates) to get these patches automatically; pin a digest, as
+  `docker-compose.release.yml` does, if you prefer to update by hand. Check either kind of image with:
+  ```bash
+  cosign verify ghcr.io/warnerswork788-star/fortres:v21 \
+    --certificate-identity-regexp '^https://github.com/warnerswork788-star/fortres/.github/workflows/(release|rebuild).yml@refs/(tags/v|heads/main)' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com
+  ```
 
 After changing `requirements.txt`, regenerate the lock:
 `pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o requirements.lock requirements.txt`

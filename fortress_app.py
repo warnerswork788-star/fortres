@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v20 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v21 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,19 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v21: sign-in protection, block lists of known-bad networks, weekly security patches.
+  1. LOGIN_PATHS (gateway mode): failed sign-ins are limited per account (LOGIN_ACCOUNT_MAX in LOGIN_WINDOW), so
+     password guessing spread over thousands of addresses locks the account for new places, while places that
+     signed in to it before keep access (an attacker can't lock the owner out). A visitor failing on many accounts
+     (credential stuffing) is banned after LOGIN_VISITOR_MAX. Account names are read from form or JSON bodies,
+     normalised (case, spaces, look-alike Unicode) and stored only as keyed hashes. Attacks W37-W39.
+  2. BLOCKLIST_URLS: spamhaus-drop, tor-exits or your own https:// lists, refreshed in the background
+     (BLOCKLIST_REFRESH), saved for restarts, last good copy kept when a download fails or looks wrong. Entries that
+     would block private networks, your proxies, your allowlist or a huge range are ignored. CI downloads the real
+     lists weekly to catch format changes.
+  3. .github/workflows/rebuild.yml rebuilds the latest release on the newest base image every week, checks it, and
+     publishes it signed for x86-64 and ARM as :vN and :vN-pYYYYMMDD. Fortress's code never changes there.
 
 v20: every limit is a sliding window.
   1. Following v19's fix, the remaining fixed clock windows were replaced, so none of these can be doubled by timing
@@ -267,14 +280,15 @@ Security fixes in v8 (vs v7):
  10. HSTS is only sent when COOKIE_SECURE is on (it could pin a dev host to HTTPS); challenge input
      length is capped before any hashing.
 """
-# The code lives in the fortress/ package (config, observability, stores, acl, helpers, crawlers, gateway,
+# The code lives in the fortress/ package (config, observability, stores, acl, feeds, helpers, crawlers, login, gateway,
 # admin_api, middleware, protocol, routes). This module stays the entry point and re-exports every name, so
 # `uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol` and `import fortress_app` keep working.
 # To replace something at runtime (tests), patch it in the fortress module that uses it, not here.
-from fortress import (acl, admin_api, config, crawlers, gateway, helpers, middleware, observability,  # noqa: F401
-                      protocol, routes, stores)
+from fortress import (acl, admin_api, config, crawlers, feeds, gateway, helpers, login,  # noqa: F401
+                      middleware, observability, protocol, routes, stores)
 
-MODULES = (config, observability, stores, acl, helpers, crawlers, gateway, admin_api, middleware, protocol, routes)
+MODULES = (config, observability, stores, acl, feeds, helpers, crawlers, login, gateway, admin_api, middleware, protocol,
+           routes)
 for _m in MODULES:
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("__")})
 del _m

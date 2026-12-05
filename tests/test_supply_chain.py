@@ -96,3 +96,14 @@ def test_packages_share_one_version_and_license():
     assert len(set(vers.values())) == 1, vers
     assert json.load(open(os.path.join(ROOT, "composer.json")))["license"] == "Apache-2.0"
     assert "Apache License" in open(os.path.join(ROOT, "LICENSE")).read()[:200]
+
+
+def test_dockerfile_base_line_readable_by_patch_workflow():
+    """release.yml and rebuild.yml read the base image name and digest from the FROM line with the same pattern;
+    a different FROM layout would silently stop weekly security patches."""
+    pattern = r"FROM (python:[0-9a-z.-]*)@(sha256:[0-9a-f]{64})"
+    froms = [line for line in open(os.path.join(ROOT, "Dockerfile")) if line.startswith("FROM ")]
+    assert len(froms) == 1 and re.fullmatch(pattern, froms[0].strip()), froms
+    for wf in ("release.yml", "rebuild.yml"):
+        text = open(os.path.join(ROOT, ".github/workflows", wf)).read()
+        assert "org.opencontainers.image.base.digest=" in text, wf

@@ -22,6 +22,8 @@ services:
       GATEWAY_SECRET: ${GATEWAY_SECRET:?set GATEWAY_SECRET}         # 32+ random characters; your app checks X-Fortress-Auth
       TRUSTED_PROXIES: 172.16.0.0/12                                # Docker's network, where your HTTPS proxy's requests come from
       # GATEWAY_OPEN_PATHS: /webhooks/stripe,/api/public/           # machine clients that can't solve a check
+      # LOGIN_PATHS: /login                                         # your sign-in form: limits password guessing
+      # BLOCKLIST_URLS: spamhaus-drop                               # refuse known-bad networks, kept up to date
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

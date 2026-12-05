@@ -1078,3 +1078,210 @@ def test_notes_quota_holds_across_hour_boundary(monkeypatch):
     monkeypatch.setattr(FR.notes, "add", lambda owner, text: asyncio.sleep(0, "ok"))   # only the per-IP cap matters
     asyncio.run(F.store.incr("nq:%s:%d" % (ip, int(t[0] // 3600) - 1), 7200, F.NOTES_PER_IP_HOUR))
     assert c.post("/api/notes", json={"text": "hi"}, headers=H(csrf)).status_code == 429
+
+
+# ---------------------------------------------------------------- login protection (gateway mode)
+LOGIN_PROBE = r"""
+import http.server, json, os, threading, urllib.parse
+HITS = []
+class App(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        HITS.append(body)
+        if self.headers.get("content-type", "").startswith("application/json"):
+            pw = json.loads(body).get("password")
+        else:
+            pw = urllib.parse.parse_qs(body.decode()).get("password", [""])[0]
+        self.send_response(302 if pw == "right" else 401)
+        self.send_header("content-length", "0")
+        self.end_headers()
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a):
+        pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+os.environ["UPSTREAM_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+import asyncio, httpx, fortress_app as F
+
+async def post(ip, data=None, json_=None, path="/login"):
+    t = httpx.ASGITransport(app=F.app, client=(ip, 5000))
+    async with httpx.AsyncClient(transport=t, base_url="http://127.0.0.1") as c:
+        r = await c.post(path, data=data, json=json_, headers={"user-agent": "Mozilla/5.0"})
+        return r.status_code
+
+async def main():
+    out = {}
+    out["owner_first"] = await post("198.51.100.1", {"username": "alice", "password": "right"})
+    before = len(HITS)
+    out["spread"] = [await post("203.0.113.%d" % i, {"username": "alice", "password": "guess%d" % i})
+                     for i in range(1, 11)]
+    n = len(HITS)
+    out["locked_new_place"] = await post("203.0.113.50", {"username": "alice", "password": "right"})
+    out["locked_variants"] = [await post("203.0.113.51", {"username": "  ALICE "}),
+                              await post("203.0.113.52", {"email": "ａlice"}),          # fullwidth a
+                              await post("203.0.113.53", json_={"username": "Alice", "password": "x"}),
+                              await post("203.0.113.54", {"username": "alice"}, path="/login/")]
+    out["reached_app_while_locked"] = len(HITS) - n
+    out["owner_still_in"] = await post("198.51.100.1", {"username": "alice", "password": "right"})
+    out["other_account_ok"] = await post("203.0.113.60", {"username": "bob", "password": "right"})
+    out["forwarded_body"] = HITS[before].decode()
+    stuffing = [await post("192.0.2.9", {"username": "user%d" % i, "password": "x"}) for i in range(25)]
+    out["stuffing"] = stuffing
+    t = httpx.ASGITransport(app=F.app, client=("192.0.2.9", 5000))
+    async with httpx.AsyncClient(transport=t, base_url="http://127.0.0.1") as c:
+        out["stuffer_after"] = (await c.get("/hooks/x", headers={"user-agent": "Mozilla/5.0"})).status_code
+    print(json.dumps(out))
+
+asyncio.run(main())
+"""
+
+
+def test_login_protection_end_to_end():
+    """Guessing one account's password from many addresses locks it for new places but not for its owner; one
+    visitor trying many accounts is banned; spelling tricks don't dodge the count; the form reaches the app intact."""
+    env = dict(os.environ, GATEWAY_OPEN_PATHS="/login,/hooks/", LOGIN_PATHS="/login",
+               STORE=os.environ.get("TEST_STORE", "memory"), FORTRESS_DATA_DIR=tempfile.mkdtemp(),
+               ALLOWED_HOSTS="127.0.0.1", COOKIE_SECURE="false", TRUSTED_PROXIES="127.0.0.1")
+    env.pop("UPSTREAM_URL", None)
+    p = subprocess.run([sys.executable, "-c", LOGIN_PROBE], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-1500:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    assert out["owner_first"] == 302
+    assert out["spread"] == [401] * 10                                  # each guess reached the app and failed
+    assert out["locked_new_place"] == 429                               # even the right password, from a new place
+    assert out["locked_variants"] == [429] * 4
+    assert out["reached_app_while_locked"] == 0
+    assert out["owner_still_in"] == 302                                 # the owner's own address still gets in
+    assert out["other_account_ok"] == 302                               # other accounts unaffected
+    assert out["forwarded_body"] == "username=alice&password=guess1"
+    assert out["stuffing"][:20] == [401] * 20 and 403 in out["stuffing"]   # banned after LOGIN_VISITOR_MAX
+    assert out["stuffer_after"] == 403
+
+
+@pytest.mark.parametrize("body,ctype,name", [
+    (b"username=Bob&password=x", "application/x-www-form-urlencoded", "bob"),
+    (b"email=%20Bob%40Example.com", "application/x-www-form-urlencoded; charset=utf-8", "bob@example.com"),
+    (b'{"login": "\\uff22ob"}', "application/json", "bob"),
+    (b'{"username": 5}', "application/json", None),
+    (b'["username"]', "application/json", None),
+    (b"\xff\xfe", "application/x-www-form-urlencoded", None),
+    (b"username=bob", "multipart/form-data; boundary=x", None),
+    (b"password=only", "application/x-www-form-urlencoded", None),
+])
+def test_login_account_name(body, ctype, name):
+    from fortress import login as L
+    assert L.account_name(body, ctype) == name
+
+
+def test_login_account_key_is_keyed_hash():
+    from fortress import login as L
+    k = L.account_key("alice")
+    assert len(k) == 32 and "alice" not in k and k == L.account_key("alice") != L.account_key("bob")
+
+
+@pytest.mark.parametrize("extra,ok", [
+    ({"UPSTREAM_URL": "http://app:3000", "LOGIN_PATHS": "/login,/api/session"}, True),
+    ({"LOGIN_PATHS": "/login"}, False),                                       # needs gateway mode
+    ({"UPSTREAM_URL": "http://app:3000", "LOGIN_PATHS": "login"}, False),
+    ({"UPSTREAM_URL": "http://app:3000", "LOGIN_PATHS": "/login", "LOGIN_FAIL_STATUS": "200,abc"}, False),
+    ({"UPSTREAM_URL": "http://app:3000", "LOGIN_PATHS": "/login", "LOGIN_FAIL_STATUS": "200,401"}, True),
+])
+def test_login_settings_validated(extra, ok):
+    env = dict(os.environ, **extra)
+    env.pop("UPSTREAM_URL", None) if "UPSTREAM_URL" not in extra else None
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) == ok, p.stderr[-300:]
+
+
+# ---------------------------------------------------------------- block lists of known-bad addresses
+from fortress import feeds as FD  # noqa: E402
+import ipaddress  # noqa: E402,F811
+
+SPAMHAUS_SAMPLE = """{"cidr":"1.10.16.0/20","sblid":"SBL256894","rir":"apnic"}
+{"cidr":"2.56.192.0/22","sblid":"SBL459831","rir":"ripencc"}
+{"type":"metadata","timestamp":1733400000,"size":2,"records":2,"copyright":"(c) 2026 The Spamhaus Project SLU"}
+"""
+TOR_SAMPLE = "185.220.101.1\n185.220.101.2\n2001:67c:e60:c0c:192:42:116:16\n"
+
+
+def test_blocklist_parse_formats_and_safety(monkeypatch):
+    monkeypatch.setattr(FD, "TRUSTED", [ipaddress.ip_network("80.80.80.0/24")])
+    nets = {str(n) for n in FD.parse(SPAMHAUS_SAMPLE + TOR_SAMPLE + "\n".join([
+        "; comment 9.9.9.9", "# 8.8.8.8 commented out", "garbage 999.1.1.1 12:30:00",
+        "10.0.0.0/8", "192.168.1.1", "127.0.0.1", "::1", "fe80::1",          # private / local: never blocked
+        "0.0.0.0/0", "4.0.0.0/7", "2000::/12",                                 # far too broad
+        "80.80.80.7", "80.80.0.0/16",                                          # your own proxy, or a range holding it
+        "203.0.113.9", "45.155.205.9 ; trailing comment"]))}                  # documentation range: never real
+    assert nets == {"1.10.16.0/20", "2.56.192.0/22", "185.220.101.1/32", "185.220.101.2/32",
+                    "2001:67c:e60:c0c:192:42:116:16/128", "45.155.205.9/32"}
+
+
+def test_blocklist_matcher():
+    m = FD.Matcher([ipaddress.ip_network(x) for x in ("1.10.16.0/20", "203.0.113.9/32", "2001:db8:1::/48")])
+    hit = lambda a: ipaddress.ip_address(a) in m                              # noqa: E731
+    assert hit("1.10.31.255") and not hit("1.10.32.0") and hit("203.0.113.9") and not hit("203.0.113.10")
+    assert hit("2001:db8:1:ffff::1") and not hit("2001:db8:2::1")
+    assert hit("::ffff:203.0.113.9")                                           # IPv4-mapped IPv6
+    assert m.size == 3
+
+
+def test_blocklist_refresh_keeps_last_good_copy(monkeypatch, tmp_path):
+    import http.server
+    import threading
+    served = {"status": 200, "body": SPAMHAUS_SAMPLE + "\n".join("45.%d.%d.1" % divmod(i, 250) for i in range(200))}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            b = served["body"].encode()
+            self.send_response(served["status"])
+            self.send_header("content-length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d/list" % srv.server_address[1]
+    monkeypatch.setattr(FD, "URLS", [url])
+    monkeypatch.setattr(FD, "CACHE", str(tmp_path / "blocklists.json"))
+    monkeypatch.setattr(FD.Feeds, "lists", {})
+    monkeypatch.setattr(FD.Feeds, "matcher", FD.Matcher([]))
+    try:
+        asyncio.run(FD.Feeds.refresh())
+        assert FD.Feeds.matcher.size == 202 and ipaddress.ip_address("1.10.16.5") in FD.Feeds.matcher
+        assert oct(os.stat(FD.CACHE).st_mode & 0o777) == "0o600"
+        for status, body in ((500, "x"), (200, ""), (200, "1.2.3.4\n")):     # down, empty, suspiciously shrunk
+            served.update(status=status, body=body)
+            asyncio.run(FD.Feeds.refresh())
+            assert FD.Feeds.matcher.size == 202, (status, body)
+        FD.Feeds.lists, FD.Feeds.matcher = {}, FD.Matcher([])                  # a restart without network
+        FD.Feeds.load_cache()
+        assert FD.Feeds.matcher.size == 202
+    finally:
+        srv.shutdown()
+
+
+def test_blocklisted_address_refused_unless_allowlisted(monkeypatch):
+    from fortress import acl as A
+    monkeypatch.setattr(FD, "URLS", ["https://lists.example/drop"])
+    monkeypatch.setattr(FD.Feeds, "next_refresh", time.time() + 3600)       # no download during the test
+    monkeypatch.setattr(FD.Feeds, "matcher", FD.Matcher([ipaddress.ip_network("203.0.113.0/24")]))
+    assert client(ip="203.0.113.77").get("/healthz").status_code == 403
+    assert client(ip="203.0.114.77").get("/healthz").status_code == 200
+    monkeypatch.setattr(A, "ALLOW_IPS", [ipaddress.ip_network("203.0.113.77/32")])
+    assert client(ip="203.0.113.77").get("/healthz").status_code == 200    # your own allowlist wins
+
+
+@pytest.mark.parametrize("value,ok", [
+    ("spamhaus-drop", True), ("spamhaus-drop,tor-exits", True), ("https://lists.example/drop.txt", True),
+    ("http://lists.example/drop.txt", False), ("ftp://x/y", False), ("spamhaus", False),
+])
+def test_blocklist_settings_validated(value, ok):
+    env = dict(os.environ, BLOCKLIST_URLS=value)
+    p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) == ok, p.stderr[-300:]

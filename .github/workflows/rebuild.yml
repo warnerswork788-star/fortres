@@ -1,0 +1,121 @@
+# Weekly security patches for the published image, without changing Fortress's code.
+# Takes the latest release (v*), rebuilds it on the newest python:3.15-slim base image (OS and Python security
+# fixes), checks the result starts and judges requests correctly, then publishes it for x86-64 and ARM, signed:
+#   ghcr.io/OWNER/REPO:vN            moves to the patched build (follow this tag to get patches automatically)
+#   ghcr.io/OWNER/REPO:vN-pYYYYMMDD  this exact patched build
+# Nothing is published when the base image hasn't changed since the last build. Run it by hand from the Actions
+# tab ("Patched image", Run workflow); by default a manual run only builds and tests. Pull requests that change
+# this file run it the same way, publishing nothing.
+name: Patched image
+on:
+  schedule:
+    - cron: "17 3 * * 1"         # Mondays 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the patched image (otherwise build and test only)"
+        type: boolean
+        default: false
+  pull_request:
+    paths: [".github/workflows/rebuild.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: patched-image
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write          # push to ghcr.io
+      id-token: write          # Sigstore keyless signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab   # v4.1.4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1   # v4.4.0
+        with: {platforms: arm64}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069   # v4.4.1
+      - name: Latest release and the newest base image
+        id: plan
+        env:
+          REPO: ${{ github.repository }}
+          PUBLISH: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        run: |
+          set -euo pipefail
+          tag=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)
+          [[ "$tag" =~ ^v[0-9]{1,6}$ ]] || { echo "no release tag found"; exit 1; }
+          git -c advice.detachedHead=false checkout -q "$tag"
+          base=$(sed -n 's/^FROM \(python:[0-9a-z.-]*\)@sha256:[0-9a-f]\{64\}$/\1/p' Dockerfile)
+          pinned=$(sed -n 's/^FROM python:[0-9a-z.-]*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' Dockerfile)
+          [ -n "$base" ] && [ -n "$pinned" ] || { echo "Dockerfile FROM line not recognised"; exit 1; }
+          fresh=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$fresh" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "could not resolve $base"; exit 1; }
+          image="ghcr.io/${REPO,,}"
+          # The base the published vN was last built on (a label added by this workflow and release.yml).
+          built=$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Image}}' 2>/dev/null \
+                  | jq -r '."linux/amd64".config.Labels["org.opencontainers.image.base.digest"] // empty' || true)
+          built=${built:-$pinned}
+          echo "release $tag: built on $built; newest $base is $fresh"
+          {
+            echo "tag=$tag"; echo "image=$image"; echo "base=$base"; echo "fresh=$fresh"
+            echo "patched=$tag-p$(date -u +%Y%m%d)"
+            if [ "$fresh" = "$built" ]; then echo "needed=false"; else echo "needed=true"; fi
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+          sed -i "s|^FROM $base@sha256:[0-9a-f]\{64\}$|FROM $base@$fresh|" Dockerfile
+          grep -q "^FROM $base@$fresh$" Dockerfile
+      - name: Build (x86-64) and check it judges requests
+        if: steps.plan.outputs.needed == 'true' || steps.plan.outputs.publish != 'true'
+        run: |
+          docker buildx build --load -t fortres:patched .
+          docker run -d --name fortress -p 127.0.0.1:8000:8000 --read-only --user 10001:10001 --cap-drop ALL \
+            --security-opt no-new-privileges --mount type=tmpfs,destination=/data,tmpfs-mode=1777 \
+            -e FORWARD_AUTH=nginx -e ALLOWED_HOSTS=example.com -e TRUSTED_PROXIES=172.16.0.0/12 \
+            -e SERVER_SECRET=ci-only-secret-ci-only-secret-ci-only-secret-0123456789 fortres:patched
+          for i in $(seq 30); do curl -fs -o /dev/null -H "Host: example.com" http://127.0.0.1:8000/.fortress/healthz && break; sleep 1; done
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" -H "X-Original-URI: /" \
+                 -H "X-Original-Method: GET" -H "X-Forwarded-For: 203.0.113.9" http://127.0.0.1:8000/.fortress/auth)
+          docker logs fortress
+          test "$code" = 401
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: example.com" -H "X-Original-URI: /.env" \
+                 -H "X-Original-Method: GET" -H "X-Forwarded-For: 203.0.113.9" http://127.0.0.1:8000/.fortress/auth)
+          test "$code" = 403   # nginx mode reports the honeypot hit as 403
+      - name: Nothing to do
+        if: steps.plan.outputs.needed != 'true'
+        run: echo "${{ steps.plan.outputs.tag }} is already built on the newest base image." >> "$GITHUB_STEP_SUMMARY"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550   # v4.8.0
+        if: steps.plan.outputs.needed == 'true' && steps.plan.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc   # v7.4.0
+        id: build
+        if: steps.plan.outputs.needed == 'true' && steps.plan.outputs.publish == 'true'
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.plan.outputs.image }}:${{ steps.plan.outputs.tag }}
+            ${{ steps.plan.outputs.image }}:${{ steps.plan.outputs.patched }}
+          labels: |
+            org.opencontainers.image.base.name=docker.io/library/${{ steps.plan.outputs.base }}
+            org.opencontainers.image.base.digest=${{ steps.plan.outputs.fresh }}
+            org.opencontainers.image.version=${{ steps.plan.outputs.patched }}
+          provenance: mode=max
+          sbom: true
+      - name: Sign and verify
+        if: steps.plan.outputs.needed == 'true' && steps.plan.outputs.publish == 'true'
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}@${{ steps.build.outputs.digest }}
+          ID: https://github.com/${{ github.workflow_ref }}
+        run: |
+          cosign sign --yes "$IMAGE"
+          cosign verify "$IMAGE" --certificate-identity "$ID" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "Patched and signed: $IMAGE (${{ steps.plan.outputs.patched }})" >> "$GITHUB_STEP_SUMMARY"

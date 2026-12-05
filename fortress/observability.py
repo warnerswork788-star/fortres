@@ -40,7 +40,8 @@ class Metrics:
                  "fortress_sessions_total": "Sessions created by solving the browser check.",
                  "fortress_store_errors_total": "Security store failures (requests refused with 503).",
                  "fortress_upstream_errors_total": "Failures reaching your app (gateway mode).",
-                 "fortress_alerts_total": "Alerts sent to ALERT_WEBHOOK_URL, by result."}
+                 "fortress_alerts_total": "Alerts sent to ALERT_WEBHOOK_URL, by result.",
+                 "fortress_login_total": "Sign-ins seen on LOGIN_PATHS (gateway mode), by result."}
         lines, seen = [], set()
         for (name, labels), v in sorted(self.c.items()):
             if name not in seen:

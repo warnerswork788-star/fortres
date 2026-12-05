@@ -39,6 +39,12 @@ jobs:
           [[ "$TAG" =~ ^v[0-9A-Za-z._-]{1,40}$ ]] || { echo "unexpected tag"; exit 1; }
           echo "image=ghcr.io/${REPO,,}" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # The base image of this build, as a label: the weekly patched-image workflow (rebuild.yml) compares it.
+          base=$(sed -n 's/^FROM \(python:[0-9a-z.-]*\)@sha256:[0-9a-f]\{64\}$/\1/p' Dockerfile)
+          digest=$(sed -n 's/^FROM python:[0-9a-z.-]*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' Dockerfile)
+          [ -n "$base" ] && [ -n "$digest" ] || { echo "Dockerfile FROM line not recognised"; exit 1; }
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "base_digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc   # v7.4.0
         id: build
         with:
@@ -46,6 +52,10 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.name.outputs.image }}:${{ steps.name.outputs.tag }}
+          labels: |
+            org.opencontainers.image.base.name=docker.io/library/${{ steps.name.outputs.base }}
+            org.opencontainers.image.base.digest=${{ steps.name.outputs.base_digest }}
+            org.opencontainers.image.version=${{ steps.name.outputs.tag }}
           provenance: mode=max
           sbom: true
       - name: Sign and verify

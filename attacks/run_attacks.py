@@ -1742,7 +1742,7 @@ def gw_extra(up_port):
     return {"UPSTREAM_URL": "http://127.0.0.1:%d" % up_port, "GATEWAY_SECRET": GW_SECRET,
             "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "GATEWAY_MAX_BODY_BYTES": "100000",
             "GATEWAY_TIMEOUT": "2", "BODY_TIMEOUT": "3", "SESSION_RATE_MAX": "300", "WS_IDLE_TIMEOUT": "4", "SESSION_NAV_MAX": "40",
-            "HEADER_TIMEOUT": "5"}
+            "HEADER_TIMEOUT": "5", "LOGIN_PATHS": "/signin"}
 
 
 def tag():
@@ -2154,6 +2154,47 @@ def _():
     expect(429 in codes or 403 in codes, "open path not rate limited")
 
 
+
+@gw_attack("W37 password guessing spread over many addresses locks the account for new places, not its owner")
+def _():
+    victim = "victim-" + tag()
+    owner = client(ip=new_ip())
+    gw_login(owner)
+    expect(code(owner.post("/signin", data={"username": victim, "password": "right"})) == 302, "owner sign-in")
+    for _ in range(10):                                  # a botnet: every guess from a fresh address and session
+        c = client(ip=new_ip())
+        gw_login(c)
+        c.post("/signin", data={"username": victim, "password": "guess"})
+    late = client(ip=new_ip())
+    gw_login(late)
+    before = len(reached("/signin"))
+    r = late.post("/signin", data={"username": victim.upper(), "password": "right"})
+    expect(r.status_code == 429, "account not locked after 10 failures from 10 addresses: %s" % r.status_code)
+    expect(len(reached("/signin")) == before, "a sign-in for the locked account reached the app")
+    expect(code(owner.post("/signin", data={"username": victim, "password": "right"})) == 302,
+           "the owner was locked out of their own account")
+
+@gw_attack("W38 credential stuffing (one visitor, many accounts) gets the visitor banned")
+def _():
+    c = client(ip=new_ip())
+    gw_login(c)
+    codes = [code(c.post("/signin", data={"username": "u%d-%s" % (i, tag()), "password": "leaked"}))
+             for i in range(25)]
+    expect(403 in codes, "no ban after 25 failed sign-ins on 25 accounts: %s" % codes)
+    expect(code(c.get("/page/" + tag())) == 403, "stuffing session still served")
+
+@gw_attack("W39 sign-in body reaches the app byte for byte (JSON and form)")
+def _():
+    c = client(ip=new_ip())
+    gw_login(c)
+    m = tag()
+    c.post("/signin?" + m, json={"username": "j-" + m, "password": "right"})
+    c.post("/signin?f" + m, content=b"username=f-%s&password=right&x=%%26" % m.encode(),
+           headers={"content-type": "application/x-www-form-urlencoded"})
+    hits = reached(m)
+    expect(len(hits) == 2, "sign-ins not forwarded: %d" % len(hits))
+    expect(json.loads(hits[0]["body"]) == {"username": "j-" + m, "password": "right"}, hits[0]["body"][:200])
+    expect(hits[1]["body"] == "username=f-%s&password=right&x=%%26" % m, hits[1]["body"][:200])
 
 # ---- X: WebSockets through the gateway
 from websockets.sync.client import connect as ws_connect          # noqa: E402

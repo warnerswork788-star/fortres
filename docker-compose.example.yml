@@ -19,6 +19,8 @@ services:
       GATEWAY_SECRET: ${GATEWAY_SECRET:?set GATEWAY_SECRET}         # 32+ random characters; your app checks X-Fortress-Auth
       # TRUSTED_PROXIES: 10.0.0.0/8                                 # address range of your HTTPS proxy, if any
       # GATEWAY_OPEN_PATHS: /webhooks/stripe,/api/public/           # machine clients that can't solve a check
+      # LOGIN_PATHS: /login                                         # your sign-in form: limits password guessing
+      # BLOCKLIST_URLS: spamhaus-drop                               # refuse known-bad networks, kept up to date
     volumes:
       - fortress-data:/data
     restart: unless-stopped
