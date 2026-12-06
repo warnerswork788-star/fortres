@@ -35,7 +35,9 @@ if _H11Protocol is not None:
             if cap is None:
                 return
             n = 0
-            while len(self.connections) > cap and self._waiting and n < 16:
+            # A closed connection leaves self.connections only later (connection_lost), so count the ones
+            # closed here: evict just the excess, not every waiting connection.
+            while len(self.connections) - n > cap and self._waiting and n < 16:
                 victim, _ = self._waiting.popitem(last=False)
                 if victim is self:
                     self._waiting[self] = time.monotonic()

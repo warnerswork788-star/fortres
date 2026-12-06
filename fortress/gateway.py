@@ -42,8 +42,8 @@ class UpstreamError(Exception):
 
 
 class _UpstreamResponse:
-    def __init__(self, pool, conn, status, headers, head):
-        self.pool, self.conn, self.status_code, self.headers, self.head = pool, conn, status, headers, head
+    def __init__(self, pool, conn, status, headers):
+        self.pool, self.conn, self.status_code, self.headers = pool, conn, status, headers
         self.done = False
 
     async def aiter_raw(self):
@@ -70,7 +70,7 @@ class _UpstreamResponse:
                 raise UpstreamBroke("unexpected %s" % type(ev).__name__)
 
     async def aclose(self):
-        await self.pool.release(self.conn, reuse=self.done or self.head)
+        await self.pool.release(self.conn, reuse=self.done)
 
 
 class Upstream:
@@ -173,7 +173,7 @@ class Upstream:
                 if isinstance(ev, h11.InformationalResponse):       # 100 Continue etc.
                     continue
                 if isinstance(ev, h11.Response):
-                    return _UpstreamResponse(self, conn, ev.status_code, list(ev.headers), method == b"HEAD")
+                    return _UpstreamResponse(self, conn, ev.status_code, list(ev.headers))
                 raise h11.RemoteProtocolError("unexpected %s" % type(ev).__name__)
         except asyncio.TimeoutError:
             writer.close()
@@ -205,6 +205,16 @@ def _private_cache(value):
     keep = [x for x in parts if x.split("=", 1)[0].strip().lower() not in ("public", "s-maxage", "private")]
     return ", ".join(["private"] + keep)
 
+def verified_value(ctx):
+    """What the gate verified, for your app: 1 (a visitor who passed the check), key:NAME (an API client),
+    allowlist (ALLOW_IPS / admin allowlist) or 0 (nothing: open paths, search engines)."""
+    if ctx.get("sid"):
+        return "1"
+    if ctx.get("api_key"):
+        return "key:" + ctx["api_key"]
+    return "allowlist" if ctx.get("allowlisted") else "0"
+
+
 def forward_headers(scope, ctx, drop=()):
     """Headers for your app: the client's, minus everything spoofable, plus what the gate verified."""
     hin = scope["headers"]
@@ -231,7 +241,7 @@ def forward_headers(scope, ctx, drop=()):
     secure = COOKIE_SECURE or scope.get("scheme") in ("https", "wss")
     out += [(b"x-forwarded-proto", b"https" if secure else b"http"),
             (b"x-forwarded-host", host.encode("latin1")),
-            (b"x-fortress-verified", b"1" if ctx.get("sid") else b"allowlist" if ctx.get("allowlisted") else b"0")]
+            (b"x-fortress-verified", verified_value(ctx).encode())]
     # Always present ("none" for people): proxies that copy headers then never leave a gap a client could fill.
     out.append((b"x-fortress-crawler", (ctx.get("crawler") or "none").encode()))
     if GATEWAY_SECRET:
@@ -323,8 +333,10 @@ async def proxy(scope, receive, send, reject, ctx):
                 headers.append((name.encode(), v.encode()))
         scope["state"]["proxied"] = True
         await send({"type": "http.response.start", "status": resp.status_code, "headers": headers})
-        if scope["method"] != "HEAD":
-            async for chunk in resp.aiter_raw():
+        head = scope["method"] == "HEAD"
+        # Read a HEAD answer to its end too (it has no body): the connection to your app can then be reused.
+        async for chunk in resp.aiter_raw():
+            if not head:
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
     finally:

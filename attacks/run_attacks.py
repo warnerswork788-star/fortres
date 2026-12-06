@@ -1771,8 +1771,16 @@ def gw_attack(name):
     return deco
 
 
+API_KEY = "fk_" + "k" * 43                 # the attack suite's own client key; Fortress knows only its hash
+API_KEY_NAME = "attack-client"
+
+
+KEY_ENV = {"API_KEYS": "%s=%s" % (API_KEY_NAME, hashlib.sha256(API_KEY.encode()).hexdigest()),
+           "API_KEY_PATHS": "/svc/"}
+
+
 def gw_extra(up_port):
-    return {"UPSTREAM_URL": "http://127.0.0.1:%d" % up_port, "GATEWAY_SECRET": GW_SECRET,
+    return {**KEY_ENV,"UPSTREAM_URL": "http://127.0.0.1:%d" % up_port, "GATEWAY_SECRET": GW_SECRET,
             "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "GATEWAY_MAX_BODY_BYTES": "100000",
             "GATEWAY_TIMEOUT": "2", "BODY_TIMEOUT": "3", "SESSION_RATE_MAX": "300", "WS_IDLE_TIMEOUT": "4", "SESSION_NAV_MAX": "40",
             "HEADER_TIMEOUT": "5", "LOGIN_PATHS": "/signin"}
@@ -2261,6 +2269,73 @@ def _():
                 fresh.stop()
         finally:
             BlockList.mode = "ok"
+
+@gw_attack("W42 API keys: a script with a key reaches the app without the browser check; wrong keys, other paths, "
+           "dot segments and cross-site use are refused; the key never reaches the app")
+def _():
+    _key_checks()
+    m = tag()
+    client(ip=new_ip(), modern=False).get("/svc/" + m, headers={"x-fortress-key": API_KEY})
+    expect(reached(m) and not hdrs(reached(m)[0], "x-fortress-key"), "the key itself reached the app")
+    m = tag()
+    r = raw(("GET /svc/../page/%s HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: %s\r\nUser-Agent: %s\r\n"
+             "X-Fortress-Key: %s\r\nConnection: close\r\n\r\n" % (m, new_ip(), UA, API_KEY)).encode())
+    expect(not reached(m), "a dot-segment path escaped API_KEY_PATHS: %r" % r[:80])
+    c = client(ip=new_ip(), modern=False)
+    m = tag()
+    st = code(c.post("/svc/" + m, headers={"x-fortress-key": API_KEY, "sec-fetch-site": "cross-site"}))
+    expect(st == 403 and not reached(m), "a cross-site request used the key: %s" % st)
+
+
+@gw_attack("W43 many addresses in one network: shared request and session limits, then a network ban; other "
+           "networks and visitors who already hold a session are unaffected")
+def _():
+    if not isinstance(S, Server):        # Apache phase: the same code; this needs its own Fortress settings
+        return
+    fresh = Server(S.store, extra=dict(S.extra, NET_RATE_MAX="20", NET_SESSION_MAX="3", NET_BAN_AFTER="2"),
+                   flush=False)
+    try:
+        url = "http://127.0.0.1:%d" % fresh.port
+        r3 = random.randrange(1, 250)
+
+        def get(ip, path="/.fortress/challenge", **h):
+            return httpx.get(url + path, headers=dict({"x-forwarded-for": ip, "user-agent": UA,
+                                                       "sec-fetch-site": "same-origin"}, **h), timeout=10)
+        codes = [get("45.71.%d.%d" % (r3, i)).status_code for i in range(1, 31)]
+        expect(codes[:20] == [200] * 20 and set(codes[20:]) == {429}, "network request limit: %s" % codes)
+        expect(get("45.72.%d.1" % r3).status_code == 200, "a visitor from another network was refused")
+
+        def session(ip):
+            with httpx.Client(base_url=url, headers={"x-forwarded-for": ip, "user-agent": UA,
+                                                     "sec-fetch-site": "same-origin"}, timeout=10) as c:
+                ch = c.get("/.fortress/challenge").json()
+                n = 0
+                while not pow_ok(ch["challenge"], str(n), ch["difficulty"]):
+                    n += 1
+                return c.post("/.fortress/verify", json={"challenge": ch["challenge"], "nonce": str(n)}).status_code
+        got = [session("45.73.%d.%d" % (r3, i)) for i in range(1, 6)]
+        expect(got[:3] == [200] * 3 and set(got[3:]) == {429}, "network session limit: %s" % got)
+
+        with httpx.Client(base_url=url, headers={"x-forwarded-for": "45.74.%d.50" % r3, "user-agent": UA,
+                                                 "sec-fetch-site": "same-origin"}, timeout=10) as keep:
+            ch = keep.get("/.fortress/challenge").json()
+            n = 0
+            while not pow_ok(ch["challenge"], str(n), ch["difficulty"]):
+                n += 1
+            expect(keep.post("/.fortress/verify", json={"challenge": ch["challenge"], "nonce": str(n)})
+                   .status_code == 200, "session before the network ban failed")
+            for i in (1, 2):
+                get("45.74.%d.%d" % (r3, i), "/.env")
+            m = tag()
+            expect(get("45.74.%d.3" % r3, "/page/" + m).status_code == 403 and not reached(m),
+                   "a neighbour of two banned addresses was served")
+            m = tag()
+            expect(keep.get("/page/" + m, headers=NAV).status_code == 200 and reached(m),
+                   "a visitor who already held a session was locked out by the network ban")
+        expect(get("45.75.%d.3" % r3).status_code == 200, "the network ban spilled into another network")
+    finally:
+        fresh.stop()
+
 
 # ---- X: WebSockets through the gateway
 from websockets.sync.client import connect as ws_connect          # noqa: E402
@@ -2976,7 +3051,7 @@ class FAStack:
         global FS
         extra = {"FORWARD_AUTH": "nginx" if kind in ("ingress", "haproxy") + MIDDLEWARE else
                  "traefik" if kind == "ktraefik" else kind, "GATEWAY_SECRET": GW_SECRET,
-                 "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40"}
+                 "GATEWAY_OPEN_PATHS": "/webhooks/stripe,/public-api/", "SESSION_NAV_MAX": "40", **KEY_ENV}
         if kind == "envoy":
             # The attacks play "a load balancer in front of Envoy" by sending X-Forwarded-For. Envoy appends the
             # address it saw, which under some Docker setups is this machine's own address rather than 127.0.0.1.
@@ -3230,6 +3305,22 @@ def _listed_answer(ip, deadline=20):
         time.sleep(0.5)
 
 
+def _key_checks():
+    m = tag()
+    c = client(ip=new_ip(), modern=False)
+    r = c.get("/svc/" + m, headers={"x-fortress-key": API_KEY})
+    hit = reached(m)
+    expect(r.status_code == 200 and hit, "script with a valid key refused: %s" % r.status_code)
+    if hit:
+        expect(hdrs(hit[0], "x-fortress-verified") == ["key:" + API_KEY_NAME],
+               "the app was not told which client: %s" % hdrs(hit[0], "x-fortress-verified"))
+    for path, key in (("/svc/", "fk_" + "x" * 43), ("/page/", API_KEY), ("/svc/", "")):
+        m = tag()
+        st = code(client(ip=new_ip(), modern=False).get(path + m, headers={"x-fortress-key": key}))
+        # Refused: 401/403, or ingress-nginx's 302 to the check page. What matters is that the app never saw it.
+        expect(st in (302, 401, 403) and not reached(m), "%s with key %r: %s" % (path, key[:6], st))
+
+
 def _blocklist_checks():
     if SOURCE_FROM_IP:      # Caddy phase: visitors really connect from 127.x addresses, which no list may block
         return
@@ -3246,6 +3337,12 @@ def _blocklist_checks():
 @fa_attack("FA21 an address on a block list is refused through the proxy; the list's poisoned entries are ignored")
 def _():
     _blocklist_checks()
+
+
+@fa_attack("FA22 API keys through the proxy: a script with a key reaches the app, which learns the client's name; "
+           "a wrong key or another path is refused")
+def _():
+    _key_checks()
 
 
 @fa_last("FA20 Fortress down: the proxy refuses instead of letting everyone in (fail closed; runs last)")
@@ -3845,7 +3942,7 @@ def _dead_processes():
     for what, proc, log in (("fixture/proxy", getattr(proxy, "p", None), getattr(proxy, "log", None)),
                             ("fortress", getattr(FS, "p", None) if FS is not None else None,
                              getattr(FS, "log", None) if FS is not None else None)):
-        if proc is not None and proc.poll() is not None:
+        if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
             tail = ""
             try:
                 tail = open(log.name, errors="replace").read()[-2000:] if log is not None else ""

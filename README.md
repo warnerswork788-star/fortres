@@ -59,7 +59,8 @@ What happens:
 - Every request is checked first: bans, rate limits, honeypots, request smuggling, oversized or slow
   requests, attack patterns, Host spoofing, cross-site form posts (CSRF).
 - Your app receives the real visitor address in `X-Forwarded-For`/`X-Real-IP` (fakes are removed),
-  `X-Fortress-Verified: 1`, and, if you set `GATEWAY_SECRET`, `X-Fortress-Auth: <secret>`.
+  `X-Fortress-Verified` (`1` for a visitor who passed the check, `key:NAME` for an app or script with an API key,
+  `allowlist`, or `0` on open paths), and, if you set `GATEWAY_SECRET`, `X-Fortress-Auth: <secret>`.
 
 **Important:** your app must be reachable *only* through Fortress. Bind it to `127.0.0.1` or a private
 network, or firewall it; then optionally reject requests whose `X-Fortress-Auth` header is not your secret.
@@ -117,6 +118,60 @@ User-Agent, so a bot that only *claims* to be Googlebot gets the normal check. V
 session; page loads per session are paced (`SESSION_NAV_MAX`, a person rarely opens more than a page a second);
 and every `SESSION_NAV_BUDGET` pages the visitor must pass the check again. Agents that hide their automation
 still pay the proof-of-work, are slowed to human speed, and are banned the moment they trip a trap.
+
+### Let apps and scripts in (API keys)
+
+The browser check needs a real browser. Mobile apps, scripts and other servers calling your API can't solve it, so
+give each one a key instead of opening a path to everyone:
+
+```bash
+python tools/fortress_admin.py new-key billing-sync     # prints the key (give it to the client) and the entry below
+API_KEYS=billing-sync=3f1c...e9         # name=hash, comma-separated; Fortress stores only hashes
+API_KEY_PATHS=/api/                     # optional: where keys may be used (default: anywhere)
+```
+
+The client sends `X-Fortress-Key: fk_...` with every request. It skips the browser check but not the rest:
+
+- **Its own limits:** `API_KEY_RATE_MAX` (600) requests a minute per key, from any number of addresses.
+- **Its own bans:** a key that hits trap pages, sends attack patterns or keeps exceeding its limit is banned by
+  itself (`unban k:billing-sync` lifts it), so a stolen key can't do much and you see it in the alerts.
+- **Wrong keys are offences:** guessing keys gets the address banned like any other attack.
+- **Stays in its lane:** with `API_KEY_PATHS`, a key only works under those paths (plain paths only, no encoded or
+  `..` tricks), so a stolen key can't be used to scrape your pages.
+- **Your app knows who called:** `X-Fortress-Verified: key:billing-sync`. In gateway mode the key itself never
+  reaches your app; in plug-in mode your proxy passes the request on as it came, key included.
+- A hostile web page can't use a key stored in a visitor's browser: browsers ask your site before sending a custom
+  header cross-site, and cross-site requests with a key are refused anyway.
+
+### Attacks spread over many addresses
+
+An attacker renting thousands of addresses stays under every per-address limit. Addresses side by side usually
+belong to the same network (one hosting company's block, one customer's range), so Fortress also counts per
+network: a `/24` for IPv4, a `/48` for IPv6.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `NET_RATE_MAX` | `RATE_LIMIT_MAX` × 10 (600) | Requests per `RATE_LIMIT_WINDOW` from visitors without a session, per network. Over it: `429`, never a strike, since the network may be shared with people who did nothing wrong. Visitors with a session don't count. |
+| `NET_SESSION_MAX` | `200` | Verification attempts per minute per network |
+| `NET_BAN_AFTER` | `5` | After this many addresses of one network are banned within `BAN_TTL`, the whole network is banned for `BAN_TTL`. Visitors there who already hold a session keep it; anyone else can still get in through the harder appeal check, like a banned address. Never applies to private networks or ones holding your `TRUSTED_PROXIES`. `0` turns it off. |
+
+When a sudden wave of new visitors solves the check (`GLOBAL_MINT_SOFT`, 300 a minute), the check itself gets up to
+8 times harder for everyone new, so a botnet pays more the bigger it is.
+
+**Network owners (optional).** With a network-owner database, Fortress can also judge visitors by who runs their
+network. Download the free `ip2asn-combined.tsv.gz` from [iptoasn.com](https://iptoasn.com/) (updated hourly; refresh
+it weekly or so) and set:
+
+```bash
+ASN_DB=/data/ip2asn-combined.tsv.gz
+HOSTING_ASNS=16509,14618,14061,16276,24940    # e.g. Amazon, DigitalOcean, OVH, Hetzner: a harder check
+BLOCK_ASNS=                                             # networks your visitors never come from: refused
+HOSTING_BITS=2                                          # how much harder: 2 = 4x the work (max 4)
+```
+
+Most bots run on cloud and hosting networks; people rarely browse from them, though company VPNs and some privacy
+services do, so look at your own traffic before blocking a network outright. The extra work is checked when the
+check is solved too, so a challenge fetched from a home connection can't be solved from a hosting network.
 
 ### Behind Apache (or another TLS terminator)
 
@@ -351,7 +406,22 @@ python tools/fortress_admin.py unban 203.0.113.7
 python tools/fortress_admin.py block 198.51.100.0/24 --ttl 86400
 python tools/fortress_admin.py allow 192.0.2.10          # your uptime monitor
 python tools/fortress_admin.py remove block 198.51.100.0/24
+python tools/fortress_admin.py unban net:45.66.1.0/24    # a banned network; k:NAME for an API key
 ```
+
+**Block attackers everywhere on the machine (firewall).** Fortress only guards web traffic. To keep a banned attacker
+out of SSH, databases, mail and everything else on the same machine, copy Fortress's bans and block lists into the
+firewall (nftables, Linux):
+
+```bash
+sudo -E python tools/fortress_firewall.py --never 10.0.0.0/8,<your CDN's ranges> --apply --every 60
+```
+
+It keeps one table of its own (`inet fortress`) in sync, replaced in a single step each time, so it never touches
+your other rules. Without `--apply` it only prints the rules. Only useful where attackers connect to the machine
+directly: behind a CDN or load balancer every web visitor arrives from the CDN's addresses, so list those with
+`--never` (it is never blocked, whatever Fortress says). Private and other non-public ranges are never blocked.
+To remove everything: `nft delete table inet fortress`.
 
 Prometheus example:
 ```yaml

@@ -21,6 +21,7 @@ services:
       # GATEWAY_OPEN_PATHS: /webhooks/stripe,/api/public/           # machine clients that can't solve a check
       # LOGIN_PATHS: /login                                         # your sign-in form: limits password guessing
       # BLOCKLIST_URLS: spamhaus-drop                               # refuse known-bad networks, kept up to date
+      # API_KEYS: my-app=<hash>                                     # apps/scripts: python tools/fortress_admin.py new-key my-app
     volumes:
       - fortress-data:/data
     restart: unless-stopped

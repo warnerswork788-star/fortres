@@ -226,6 +226,27 @@ async def strike(ip, weight, reason, path, who=None):
                       ip=ip, reason=reason, path=path[:200], ttl_seconds=BAN_TTL)
         if who != ip:
             await strike(ip, 5, "session-banned", path)
+        else:
+            await _net_strike(ip)
+
+
+async def _net_strike(ip):
+    """Count banned addresses per network; NET_BAN_AFTER of them within BAN_TTL ban the network (see networks.py).
+    Never a network holding one of your proxies, or a private one (your own machines)."""
+    from .networks import NET_BAN_AFTER, network_of
+    net = network_of(ip)
+    if not NET_BAN_AFTER or net is None:
+        return
+    n = ipaddress.ip_network(net)
+    if not n.network_address.is_global or any(n.overlaps(t) for t in TRUSTED if t.version == n.version):
+        return
+    if await store.incr("pb:" + net, BAN_TTL) >= NET_BAN_AFTER:
+        await store.set("ban:net:" + net, BAN_TTL)
+        METRICS.inc("fortress_bans_total", kind="network")
+        security_event("ban", logging.ERROR, "network ban net=%s ttl=%ss", net, BAN_TTL, who="net:" + net,
+                       ttl=BAN_TTL, reason="network")
+        ALERTS.notify("ban", "network %s banned for %d min: %d of its addresses were banned"
+                      % (net, BAN_TTL // 60, NET_BAN_AFTER), net=net, ttl_seconds=BAN_TTL)
 
 class SlidingCount:
     """In-process sliding-window counter (one per connection): this period plus the unexpired share of the last,

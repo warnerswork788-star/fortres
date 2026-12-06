@@ -23,8 +23,10 @@ from .feeds import Feeds
 from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, client_addr, client_ip, cookie_value,
     forced_request, hostname, parse_headers, security_headers, strike, suspicious)
 from .crawlers import (crawler_claim, verified_crawler)
-from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
+from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
 from .admin_api import (_in_nets, admin)
+from . import apikeys
+from .networks import NET_RATE_MAX, NET_SESSION_MAX, network_of, owner_verdict
 
 ENVOY_PREFIX = SEC + "/auth"            # Envoy's ext_authz path_prefix: /.fortress/auth + the visitor's path
 # Set by GuardedH11Protocol when it serves a connection; without it the first request logs a slowloris warning.
@@ -116,9 +118,15 @@ class Fortress:
             return 403, "Access denied."
         if acl != "allow" and Feeds.blocked(exact):   # known-bad networks (BLOCKLIST_URLS); your allowlist wins
             return 403, "Access denied."
+        if acl != "allow" and owner_verdict(exact) == "block":     # BLOCK_ASNS
+            return 403, "Access denied."
         if acl == "allow" and (upstream or path in PUBLIC):
             ctx["allowlisted"] = True
             return None
+        # Apps and scripts (API_KEYS): their own identity, limits and bans instead of the browser check. A hostile
+        # page can't add this header to a cross-site request without the browser asking your site first (CORS).
+        if upstream and apikeys.KEYS and not forced and apikeys.HEADER in h:
+            return await self.api_client(h[apikeys.HEADER], ip, path, h, ctx, now, S)
         # Banned session: always refused. Banned IP without a session: only the appeal paths, so a visitor banned
         # by mistake (e.g. framed by a hostile page in an old browser) can recover by solving a harder PoW.
         if sid and BAN_CACHE.get(who, 0) > now:
@@ -147,6 +155,12 @@ class Fortress:
         add("tp", ("x", "tp:" + ip))
         add("rl_cur", ("i", "%s:%s:%d" % (rkey, ip, b), 2 * W, 1))
         add("rl_prev", ("g", "%s:%s:%d" % (rkey, ip, b - 1)))
+        net = network_of(exact)         # neighbours of this address: many rented addresses, one network
+        if net and not sid:
+            add("ban_net", ("x", "ban:net:" + net))
+            if rkey == "rl":
+                add("rn", ("i", "rn:%s:%d" % (net, b), 2 * W, 1))
+                add("rn_prev", ("g", "rn:%s:%d" % (net, b - 1)))
         if public:
             add("gl", ("i", "gl:%d" % int(now), 3, 1))
             add("gl_prev", ("g", "gl:%d" % (int(now) - 1)))
@@ -159,6 +173,9 @@ class Fortress:
         if path == SEC + "/verify" and method == "POST" and not forced:
             add("rs", ("i", "rs:%s:%d" % (ip, int(now // 60)), 120, 1))
             add("rs_prev", ("g", "rs:%s:%d" % (ip, int(now // 60) - 1)))
+            if net:
+                add("sn", ("i", "sn:%s:%d" % (net, int(now // 60)), 120, 1))
+                add("sn_prev", ("g", "sn:%s:%d" % (net, int(now // 60) - 1)))
         if sid and upstream and nav:    # page loads: pace (people read pages) and budget (re-verify)
             add("nv", ("i", "nv:%s:%d" % (sid, int(now // 60)), 120, 1))
             add("nv_prev", ("g", "nv:%s:%d" % (sid, int(now // 60) - 1)))
@@ -176,7 +193,8 @@ class Fortress:
         if sid and g("ban_who", False):
             cache_ban(who)
             return 403, "Access denied."
-        if g("ban_ip", False) and (not sid or minting):
+        # A banned network is treated like a banned address: no new sessions except through the harder appeal.
+        if (g("ban_ip", False) or g("ban_net", False)) and (not sid or minting):
             cache_ban(ip)
             if upstream and nav and not sid:
                 ctx["appeal"] = True
@@ -196,6 +214,9 @@ class Fortress:
         if g("rl_prev") * (1 - (now % W) / W) + g("rl_cur") > rmax:
             await hit(1, "rate-limit")
             return 429, "Too many requests."
+        # Per network: refused, never a strike (the network may be shared with people who did nothing wrong).
+        if g("rn_prev") * (1 - (now % W) / W) + g("rn") > NET_RATE_MAX:
+            return 429, "Too many requests."
 
         # fair load shedding: when overloaded, every unknown IP gets a small fixed share instead of
         # everyone being locked out. IPs that completed verification recently keep full service.
@@ -209,6 +230,8 @@ class Fortress:
         # Sliding window: with fixed minutes a bot timing the boundary could mint 2x AUTH_RATE_MAX sessions.
         if g("rs_prev") * (1 - (now % 60) / 60) + g("rs") > AUTH_RATE_MAX:
             await hit(1, "auth-rate-limit")
+            return 429, "Too many requests."
+        if g("sn_prev") * (1 - (now % 60) / 60) + g("sn") > NET_SESSION_MAX:
             return 429, "Too many requests."
 
         # Defense in depth only. Real protection = validation + parameterized queries.
@@ -247,7 +270,37 @@ class Fortress:
             ctx["sid"] = sid            # verified, not revoked, not forced: public routes may rely on it too
         return None
 
-    async def forward_auth(self, scope, send, reject):
+    async def api_client(self, key, ip, path, h, ctx, now, S):
+        """A request carrying an API key: judged as that client, not as a browser visitor."""
+        name = apikeys.client_name(key)
+        if name is None or not apikeys.path_allowed(path, ctx.get("raw")):
+            if BAN_CACHE.get(ip, 0) > now:
+                return 403, "Access denied."
+            await S(strike(ip, 2, "bad-api-key", path), None)     # guessing keys is an offence
+            return 401, "Invalid API key."
+        who = "k:" + name
+        if BAN_CACHE.get(who, 0) > now:
+            return 403, "Access denied."
+        m = int(now // 60)
+        vals = await S(store.multi([("x", "ban:" + who), ("i", "ak:%s:%d" % (name, m), 120, 1),
+                                    ("g", "ak:%s:%d" % (name, m - 1))]), [False, 0, 0])
+        if vals[0]:
+            cache_ban(who)
+            return 403, "Access denied."
+        p = canon(path)
+        if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
+            await S(strike(ip, STRIKE_LIMIT, "honeypot", path, who), None)
+            return 404, "Not found."
+        if vals[2] * (1 - (now % 60) / 60) + vals[1] > apikeys.RATE_MAX:
+            await S(strike(ip, 1, "key-rate-limit", path, who), None)
+            return 429, "Too many requests.", 60
+        if suspicious(path) or suspicious(h.get("x-query", "")):
+            await S(strike(ip, 3, "suspicious-pattern", path, who), None)
+            return 400, "Bad request."
+        ctx["api_key"] = name
+        return None
+
+    async def forward_auth(self, scope, send):
         """Judge the request your proxy describes. 200 = let it through; anything else = your proxy refuses it.
         nginx's auth_request only understands 2xx/401/403, so for nginx every refusal is 401 (show the check page)
         or 403, and the real reason is in X-Fortress-Status."""
@@ -325,6 +378,7 @@ class Fortress:
             h, dup = parse_headers(view)
             h["x-query"] = qs
             ctx["open"] = _is_open(view["path"], view["raw_path"])
+            ctx["raw"] = view["raw_path"]
             if view["path"].startswith(SEC + "/"):
                 verdict = (400, "Bad request.")        # the gate's own paths are never "your app"
             else:
@@ -347,7 +401,7 @@ class Fortress:
             return await HTMLResponse(body, status_code=401)(scope, None, send)
         if verdict:
             return await answer(verdict[0], verdict[1], retry=verdict[2] if len(verdict) > 2 else None)
-        out = {"X-Fortress-Verified": "1" if ctx.get("sid") else "allowlist" if ctx.get("allowlisted") else "0"}
+        out = {"X-Fortress-Verified": verified_value(ctx)}
         out["X-Fortress-Crawler"] = ctx.get("crawler") or "none"   # always set: no gap for the proxy to fill
         if GATEWAY_SECRET:
             out["X-Fortress-Auth"] = GATEWAY_SECRET
@@ -367,9 +421,7 @@ class Fortress:
             elif msg["type"] == "http.response.body":
                 await send(dict(msg, type="websocket.http.response.body"))
 
-        async def reject(status, detail, retry=None):
-            await JSONResponse({"detail": detail}, status_code=status)(scope, None, as_denial)
-        await self.forward_auth(scope, as_denial, reject)
+        await self.forward_auth(scope, as_denial)
 
     async def websocket(self, scope, receive, send):
         async def deny(code=1008):
@@ -389,6 +441,7 @@ class Fortress:
             h, dup = parse_headers(scope)
             h["x-query"] = scope.get("query_string", b"").decode("latin1")
             ctx["open"] = _is_open(scope["path"], raw_path)
+            ctx["raw"] = raw_path
             verdict = await self.gate(ip, scope["path"], "GET", h, dup, ctx)
         except StoreDown:
             store_down()
@@ -489,7 +542,7 @@ class Fortress:
         if FORWARD_AUTH:
             if scope["path"] == SEC + "/auth" or (FORWARD_AUTH == "envoy" and (scope.get("raw_path") or b"")
                                                    .startswith(ENVOY_PREFIX.encode() + b"/")):
-                return await self.forward_auth(scope, send_w, reject)
+                return await self.forward_auth(scope, send_w)
             if not scope["path"].startswith(SEC + "/"):
                 return await reject(404, "Not found.")     # your proxy serves your app; Fortress only judges
         ctx = {}
@@ -497,6 +550,7 @@ class Fortress:
             p = scope["path"]
             ctx["upstream"] = not p.startswith(SEC + "/")
             ctx["open"] = ctx["upstream"] and _is_open(p, raw_path)
+            ctx["raw"] = raw_path
         ip = "unknown"
         try:      # identity + header parsing inside the guard too: a parsing bug must never skip the gate
             ctx["addr"] = client_addr(scope)

@@ -10,7 +10,8 @@ from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, COOKIE_NAME, COO
     GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, NOTES_PER_IP_HOUR, POW_BITS, SEC, SESSION_TTL, STRIKE_LIMIT, log)
 from .observability import (METRICS)
 from .stores import (StoreDown, notes, store)
-from .helpers import (sliding_incr, BadJSON, _eq, _h, _ua_hash, client_ip, cookie_value, issue_session, pow_ok, read_json,
+from .networks import (HOSTING_BITS, owner_verdict)
+from .helpers import (sliding_incr, BadJSON, _eq, _h, _ua_hash, client_addr, client_ip, cookie_value, issue_session, pow_ok, read_json,
     safe_strike)
 from .gateway import (GATE_PAGE)
 from .middleware import (Fortress)
@@ -34,6 +35,14 @@ async def healthz():
 async def robots():
     return "User-agent: *\nDisallow: /\n"
 
+def _hosting_bits(scope):
+    """Extra proof-of-work for visitors from HOSTING_ASNS (cloud and hosting companies, where most bots run)."""
+    try:
+        return HOSTING_BITS if owner_verdict(client_addr(scope)) == "hosting" else 0
+    except Exception:       # noqa: BLE001 - no usable address: no extra work (the gate already judged it)
+        return 0
+
+
 @app.get(SEC + "/challenge")
 async def challenge(request: Request):
     ua = request.headers.get("user-agent", "")
@@ -46,6 +55,7 @@ async def challenge(request: Request):
         pass
     if request.scope["state"].get("appeal"):
         d += APPEAL_BITS
+    d += _hosting_bits(request.scope)
     return {"challenge": "%d.%s.%d.%s" % (ts, rnd, d, _h("ch", ts, rnd, d, _ua_hash(ua))), "difficulty": d}
 
 @app.post(SEC + "/verify")
@@ -63,7 +73,7 @@ async def verify(request: Request):
         if not (ts_s.isascii() and ts_s.isdigit() and d_s.isascii() and d_s.isdigit()):
             raise ValueError("bad fields")
         d = int(d_s)
-        ok = (0 <= time.time() - int(ts_s) <= 120 and POW_BITS <= d <= POW_BITS + 3 + APPEAL_BITS
+        ok = (0 <= time.time() - int(ts_s) <= 120 and POW_BITS <= d <= POW_BITS + 3 + APPEAL_BITS + HOSTING_BITS
               and _eq(sig, _h("ch", ts_s, rnd, d_s, _ua_hash(ua)))
               and pow_ok(ch, nonce, d))
     except Exception:
@@ -79,7 +89,8 @@ async def verify(request: Request):
         log.info("automated browser refused ip=%s", ip)
         return JSONResponse({"detail": "Automated browsers are not allowed."}, status_code=403)
     appeal = request.scope["state"].get("appeal")
-    if d < POW_BITS + (APPEAL_BITS if appeal else 0):
+    # The extra work is checked here too: a challenge fetched from another address must not lower it.
+    if d < POW_BITS + (APPEAL_BITS if appeal else 0) + _hosting_bits(request.scope):
         # Honest work, but this IP was banned after the challenge was issued: ask for the harder one, no strike.
         return JSONResponse({"detail": "Harder verification required.", "retry": True}, status_code=403)
     if appeal:
