@@ -14,6 +14,7 @@ WebSocket: any path; echoes every message back, and records the handshake like a
 import asyncio
 import hashlib
 import json
+import random
 import socket
 import threading
 import time
@@ -110,6 +111,29 @@ class _Handle:
         self.server.should_exit = True
 
 
+_ports_given = set()
+
+
+def free_port():
+    """A port below the range the system takes outgoing connections' ports from (32768 and up on Linux). A port
+    from that range could be taken by one of the attacks' own connections before the server binds it (seen in CI:
+    "bind: address already in use"). Each port is handed out once."""
+    for _ in range(1000):
+        p = random.randrange(20000, 32000)
+        if p in _ports_given:
+            continue
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            continue
+        finally:
+            s.close()
+        _ports_given.add(p)
+        return p
+    raise RuntimeError("no free port between 20000 and 32000")
+
+
 def start(port=0, uds=None, wrap=None):
     """Start in a background thread. Returns an object with .server_address (and .shutdown()).
     wrap: a function app -> app (e.g. the Fortress ASGI middleware around this app)."""
@@ -118,10 +142,7 @@ def start(port=0, uds=None, wrap=None):
         config = uvicorn.Config(served, uds=uds, log_level="warning", ws="websockets-sansio", lifespan="off")
         port = 0
     else:
-        if not port:
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
+        port = port or free_port()
         config = uvicorn.Config(served, host="127.0.0.1", port=port, log_level="warning", ws="websockets-sansio",
                                 lifespan="off")
     server = uvicorn.Server(config)

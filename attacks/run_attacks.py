@@ -39,12 +39,7 @@ UA = "Mozilla/5.0 attack-harness"
 NOTES_PER_OWNER = 3
 
 # ------------------------------------------------------------------ server control
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+free_port = echo_upstream.free_port
 
 
 class BlockList:
