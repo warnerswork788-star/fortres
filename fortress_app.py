@@ -41,11 +41,17 @@ v23: apps and scripts with API keys, attacks spread over many addresses, the fir
      passes its tests. Run properly over every function of the security modules, the old tests caught 690 of
      1,377 planted bugs: the request gate, the gateway proxy, the WebSocket relay, plug-in mode and the connection
      guard were checked only by the attack suite, not by unit tests.
-  8. 293 new unit tests check each of those decisions at its exact edge (592 in all). Of the 1,319 planted bugs
-     the tool now makes, 88 change nothing a test could observe (a buffer size, a longer store lifetime, a log
+  8. 321 new unit tests check each of those decisions at its exact edge (620 in all). Of the 1,318 planted bugs
+     the tool now makes, 123 change nothing a test could observe (a buffer size, a longer store lifetime, a log
      line); each is listed with its reason in tools/mutation-accepted.txt and stops being skipped as soon as its
-     line changes. All 1,231 others are caught. Removing a statement that only logs no longer counts as a bug.
+     line changes. The last full run caught 1,193 of the 1,195 others; the 2 it missed now have tests, each
+     checked to fail with its bug planted. An earlier draft of this item said "all 1,231 caught"; a full run then
+     showed 63 surviving, and each now has a test or a reviewed entry. Removing a statement that only logs no
+     longer counts as a bug.
   9. Attacks W42, W43, FA22: API keys through the gateway and every proxy, and attackers renting a whole network.
+ 10. Fixed: after a HEAD request the gateway closed its connection to your app instead of reusing it.
+ 11. Fixed: tools/mutate.py left a test run going forever when a planted bug made it hang; it now kills the whole
+     run when its time is up.
 
 v22: IPv6 visitors and the address lists; more proof for v21's features.
   1. Found by attack W40: BLOCK_IPS, ALLOW_IPS, the admin block/allow lists and BLOCKLIST_URLS were matched against

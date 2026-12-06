@@ -12,7 +12,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_security import F, client, patch  # noqa: E402
-from test_gate import gate, new_ip, setv  # noqa: E402
+from test_gate import gate, new_ip, new_net, setv  # noqa: E402
 from test_entry import call  # noqa: E402
 from test_gateway_parts import run_proxy, scope  # noqa: E402
 from conftest import KEY  # noqa: E402
@@ -388,3 +388,27 @@ def test_visitor_leaving_closes_the_connection_to_your_app(monkeypatch):
             await ws.close()
     got, sent, closed = run_ws(monkeypatch, [text("hi")], handler=app)
     assert closed == [1000] and ended == [1000]                       # your app saw a clean close, not a dropped line
+
+
+# ---------------------------------------------------------------- sliding windows: exactly half, in two different minutes
+@pytest.mark.parametrize("minute", [0, 1])
+def test_network_sessions_weigh_last_minute_by_exactly_half(clock, monkeypatch, minute):
+    clock[0] = (int(clock[0]) // 60 + minute) * 60 + 30                 # half way through a minute
+    m = int(clock[0] // 60)
+    patch(monkeypatch, "NET_SESSION_MAX", 61)
+    net = new_net()
+    setv("sn:%s.0/24:%d" % (net, m - 1), 120)                         # counts as exactly 60
+    j = {"content-type": "application/json"}
+    assert gate(net + ".1", "/security/verify", "POST", j) is None    # 60 + 1 = the limit
+    assert gate(net + ".2", "/security/verify", "POST", j) == (429, "Too many requests.")
+
+
+@pytest.mark.parametrize("minute", [0, 1])
+def test_api_key_weighs_last_minute_by_exactly_half(clock, monkeypatch, keyed, minute):
+    clock[0] = (int(clock[0]) // 60 + minute) * 60 + 30
+    m = int(clock[0] // 60)
+    monkeypatch.setattr(apikeys, "RATE_MAX", 61)
+    setv("ak:%s:%d" % (keyed, m - 1), 120)                            # counts as exactly 60
+    k = {apikeys.HEADER: KEY}
+    assert gate(new_ip(), "/api/x", h=k, upstream=True) is None
+    assert gate(new_ip(), "/api/x", h=k, upstream=True)[0] == 429
