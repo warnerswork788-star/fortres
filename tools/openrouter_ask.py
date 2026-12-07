@@ -8,6 +8,8 @@ Examples:
     python tools/openrouter_ask.py "Say hello in one sentence."
     python tools/openrouter_ask.py --model ~deepseek/deepseek-flash-latest \\
         --file fortress/middleware.py "Review this request gate for ways an attacker could get past it."
+    python tools/openrouter_ask.py --model google/gemma-4-31b-it:free --model openrouter/free "..."   # with a fallback
+    python tools/openrouter_ask.py --list-free            # the models that cost nothing right now
 
 The default model, openrouter/free, sends the request to one of OpenRouter's free models, so it costs nothing (free
 models have daily limits). Any model slug from https://openrouter.ai/models works with --model; most are paid.
@@ -57,8 +59,10 @@ def build_input(question, paths):
     return "\n\n".join(parts)
 
 
-def ask(question, model=DEFAULT_MODEL, api_key=None, client=None, timeout_s=120, retry_s=30):
+def ask(question, model=DEFAULT_MODEL, api_key=None, client=None, timeout_s=120, retry_s=30, instructions=None):
     """Send one request; return (answer text, the model that answered). Raises RuntimeError with a readable message.
+    model is one slug, or a list in order of preference: OpenRouter tries the next one when a model is down, rate
+    limited or refuses (https://openrouter.ai/docs/guides/routing/model-fallbacks).
     Server errors (5xx) and dropped connections are retried for up to retry_s seconds (0: not at all); the SDK's own
     default keeps retrying for an hour, which looks like a hang from the command line."""
     from openrouter import OpenRouter, errors, utils
@@ -68,7 +72,11 @@ def ask(question, model=DEFAULT_MODEL, api_key=None, client=None, timeout_s=120,
     try:
         with OpenRouter(api_key=api_key, x_open_router_title="Fortress", timeout_ms=timeout_s * 1000,
                         retry_config=retries, client=client) as sdk:
-            response = sdk.responses.send(model=model, input=question)
+            chosen = [model] if isinstance(model, str) else list(model)
+            kw = {"model": chosen[0]} if len(chosen) == 1 else {"models": chosen}
+            if instructions:
+                kw["instructions"] = instructions
+            response = sdk.responses.send(input=question, **kw)
     except errors.ResponseValidationError as e:
         raise RuntimeError("OpenRouter's answer was not in the form this SDK expects (pip install -U openrouter "
                            "may help).\n  Details: %s" % e.message.splitlines()[0]) from e
@@ -89,17 +97,53 @@ def ask(question, model=DEFAULT_MODEL, api_key=None, client=None, timeout_s=120,
                    for part in item.content if part.type == "output_text")
     if not text.strip():
         raise RuntimeError("the model returned an empty answer (response %s): try again" % response.id)
-    return text, getattr(response, "model", None) or model
+    return text, getattr(response, "model", None) or chosen[0]
+
+
+def free_models(client=None, timeout_s=30):
+    """Slugs of the text models OpenRouter currently offers at no cost (they change often). No key needed."""
+    import httpx
+    own = client is None
+    client = client or httpx.Client(timeout=timeout_s)
+    try:
+        r = client.get("https://openrouter.ai/api/v1/models")
+        r.raise_for_status()
+        models = r.json().get("data", [])
+    except (httpx.HTTPError, ValueError) as e:
+        raise RuntimeError("could not list OpenRouter's models: %s" % e) from e
+    finally:
+        if own:
+            client.close()
+
+    def free(m):
+        p = m.get("pricing") or {}
+        try:
+            return float(p.get("prompt", 1)) == 0 and float(p.get("completion", 1)) == 0
+        except (TypeError, ValueError):
+            return False
+    return [m["id"] for m in models if free(m) and "text" in (m.get("architecture") or {}).get("output_modalities", ["text"])
+            and m.get("id")]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Ask an AI model a question through OpenRouter.")
-    ap.add_argument("question", help="what to ask")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="model slug (default: %(default)s, free)")
+    ap.add_argument("question", nargs="?", help="what to ask")
+    ap.add_argument("--model", action="append", metavar="SLUG",
+                    help="model slug; repeat it to give fallbacks in order of preference (default: %s, free)"
+                    % DEFAULT_MODEL)
+    ap.add_argument("--list-free", action="store_true", help="list the models that are free right now, and stop")
     ap.add_argument("--file", action="append", default=[], metavar="PATH",
                     help="attach a file's contents to the question (repeatable)")
     ap.add_argument("--timeout", type=int, default=120, help="seconds to wait for the answer (default: %(default)s)")
     args = ap.parse_args(argv)
+    if args.list_free:
+        try:
+            print("\n".join(free_models()))
+        except RuntimeError as e:
+            fail(str(e))
+        return
+    if not args.question:
+        ap.error("give a question (or --list-free)")
 
     key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not key:
@@ -112,7 +156,7 @@ def main(argv=None):
         fail("the OpenRouter SDK is not installed: pip install -r requirements-ai.txt", 2)
 
     try:
-        text, used = ask(build_input(args.question, args.file), args.model, key, timeout_s=args.timeout)
+        text, used = ask(build_input(args.question, args.file), args.model or DEFAULT_MODEL, key, timeout_s=args.timeout)
     except RuntimeError as e:
         fail(str(e))
     print(text)

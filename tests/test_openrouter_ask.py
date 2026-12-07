@@ -103,3 +103,28 @@ def test_unreadable_answer_says_so():
     client, _ = fake(lambda r: httpx.Response(200, json={"id": "resp_1"}))
     with pytest.raises(RuntimeError, match="not in the form"):
         OA.ask("q", "m", "k", client=client, retry_s=0)
+
+
+def test_fallback_models_sent_as_a_list():
+    client, seen = fake(lambda r: httpx.Response(200, json=response()))
+    OA.ask("q", ["a/one:free", "b/two:free"], "k", client=client, retry_s=0, instructions="Be brief.")
+    body = json.loads(seen[0].content)
+    assert body["models"] == ["a/one:free", "b/two:free"] and "model" not in body
+    assert body["instructions"] == "Be brief."
+
+
+def test_free_models_listed_from_the_catalog():
+    catalog = {"data": [
+        {"id": "x/free:free", "pricing": {"prompt": "0", "completion": "0"},
+         "architecture": {"output_modalities": ["text"]}},
+        {"id": "x/paid", "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+        {"id": "x/image-free", "pricing": {"prompt": "0", "completion": "0"},
+         "architecture": {"output_modalities": ["image"]}},
+        {"id": "x/odd", "pricing": {"prompt": "n/a"}},
+    ]}
+    client, seen = fake(lambda r: httpx.Response(200, json=catalog))
+    assert OA.free_models(client=client) == ["x/free:free"]
+    assert seen[0].url == "https://openrouter.ai/api/v1/models"
+    down, _ = fake(lambda r: httpx.Response(500, text="oops"))
+    with pytest.raises(RuntimeError, match="could not list"):
+        OA.free_models(client=down)
