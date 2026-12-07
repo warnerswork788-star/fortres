@@ -22,6 +22,7 @@ ONE = {"title": "Ban skipped", "severity": "HIGH", "lines": "10-12", "attack": "
     ("[not json", None),
     ('{"title": "x"}', None),
     ("Lines [10] and [12] matter:\n[%s]" % json.dumps(ONE), 1),
+    ("It returns [] when empty. Findings:\n[%s]" % json.dumps(ONE), 1),
 ])
 def test_findings_read_from_the_answer(answer, expect):
     got = AR.parse(answer)

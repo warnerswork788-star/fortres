@@ -63,14 +63,16 @@ def parse(answer):
     """The JSON array in a model's answer (models often wrap it in prose or a code fence); None if there is none."""
     text = re.sub(r"<think>.*?</think>", "", answer, flags=re.S)
     decoder, items = json.JSONDecoder(), None
-    for m in re.finditer(r"\[", text):           # the first "[" that starts a list of objects (or an empty one)
+    for m in re.finditer(r"\[", text):           # the first list of objects; an empty list only if there is none
         try:
             got, _ = decoder.raw_decode(text, m.start())
         except ValueError:
             continue
-        if isinstance(got, list) and (not got or any(isinstance(x, dict) for x in got)):
+        if isinstance(got, list) and any(isinstance(x, dict) for x in got):
             items = got
             break
+        if got == [] and items is None:
+            items = got
     if items is None:
         return None
     keep = []
