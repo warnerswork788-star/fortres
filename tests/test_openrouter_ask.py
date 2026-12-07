@@ -1,0 +1,105 @@
+"""tools/openrouter_ask.py against a fake OpenRouter (no key, no network): the answer is read out of the response,
+and every failure becomes one readable message instead of a stack trace."""
+import json
+import os
+import sys
+
+import pytest
+
+pytest.importorskip("openrouter")
+import httpx  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+import openrouter_ask as OA  # noqa: E402
+
+
+def response(text="Hello from the model.", status="completed", model="google/gemma-4-31b-it:free"):
+    return {"id": "resp_1", "object": "response", "created_at": 1700000000, "model": model, "status": status,
+            "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": text, "annotations": []}]}],
+            "error": None, "incomplete_details": None, "tools": [], "tool_choice": "auto", "parallel_tool_calls": True,
+            "temperature": None, "top_p": None, "metadata": {}, "instructions": None, "completed_at": 1700000001,
+            "frequency_penalty": 0, "presence_penalty": 0}
+
+
+def fake(handler):
+    seen = []
+
+    def wrapped(request):
+        seen.append(request)
+        return handler(request)
+    return httpx.Client(transport=httpx.MockTransport(wrapped)), seen
+
+
+def test_answer_read_from_the_response():
+    client, seen = fake(lambda r: httpx.Response(200, json=response()))
+    text, used = OA.ask("Say hello.", "openrouter/free", "test-key", client=client, retry_s=0)
+    assert text == "Hello from the model." and used == "google/gemma-4-31b-it:free"
+    req = seen[0]
+    assert req.url == "https://openrouter.ai/api/v1/responses"
+    assert req.headers["authorization"] == "Bearer test-key"
+    body = json.loads(req.content)
+    assert body["model"] == "openrouter/free" and body["input"] == "Say hello."
+
+
+@pytest.mark.parametrize("status,words", [(401, "not accepted"), (402, "no credit"), (404, "no such model"),
+                                          (429, "rate limited"), (503, "no provider")])
+def test_http_errors_become_readable(status, words):
+    err = {"error": {"code": status, "message": "upstream says no"}}
+    client, _ = fake(lambda r: httpx.Response(status, json=err))
+    with pytest.raises(RuntimeError) as e:
+        OA.ask("q", "m", "k", client=client, retry_s=0)
+    assert str(status) in str(e.value) and words in str(e.value)
+
+
+def test_network_failure_is_readable():
+    def down(request):
+        raise httpx.ConnectError("connection refused")
+    client, _ = fake(down)
+    with pytest.raises(RuntimeError, match="OpenRouter"):
+        OA.ask("q", "m", "k", client=client, retry_s=0)
+
+
+@pytest.mark.parametrize("body,words", [(response(status="failed"), "did not finish"),
+                                        (response(text="  "), "empty answer")])
+def test_unfinished_or_empty_answers_refused(body, words):
+    client, _ = fake(lambda r: httpx.Response(200, json=body))
+    with pytest.raises(RuntimeError, match=words):
+        OA.ask("q", "m", "k", client=client, retry_s=0)
+
+
+def test_missing_key_explains_where_to_get_one(monkeypatch, capsys):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with pytest.raises(SystemExit) as e:
+        OA.main(["hello"])
+    assert e.value.code == 2 and "https://openrouter.ai/keys" in capsys.readouterr().err
+
+
+def test_attached_files(tmp_path, capsys):
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n")
+    text = OA.build_input("Review it.", [str(f)])
+    assert "x = 1" in text and text.endswith("Review it.")
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"a" * (OA.MAX_FILE_BYTES + 1))
+    for bad in (str(big), str(tmp_path / "missing.py")):
+        with pytest.raises(SystemExit) as e:
+            OA.build_input("q", [bad])
+        assert e.value.code == 2
+
+
+def test_server_errors_retried_briefly():
+    calls = []
+
+    def flaky(request):
+        calls.append(1)
+        return httpx.Response(502, json={"error": {"code": 502, "message": "bad gateway"}}) if len(calls) == 1 \
+            else httpx.Response(200, json=response())
+    client, _ = fake(flaky)
+    assert OA.ask("q", "m", "k", client=client, retry_s=5)[0] == "Hello from the model." and len(calls) == 2
+
+
+def test_unreadable_answer_says_so():
+    client, _ = fake(lambda r: httpx.Response(200, json={"id": "resp_1"}))
+    with pytest.raises(RuntimeError, match="not in the form"):
+        OA.ask("q", "m", "k", client=client, retry_s=0)

@@ -616,6 +616,25 @@ starting from the saved corpus in `fuzz/corpus`. When tested here with a bug pla
 accepting `//` and `..`), it found the bypass within seconds.
 `pip install atheris==3.1.0 && python fuzz/fuzz_requests.py -dict=fuzz/fortress.dict -max_total_time=300 fuzz/corpus`
 
+## Ask an AI model about the code (OpenRouter)
+
+`tools/openrouter_ask.py` sends a question, optionally with files from this project, to any model on
+[OpenRouter](https://openrouter.ai) and prints the answer. Fortress itself does not use it.
+
+```bash
+pip install -r requirements-ai.txt
+export OPENROUTER_API_KEY=your-key      # create one at https://openrouter.ai/keys; never commit it
+python tools/openrouter_ask.py "Say hello in one sentence."
+python tools/openrouter_ask.py --model ~deepseek/deepseek-flash-latest \
+    --file fortress/middleware.py "Review this request gate for ways an attacker could get past it."
+```
+
+The default model, `openrouter/free`, picks one of OpenRouter's free models, so it costs nothing. Free models
+have per-minute and per-day request limits. `--model` takes any slug from https://openrouter.ai/models, but most
+of those are paid. Files you attach are sent to OpenRouter and to the model's provider, and free models may keep
+what they are sent. Errors (a wrong key, no credit, a rate limit, an unknown model) are printed as one line
+saying what to do. Server errors and dropped connections are retried for up to 30 seconds.
+
 ## Disclaimer
 
 Defense in depth, not a guarantee. For a system that matters, also get a professional
