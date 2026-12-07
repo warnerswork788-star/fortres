@@ -631,9 +631,24 @@ python tools/openrouter_ask.py --model ~deepseek/deepseek-flash-latest \
 
 The default model, `openrouter/free`, picks one of OpenRouter's free models, so it costs nothing. Free models
 have per-minute and per-day request limits. `--model` takes any slug from https://openrouter.ai/models, but most
-of those are paid. Files you attach are sent to OpenRouter and to the model's provider, and free models may keep
-what they are sent. Errors (a wrong key, no credit, a rate limit, an unknown model) are printed as one line
-saying what to do. Server errors and dropped connections are retried for up to 30 seconds.
+of those are paid; repeat `--model` to name fallbacks tried in order when one is busy, and `--list-free` prints
+the models that cost nothing right now. Files you attach are sent to OpenRouter and to the model's provider, and
+free models may keep what they are sent. Errors (a wrong key, no credit, a rate limit, an unknown model) are
+printed as one line saying what to do. Server errors and dropped connections are retried for up to 30 seconds.
+
+### Have a model review the code, or attack a local copy
+
+Two tools build on the same key. Both default to free models and need nothing from Fortress at runtime.
+
+```bash
+python tools/ai_review.py                    # each module reviewed for security holes; writes ai-review/findings.md
+python attacks/ai_attack.py --turns 15       # a model sends real attacks at a local Fortress; writes ai-attack/report.md
+```
+
+A model's answers are **suggestions, not results**: an AI review reports many things that are not real, so check
+each against the code and the tests before believing it. `ai_attack.py` is stricter — it reports only breaches the
+harness can prove (a request reached the app, a 500, or an admin action without the token), never the model's
+opinion, and saves the exact request so you can replay it and turn it into a test.
 
 ## Disclaimer
 

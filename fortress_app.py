@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v23 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v24 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,16 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v24: an AI review of every module (18 of 19 reported issues were false alarms, checked against the code) and the
+     one real fix it led to.
+  1. Fixed: a block or allow list entry written in IPv4-mapped IPv6 form (::ffff:203.0.113.9) was stored as an
+     IPv6 address and matched nothing, because incoming addresses are normalised to IPv4 first. Entries are now
+     normalised the same way, so either spelling matches the same visitors (the whole-list version of this was
+     v22's fix). Found by the AI review, confirmed with a failing test.
+  2. tools/ai_review.py (each module reviewed for security holes) and attacks/ai_attack.py (a model sends real
+     attacks at a local Fortress; only breaches the harness can prove are reported) — developer tools, through
+     OpenRouter, free models by default. Fortress itself does not depend on them. See the README.
 
 v23: apps and scripts with API keys, attacks spread over many addresses, the firewall, and honest test numbers.
   1. API_KEYS (gateway and plug-in mode): apps, scripts and other servers send X-Fortress-Key instead of solving the
