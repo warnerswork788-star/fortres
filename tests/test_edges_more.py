@@ -16,6 +16,8 @@ from test_gate import gate, new_ip, new_net, session, setv, strikes  # noqa: E40
 from test_entry import call  # noqa: E402
 from test_connections import read_answer  # noqa: E402
 
+from conftest import free_port  # noqa: E402
+
 import pytest  # noqa: E402
 
 from fortress import crawlers as CR  # noqa: E402
@@ -459,10 +461,7 @@ def test_keep_alive_timer_restarts_after_each_answer(monkeypatch):
     import uvicorn
     import threading
     monkeypatch.setattr(P, "HEADER_TIMEOUT", 1)
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = free_port()
     srv = uvicorn.Server(uvicorn.Config(F.app, host="127.0.0.1", port=port, http=P.GuardedH11Protocol,
                                        log_level="critical", lifespan="off", timeout_keep_alive=30))
     th = threading.Thread(target=srv.run, daemon=True)

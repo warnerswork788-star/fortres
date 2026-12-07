@@ -15,7 +15,7 @@ from test_security import F, client, patch  # noqa: E402
 from test_gate import gate, new_ip, new_net, setv  # noqa: E402
 from test_entry import call  # noqa: E402
 from test_gateway_parts import run_proxy, scope  # noqa: E402
-from conftest import KEY  # noqa: E402
+from conftest import KEY, free_port  # noqa: E402
 
 import pytest  # noqa: E402
 
@@ -325,10 +325,7 @@ def ws_server(monkeypatch):
             await receive()
             await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
             await send({"type": "http.response.body", "body": b"ok"})
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = free_port()
     cfg = uvicorn.Config(app, host="127.0.0.1", port=port, http=P.GuardedH11Protocol, ws="websockets-sansio",
                          log_level="critical", lifespan="off", limit_concurrency=50)
     srv = uvicorn.Server(cfg)
