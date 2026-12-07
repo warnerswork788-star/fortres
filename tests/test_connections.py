@@ -12,6 +12,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_security import F, GBOT, _fake_dns  # noqa: E402
 
+from conftest import free_port  # noqa: E402
+
 import pytest  # noqa: E402
 
 from fortress import crawlers as CR  # noqa: E402
@@ -28,10 +30,7 @@ def server(monkeypatch):
     monkeypatch.setattr(P, "CONN_PER_IP_MAX", 3)
     monkeypatch.setattr(P.GuardedH11Protocol, "_per_ip", __import__("collections").Counter())
     monkeypatch.setattr(P.GuardedH11Protocol, "_waiting", __import__("collections").OrderedDict())
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = free_port()
     cfg = uvicorn.Config(F.app, host="127.0.0.1", port=port, http=P.GuardedH11Protocol, limit_concurrency=10,
                          log_level="critical", lifespan="off", timeout_keep_alive=30)
     srv = uvicorn.Server(cfg)

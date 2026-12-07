@@ -32,6 +32,16 @@ def test_every_locked_package_has_hashes():
     assert pkgs and all("--hash=sha256:" in b for b in pkgs)
 
 
+def test_ai_tools_lock_hashed_and_in_step():
+    ai, lock, app = _pins("requirements-ai.txt"), _pins("requirements-ai.lock"), _pins("requirements.txt")
+    assert ai and all(lock.get(k) == v for k, v in ai.items()), "requirements-ai.lock is stale: regenerate it"
+    shared = set(lock) & set(app)
+    assert shared and all(lock[k] == app[k] for k in shared), "AI tools would change a version Fortress pins"
+    text = open(os.path.join(ROOT, "requirements-ai.lock")).read()
+    blocks = [b for b in re.split(r"\n(?=[A-Za-z0-9])", text) if "==" in b and not b.startswith("#")]
+    assert blocks and all("--hash=sha256:" in b for b in blocks)
+
+
 def test_docker_image_pinned():
     df = open(os.path.join(ROOT, "Dockerfile")).read()
     froms = re.findall(r"^FROM\s+(\S+)", df, re.M)

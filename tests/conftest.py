@@ -4,7 +4,9 @@ import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "attacks"))
 from test_security import F  # noqa: E402
+from echo_upstream import free_port  # noqa: E402,F401  (a port no outgoing connection can take before a server binds it)
 
 import pytest  # noqa: E402
 
