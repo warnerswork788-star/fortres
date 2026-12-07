@@ -1339,6 +1339,32 @@ def test_acl_match_address_groups(monkeypatch, value, block, allow, expected):
     assert asyncio.run(A.ACL.match(value)) == expected
 
 
+def test_acl_entries_in_mapped_form_match_their_ipv4(monkeypatch):
+    # A block/allow entry written as an IPv4-mapped IPv6 address must match the same visitors as its plain IPv4
+    # form; otherwise it would silently do nothing (incoming addresses are normalized to IPv4, so entries must be).
+    from fortress import acl as A
+    monkeypatch.setenv("BLOCK_IPS", "::ffff:203.0.113.9, ::ffff:198.51.100.0/120")
+    nets = A._nets("BLOCK_IPS", "")
+    assert [str(n) for n in nets] == ["203.0.113.9/32", "198.51.100.0/24"]
+    monkeypatch.setattr(A, "BLOCK_IPS", nets)
+    monkeypatch.setattr(A.ACL, "nets", {"block": [], "allow": []})
+    monkeypatch.setattr(A.ACL, "loaded", time.time() + 3600)
+    assert asyncio.run(A.ACL.match("203.0.113.9")) == "block"           # the mapped single address
+    assert asyncio.run(A.ACL.match("198.51.100.42")) == "block"         # inside the mapped range
+    assert asyncio.run(A.ACL.match("203.0.113.10")) is None
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("::ffff:9.9.9.9", "9.9.9.9/32"),
+    ("::ffff:1.2.3.0/120", "1.2.3.0/24"),
+    ("203.0.113.0/24", "203.0.113.0/24"),       # plain IPv4 unchanged
+    ("2001:db8::/48", "2001:db8::/48"),          # ordinary IPv6 unchanged
+])
+def test_as_network_normalizes_mapped(value, expected):
+    from fortress import acl as A
+    assert str(A.as_network(value)) == expected
+
+
 def test_blocklist_matcher_overlaps_address_groups():
     m = FD.Matcher([ipaddress.ip_network(x) for x in ("2001:db8:1::/48", "2001:db8:9:9::5/128")])
     ov = lambda n: m.overlaps(ipaddress.ip_network(n))                         # noqa: E731

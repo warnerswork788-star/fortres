@@ -12,12 +12,25 @@ if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
     sys.exit("ADMIN_TOKEN must be at least 32 characters (it can unban and allowlist).")
 
 
+_V4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")       # IPv4-mapped IPv6 space (::ffff:a.b.c.d)
+
+
+def _normalize(net):
+    """An IPv4-mapped IPv6 network as its plain IPv4 form, so a list entry written either way matches the same
+    visitors. Incoming addresses are normalized to IPv4 (as_network), so entries must be too, or a mapped-form
+    entry would silently match nothing (the kind of quiet no-op v22 fixed for the whole-list case)."""
+    if net.version == 6 and net.subnet_of(_V4_MAPPED):
+        v4 = ipaddress.ip_address(int(net.network_address) & 0xFFFFFFFF)
+        return ipaddress.ip_network("%s/%d" % (v4, net.prefixlen - 96), strict=False)
+    return net
+
+
 def _nets(name, default):
     raw = os.getenv(name, default).strip()
     if raw == "*":
         return [ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")]
     try:
-        return [ipaddress.ip_network(x.strip(), strict=False) for x in raw.split(",") if x.strip()]
+        return [_normalize(ipaddress.ip_network(x.strip(), strict=False)) for x in raw.split(",") if x.strip()]
     except ValueError as e:
         sys.exit("%s: %s" % (name, e))
 
@@ -42,12 +55,9 @@ for _n in ALLOW_IPS:
 def as_network(value):
     """An address ("2001:db8::5", "::ffff:1.2.3.4") or address group ("2001:db8::/64") as a network; None if neither."""
     try:
-        net = ipaddress.ip_network(value, strict=False)
+        return _normalize(ipaddress.ip_network(value, strict=False))
     except ValueError:
         return None
-    if net.version == 6 and net.prefixlen == 128 and net.network_address.ipv4_mapped:
-        return ipaddress.ip_network(net.network_address.ipv4_mapped)
-    return net
 
 
 class ACL:
@@ -63,7 +73,7 @@ class ACL:
         for key, _ttl in await store.scan("acl:", 10000):
             _, kind, net = key.split(":", 2)
             try:
-                out[kind].append(ipaddress.ip_network(net))
+                out[kind].append(_normalize(ipaddress.ip_network(net)))
             except (KeyError, ValueError):
                 continue
         cls.nets = out
