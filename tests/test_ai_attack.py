@@ -1,6 +1,5 @@
 """attacks/ai_attack.py breach checks, without a network: only what the harness can prove counts as a finding,
 and the model's plan is read out of whatever wrapping it comes in."""
-import json
 import os
 import sys
 
