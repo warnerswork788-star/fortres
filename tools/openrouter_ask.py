@@ -59,44 +59,69 @@ def build_input(question, paths):
     return "\n\n".join(parts)
 
 
+MAX_FALLBACKS = 3            # OpenRouter takes at most 3 models per request; a longer list is tried 3 at a time
+
+
+class AskError(RuntimeError):
+    """A failed request; status is the HTTP status from OpenRouter, or None when there was none."""
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
 def ask(question, model=DEFAULT_MODEL, api_key=None, client=None, timeout_s=120, retry_s=30, instructions=None):
-    """Send one request; return (answer text, the model that answered). Raises RuntimeError with a readable message.
-    model is one slug, or a list in order of preference: OpenRouter tries the next one when a model is down, rate
-    limited or refuses (https://openrouter.ai/docs/guides/routing/model-fallbacks).
+    """Send one request; return (answer text, the model that answered). Raises AskError (a RuntimeError) with a
+    readable message. model is one slug, or a list in order of preference: OpenRouter tries the next one when a model
+    is down, rate limited or refuses (https://openrouter.ai/docs/guides/routing/model-fallbacks); a list longer than
+    MAX_FALLBACKS is tried in groups, the next group only if the one before could not answer.
     Server errors (5xx) and dropped connections are retried for up to retry_s seconds (0: not at all); the SDK's own
     default keeps retrying for an hour, which looks like a hang from the command line."""
+    chosen = [model] if isinstance(model, str) else list(model)
+    if not chosen:
+        raise AskError("no model given")
+    groups = [chosen[i:i + MAX_FALLBACKS] for i in range(0, len(chosen), MAX_FALLBACKS)]
+    for n, group in enumerate(groups):
+        try:
+            return _ask_group(question, group, api_key, client, timeout_s, retry_s, instructions)
+        except AskError as e:
+            # the next group may answer when these models were busy, down, gone or gave nothing back
+            if n + 1 == len(groups) or not (e.status in (404, 408, 429) or e.status is None or e.status >= 500):
+                raise
+
+
+def _ask_group(question, chosen, api_key, client, timeout_s, retry_s, instructions):
     from openrouter import OpenRouter, errors, utils
 
     retries = utils.RetryConfig("backoff", utils.BackoffStrategy(500, 5000, 1.5, retry_s * 1000), True) \
         if retry_s > 0 else utils.RetryConfig("none", utils.BackoffStrategy(0, 0, 1, 0), False)
+    kw = {"model": chosen[0]} if len(chosen) == 1 else {"models": chosen}
+    if instructions:
+        kw["instructions"] = instructions
     try:
         with OpenRouter(api_key=api_key, x_open_router_title="Fortress", timeout_ms=timeout_s * 1000,
                         retry_config=retries, client=client) as sdk:
-            chosen = [model] if isinstance(model, str) else list(model)
-            kw = {"model": chosen[0]} if len(chosen) == 1 else {"models": chosen}
-            if instructions:
-                kw["instructions"] = instructions
             response = sdk.responses.send(input=question, **kw)
     except errors.ResponseValidationError as e:
-        raise RuntimeError("OpenRouter's answer was not in the form this SDK expects (pip install -U openrouter "
-                           "may help).\n  Details: %s" % e.message.splitlines()[0]) from e
+        raise AskError("OpenRouter's answer was not in the form this SDK expects (pip install -U openrouter "
+                       "may help).\n  Details: %s" % e.message.splitlines()[0], 200) from e
     except errors.OpenRouterError as e:
         detail = STATUS_HELP.get(e.status_code, "the request failed")
-        raise RuntimeError("OpenRouter answered %d: %s.\n  Details: %s" % (e.status_code, detail, e.message)) from e
+        raise AskError("OpenRouter answered %d: %s.\n  Details: %s" % (e.status_code, detail, e.message),
+                       e.status_code) from e
     except errors.NoResponseError as e:
-        raise RuntimeError("no answer from OpenRouter (%s): check your network connection" % e.message) from e
+        raise AskError("no answer from OpenRouter (%s): check your network connection" % e.message) from e
     except Exception as e:  # network errors from the HTTP library underneath (timeouts, refused connections)
         if type(e).__module__.split(".")[0] in ("httpx", "httpcore"):
-            raise RuntimeError("could not reach OpenRouter: %s" % (e or type(e).__name__)) from e
+            raise AskError("could not reach OpenRouter: %s" % (e or type(e).__name__)) from e
         raise
 
     if response.status != "completed":
         why = response.error.message if getattr(response, "error", None) else "it ended as %s" % response.status
-        raise RuntimeError("the model did not finish: %s" % why)
+        raise AskError("the model did not finish: %s" % why)
     text = "".join(part.text for item in response.output if item.type == "message"
                    for part in item.content if part.type == "output_text")
     if not text.strip():
-        raise RuntimeError("the model returned an empty answer (response %s): try again" % response.id)
+        raise AskError("the model returned an empty answer (response %s): try again" % response.id)
     return text, getattr(response, "model", None) or chosen[0]
 
 
@@ -121,8 +146,9 @@ def free_models(client=None, timeout_s=30):
             return float(p.get("prompt", 1)) == 0 and float(p.get("completion", 1)) == 0
         except (TypeError, ValueError):
             return False
-    return [m["id"] for m in models if free(m) and "text" in (m.get("architecture") or {}).get("output_modalities", ["text"])
-            and m.get("id")]
+    def text_only(m):          # chat models: not music, image or speech models that also print some text
+        return (m.get("architecture") or {}).get("output_modalities", ["text"]) == ["text"]
+    return [m["id"] for m in models if m.get("id") and free(m) and text_only(m)]
 
 
 def main(argv=None):

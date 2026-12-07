@@ -121,6 +121,8 @@ def test_free_models_listed_from_the_catalog():
         {"id": "x/image-free", "pricing": {"prompt": "0", "completion": "0"},
          "architecture": {"output_modalities": ["image"]}},
         {"id": "x/odd", "pricing": {"prompt": "n/a"}},
+        {"id": "x/music", "pricing": {"prompt": "0", "completion": "0"},
+         "architecture": {"output_modalities": ["text", "audio"]}},
     ]}
     client, seen = fake(lambda r: httpx.Response(200, json=catalog))
     assert OA.free_models(client=client) == ["x/free:free"]
@@ -128,3 +130,29 @@ def test_free_models_listed_from_the_catalog():
     down, _ = fake(lambda r: httpx.Response(500, text="oops"))
     with pytest.raises(RuntimeError, match="could not list"):
         OA.free_models(client=down)
+
+
+def test_long_fallback_lists_go_three_at_a_time():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(429, json={"error": {"code": 429, "message": "busy"}})
+        return httpx.Response(200, json=response())
+    client, _ = fake(handler)
+    six = ["m/%d:free" % i for i in range(6)]
+    assert OA.ask("q", six, "k", client=client, retry_s=0)[0] == "Hello from the model."
+    assert [b["models"] for b in bodies] == [six[:3], six[3:]]
+
+
+def test_a_refused_key_is_not_retried_on_other_models():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(401, json={"error": {"code": 401, "message": "bad key"}})
+    client, _ = fake(handler)
+    with pytest.raises(OA.AskError) as e:
+        OA.ask("q", ["m/%d" % i for i in range(6)], "k", client=client, retry_s=0)
+    assert e.value.status == 401 and len(calls) == 1

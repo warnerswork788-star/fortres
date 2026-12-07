@@ -14,3 +14,4 @@ attacks/mw_java/target/
 *.egg-info/
 integrations/java/target/
 *.gem
+ai-review/
