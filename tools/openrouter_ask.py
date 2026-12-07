@@ -1,7 +1,7 @@
 """Ask an AI model a question through OpenRouter (https://openrouter.ai), optionally about files from this project.
 
 Setup (once):
-    pip install -r requirements-ai.txt
+    pip install --require-hashes -r requirements-ai.lock
     export OPENROUTER_API_KEY=...        # create one at https://openrouter.ai/keys; never commit it
 
 Examples:
@@ -153,7 +153,7 @@ def main(argv=None):
     try:
         import openrouter  # noqa: F401
     except ImportError:
-        fail("the OpenRouter SDK is not installed: pip install -r requirements-ai.txt", 2)
+        fail("the OpenRouter SDK is not installed: pip install --require-hashes -r requirements-ai.lock", 2)
 
     try:
         text, used = ask(build_input(args.question, args.file), args.model or DEFAULT_MODEL, key, timeout_s=args.timeout)

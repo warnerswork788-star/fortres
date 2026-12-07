@@ -1,1 +1,2 @@
-openrouter==1.3.252   # tools/openrouter_ask.py only; Fortress itself does not need it
+-c requirements.txt          # the same versions Fortress pins for packages both share (httpx, pydantic)
+openrouter==1.3.252          # tools/openrouter_ask.py and the AI review/attack tools only; Fortress does not need it

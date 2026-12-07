@@ -622,7 +622,7 @@ accepting `//` and `..`), it found the bypass within seconds.
 [OpenRouter](https://openrouter.ai) and prints the answer. Fortress itself does not use it.
 
 ```bash
-pip install -r requirements-ai.txt
+pip install --require-hashes -r requirements-ai.lock   # hash-checked, like the Docker image
 export OPENROUTER_API_KEY=your-key      # create one at https://openrouter.ai/keys; never commit it
 python tools/openrouter_ask.py "Say hello in one sentence."
 python tools/openrouter_ask.py --model ~deepseek/deepseek-flash-latest \
