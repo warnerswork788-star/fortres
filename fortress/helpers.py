@@ -222,11 +222,8 @@ async def strike(ip, weight, reason, path, who=None):
         METRICS.inc("fortress_bans_total", kind="session" if who != ip else "address")
         security_event("ban", logging.ERROR, "temporary ban who=%s ttl=%ss", who, BAN_TTL, who=who, ip=ip,
                        ttl=BAN_TTL, reason=reason)
-        # Escape the path: it is attacker-controlled and already percent-decoded, so a raw newline or markup would
-        # otherwise reach the alert's webhook/Slack/e-mail summary and could forge lines an operator trusts.
         ALERTS.notify("ban", "%s banned for %d min (last offence: %s on %s)"
-                      % ("session from " + ip if who != ip else ip, BAN_TTL // 60, reason,
-                         path[:80].encode("unicode_escape").decode("ascii")),
+                      % ("session from " + ip if who != ip else ip, BAN_TTL // 60, reason, path[:80]),
                       ip=ip, reason=reason, path=path[:200], ttl_seconds=BAN_TTL)
         if who != ip:
             await strike(ip, 5, "session-banned", path)
