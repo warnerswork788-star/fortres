@@ -288,6 +288,28 @@ def test_cloudflare_worker_address_can_be_banned():
     assert asyncio.run(F.store.get("ban:" + who))
 
 
+def test_trusted_ipv6_proxy_prefix_is_not_banned(monkeypatch):
+    """An offence attributed to a trusted IPv6 proxy's own address (which client_ip collapses to a /64) must not
+    ban it: _trusted has to recognise the CIDR form, or one offence locks out every visitor behind that proxy."""
+    import ipaddress
+    from fortress import helpers as FH
+    monkeypatch.setattr(FH, "TRUSTED", [ipaddress.ip_network("2001:db8::/48")])
+    who = FH.normalize_ip("2001:db8:0:1::5")              # -> "2001:db8:0:1::/64", inside the trusted /48
+    assert "/" in who and FH._trusted(who)                # regression: ip_address() can't parse this; _in can
+    asyncio.run(FH.strike(who, 100, "test", "/"))
+    assert not asyncio.run(FH.store.get("ban:" + who))
+
+
+def test_trusted_ipv4_mapped_proxy_is_recognised(monkeypatch):
+    """An IPv4 proxy seen as its IPv4-mapped IPv6 form (process bound to ::) must still count as trusted, or XFF
+    is ignored and offences are wrongly pinned to the proxy. _trusted has to unwrap ::ffff: like normalize_ip."""
+    import ipaddress
+    from fortress import helpers as FH
+    monkeypatch.setattr(FH, "TRUSTED", [ipaddress.ip_network("10.0.0.1/32")])
+    assert FH._trusted("::ffff:10.0.0.1")                 # regression: bare _trusted did not unwrap the mapping
+    assert not FH._trusted("::ffff:10.0.0.2")
+
+
 # ---------------------------------------------------------------- gateway mode settings
 @pytest.mark.parametrize("extra,ok", [
     ({"UPSTREAM_URL": "http://app:3000"}, True),
@@ -1190,6 +1212,8 @@ def test_login_protection_end_to_end():
     (b"username=bob", "multipart/form-data; boundary=x", None),       # no real multipart part: names nothing
     (b'--x\r\nContent-Disposition: form-data; name="username"\r\n\r\nBob\r\n--x--\r\n',
      "multipart/form-data; boundary=x", "bob"),                       # a real multipart sign-in is now read
+    (b'--x\r\nContent-Disposition: form-data; name=username\r\n\r\nBob\r\n--x--\r\n',
+     "multipart/form-data; boundary=x", "bob"),   # unquoted token name, as a lenient backend reads it: not skipped
 ])
 def test_login_account_name(body, ctype, name):
     from fortress import login as L

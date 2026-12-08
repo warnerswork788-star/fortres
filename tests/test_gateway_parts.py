@@ -304,6 +304,15 @@ def test_ws_ban_ends_the_connection(monkeypatch, banned):
     assert got["msgs"] == ["a"] and closed == [1000]
 
 
+def test_ws_ban_closes_a_silent_client_via_the_watchdog(monkeypatch):
+    # A client that never sends but keeps reading server pushes must still be cut off once it earns a ban:
+    # client_to_app checks the ban only on an inbound frame, so the once-a-second watchdog has to enforce it.
+    ip = "203.0.113.77"
+    monkeypatch.setitem(F.BAN_CACHE, ip, F.time.time() + 30)
+    got, _, closed = run_ws(monkeypatch, [None] * 12, ip=ip)         # silent for ~2.4s; watchdog fires at ~1s
+    assert got["msgs"] == [] and closed == [1008]
+
+
 def test_ws_idle_and_session_end(monkeypatch):
     monkeypatch.setattr(G, "WS_IDLE_TIMEOUT", 0)
     _, _, closed = run_ws(monkeypatch, [None] * 10)

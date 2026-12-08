@@ -434,6 +434,12 @@ async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
         while True:
             await asyncio.sleep(1)
             now = time.time()
+            # A ban earned after the socket opened must close it even if the client stays silent and only reads
+            # server pushes: client_to_app checks the ban only on an inbound frame, and app_to_client keeps the
+            # idle timer alive, so otherwise a banned client keeps receiving until the session deadline.
+            if BAN_CACHE.get(who, 0) > now or BAN_CACHE.get(ip, 0) > now:
+                reason[0] = 1008
+                return
             if now - last[0] > WS_IDLE_TIMEOUT or now >= deadline:
                 reason[0] = 1000 if now >= deadline else 1001
                 return

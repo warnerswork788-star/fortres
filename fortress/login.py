@@ -65,7 +65,10 @@ def _multipart_pairs(body, content_type):
         dispo = next((ln for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-disposition:")), b"")
         if b"filename=" in dispo:               # a file part, never a login field
             continue
-        name = re.search(rb'name="([^"]*)"', dispo)
+        # A lenient backend (Go's mime.ParseMediaType, many others) reads an unquoted token name too, so match
+        # it as well: skipping it here would let a multipart body name an account the app acts on while Fortress
+        # saw none, bypassing the per-account lock (account_name -> None -> allowed() True, judge() uncounted).
+        name = re.search(rb'name="([^"]*)"', dispo) or re.search(rb'name=([^\s";]+)', dispo)
         if not name:
             continue
         try:
