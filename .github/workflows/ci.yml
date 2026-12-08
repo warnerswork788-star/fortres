@@ -196,6 +196,9 @@ jobs:
             | docker build -t echo:ci -f - attacks
       - name: Cluster with ${{ matrix.controller }}
         run: |
+          # Retry a network fetch a few times so one transient blip (a 403/5xx from a chart CDN, a reset) can't
+          # fail the whole job; each download is still checksum-verified below, so a retry can't admit bad bytes.
+          dl() { local i; for i in 1 2 3 4 5; do "$@" && return 0; echo "::warning::fetch failed (attempt $i), retrying: $*"; sleep $((i*5)); done; "$@"; }
           cat > kind.yaml <<'YAML'
           kind: Cluster
           apiVersion: kind.x-k8s.io/v1alpha4
@@ -226,7 +229,7 @@ jobs:
           kind load docker-image fortres:ci echo:ci
           if [ "$CONTROLLER" = istio ]; then
             for c in base istiod gateway; do
-              curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
+              dl curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
             done
             printf '%s  %s\n' "$ISTIO_BASE_SHA256" base-$ISTIO.tgz "$ISTIO_ISTIOD_SHA256" istiod-$ISTIO.tgz \
               "$ISTIO_GATEWAY_SHA256" gateway-$ISTIO.tgz | sha256sum -c
@@ -239,21 +242,21 @@ jobs:
             kubectl create namespace istio-ingress
             helm install istio-ingress gateway-$ISTIO.tgz -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
           elif [ "$CONTROLLER" = envoy-gateway ]; then
-            helm pull oci://docker.io/envoyproxy/gateway-helm --version $ENVOY_GATEWAY
+            dl helm pull oci://docker.io/envoyproxy/gateway-helm --version $ENVOY_GATEWAY
             echo "$ENVOY_GATEWAY_SHA256  gateway-helm-$ENVOY_GATEWAY.tgz" | sha256sum -c
             helm install eg gateway-helm-$ENVOY_GATEWAY.tgz -n envoy-gateway-system --create-namespace --wait --timeout 300s
           elif [ "$CONTROLLER" != ingress-nginx ]; then
             T=https://raw.githubusercontent.com/traefik/traefik/$TRAEFIK/docs/content/reference/dynamic-configuration
-            curl -fsSLo crd.yaml $T/kubernetes-crd-definition-v1.yml
-            curl -fsSLo rbac.yaml $T/kubernetes-crd-rbac.yml
-            curl -fsSLo gwrbac.yaml $T/kubernetes-gateway-rbac.yml
+            dl curl -fsSLo crd.yaml $T/kubernetes-crd-definition-v1.yml
+            dl curl -fsSLo rbac.yaml $T/kubernetes-crd-rbac.yml
+            dl curl -fsSLo gwrbac.yaml $T/kubernetes-gateway-rbac.yml
             echo "$TRAEFIK_CRD_SHA256  crd.yaml" | sha256sum -c
             echo "$TRAEFIK_RBAC_SHA256  rbac.yaml" | sha256sum -c
             echo "$TRAEFIK_GATEWAY_RBAC_SHA256  gwrbac.yaml" | sha256sum -c
             mkdir gwcrd
             G=https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/$GATEWAY_API/config/crd/standard
             for f in gatewayclasses gateways httproutes referencegrants grpcroutes backendtlspolicies; do
-              curl -fsSLo gwcrd/$f.yaml $G/gateway.networking.k8s.io_$f.yaml
+              dl curl -fsSLo gwcrd/$f.yaml $G/gateway.networking.k8s.io_$f.yaml
             done
             (cd gwcrd && sha256sum -c) <<'SUMS'
           2f61e8c8c2289843a61d7b1bba31f8a5a46dbf20a1c54359209d638d3bd899c9  gatewayclasses.yaml
@@ -274,7 +277,7 @@ jobs:
             kubectl apply -f attacks/kind_traefik.yaml
             kubectl -n traefik wait --for=condition=ready pod -l app=traefik --timeout=180s
           else
-            curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
+            dl curl -fsSLo ingress.yaml https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX/deploy/static/provider/kind/deploy.yaml
             echo "$INGRESS_NGINX_SHA256  ingress.yaml" | sha256sum -c
             kubectl apply -f ingress.yaml
             kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
