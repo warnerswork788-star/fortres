@@ -173,6 +173,7 @@ jobs:
       ISTIO_BASE_SHA256: 126d1089721879cf1e374ec6064c30afd625a44b7ab9a6bced6819a91cb61763
       ISTIO_ISTIOD_SHA256: f69f9a534f5ceee98fefda0442e73ea349099a5868433c993717bd612f680709
       ISTIO_GATEWAY_SHA256: a24a4bafa1cc59ad93fe6650afa36deffa534eda06b1331da861d757637be2b3
+      ISTIO_BUNDLE_SHA256: 4d0ca08331086dc55a1bd3206b1103cd8202a64254f499c9242576b09241e517   # fallback source if the chart bucket is down
       ENVOY_GATEWAY: v1.10.0            # its Helm chart (with the Gateway API CRDs), checked by sha256
       ENVOY_GATEWAY_SHA256: 0f72c9050c33dbaab39b865e8cb5ed77f263720b22368eda4ce687077649e659
       CONTROLLER: ${{ matrix.controller }}
@@ -228,19 +229,35 @@ jobs:
           fi
           kind load docker-image fortres:ci echo:ci
           if [ "$CONTROLLER" = istio ]; then
-            for c in base istiod gateway; do
-              dl curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
-            done
-            printf '%s  %s\n' "$ISTIO_BASE_SHA256" base-$ISTIO.tgz "$ISTIO_ISTIOD_SHA256" istiod-$ISTIO.tgz \
-              "$ISTIO_GATEWAY_SHA256" gateway-$ISTIO.tgz | sha256sum -c
+            # Primary: the three charts from Istio's release bucket, checked against their pinned digests.
+            base_chart=base-$ISTIO.tgz; istiod_chart=istiod-$ISTIO.tgz; gateway_chart=gateway-$ISTIO.tgz
+            if ( set -e
+                 for c in base istiod gateway; do
+                   dl curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
+                 done
+                 printf '%s  %s\n' "$ISTIO_BASE_SHA256" base-$ISTIO.tgz "$ISTIO_ISTIOD_SHA256" istiod-$ISTIO.tgz \
+                   "$ISTIO_GATEWAY_SHA256" gateway-$ISTIO.tgz | sha256sum -c ); then
+              echo "istio charts: release bucket"
+            else
+              # Fallback (different host) for when the release bucket is unavailable: the same charts ship inside
+              # the istioctl release bundle on GitHub. The bundle is pinned by digest; the chart directories it
+              # contains are the sources the published .tgz charts are built from, for the same ISTIO version.
+              echo "::warning::istio chart bucket unavailable; using the GitHub release bundle instead"
+              dl curl -fsSL -o istio-bundle.tgz https://github.com/istio/istio/releases/download/$ISTIO/istio-$ISTIO-linux-amd64.tar.gz
+              echo "$ISTIO_BUNDLE_SHA256  istio-bundle.tgz" | sha256sum -c
+              tar xzf istio-bundle.tgz
+              base_chart=istio-$ISTIO/manifests/charts/base
+              istiod_chart=istio-$ISTIO/manifests/charts/istio-control/istio-discovery
+              gateway_chart=istio-$ISTIO/manifests/charts/gateways/istio-ingress
+            fi
             # attacks/kind_istio.yaml: istiod values, gateway values, the Gateway (three YAML documents)
             awk 'BEGIN{n=0} /^---$/{n++; next} {print > ("istio-part" n ".yaml")}' attacks/kind_istio.yaml
             mv istio-part0.yaml istiod-values.yaml && mv istio-part1.yaml gateway-values.yaml
             mv istio-part2.yaml istio-gateway.yaml
-            helm install istio-base base-$ISTIO.tgz -n istio-system --create-namespace --wait
-            helm install istiod istiod-$ISTIO.tgz -n istio-system -f istiod-values.yaml --wait --timeout 300s
+            helm install istio-base "$base_chart" -n istio-system --create-namespace --wait
+            helm install istiod "$istiod_chart" -n istio-system -f istiod-values.yaml --wait --timeout 300s
             kubectl create namespace istio-ingress
-            helm install istio-ingress gateway-$ISTIO.tgz -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
+            helm install istio-ingress "$gateway_chart" -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
           elif [ "$CONTROLLER" = envoy-gateway ]; then
             dl helm pull oci://docker.io/envoyproxy/gateway-helm --version $ENVOY_GATEWAY
             echo "$ENVOY_GATEWAY_SHA256  gateway-helm-$ENVOY_GATEWAY.tgz" | sha256sum -c
