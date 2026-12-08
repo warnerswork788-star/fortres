@@ -209,13 +209,17 @@ jobs:
           # Istio's gateway is a NodePort Service; the other controllers bind the node's ports directly.
           if [ "$CONTROLLER" = istio ] || [ "$CONTROLLER" = envoy-gateway ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
           else sed -i 's/HTTP_PORT/80/; s/HTTPS_PORT/443/' kind.yaml; fi
-          # kind needs the runner's ports 80 and 443. If something already holds one, name it in the log, then
-          # retry once after a pause (a runner has failed here with "address already in use").
+          # kind needs the runner's ports 80 and 443. If something already holds one, name it in the log and free
+          # it, then retry once after a pause (a runner has failed here with "address already in use"). The only
+          # thing that binds the host ports in CI is a Docker container, so a stray one (e.g. a half-torn-down
+          # cluster) is removed; plain `kind delete cluster` frees the ports only when kind's own node holds them.
           busy() { sudo ss -Hltnp '( sport = :80 or sport = :443 )'; }
-          if [ -n "$(busy)" ]; then echo "::warning::ports 80/443 already in use:"; busy; fi
+          free_ports() { local c; c=$(docker ps -q --filter publish=80 --filter publish=443); [ -n "$c" ] && docker rm -f $c || true; }
+          if [ -n "$(busy)" ]; then echo "::warning::ports 80/443 already in use:"; busy; free_ports; sleep 5; fi
           if ! kind create cluster --config kind.yaml --wait 120s; then
             echo "kind failed; listening on 80/443:"; busy; docker ps -a
             kind delete cluster || true
+            free_ports
             sleep 20
             kind create cluster --config kind.yaml --wait 120s
           fi
