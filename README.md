@@ -542,7 +542,7 @@ The full list is in the docstring at the top of `fortress_app.py`.
   example with Watchtower or your platform's image updates) to get these patches automatically; pin a digest, as
   `docker-compose.release.yml` does, if you prefer to update by hand. Check either kind of image with:
   ```bash
-  cosign verify ghcr.io/warnerswork788-star/fortres:v23 \
+  cosign verify ghcr.io/warnerswork788-star/fortres:v24 \
     --certificate-identity-regexp '^https://github.com/warnerswork788-star/fortres/.github/workflows/(release|rebuild).yml@refs/(tags/v|heads/main)' \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com
   ```

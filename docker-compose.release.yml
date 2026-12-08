@@ -10,7 +10,7 @@
 # and it should also refuse requests without the X-Fortress-Auth header (README: "Shared secret").
 services:
   fortress:
-    image: ghcr.io/warnerswork788-star/fortres@sha256:7da58fdcef63e9c0bf01f61d747469d9f849c7421db2b0fc4b502a18d54dbe69   # v23
+    image: ghcr.io/warnerswork788-star/fortres@sha256:32ac4fe736fef976f7ca2bafc51ab1dd05fff304e8e034b8ce6332058e515a05   # v24
     ports:
       # Only this machine (your HTTPS proxy running here) can reach Fortress. Docker's published ports get past
       # host firewalls such as ufw, so "8000:8000" would put plain HTTP on the internet.
