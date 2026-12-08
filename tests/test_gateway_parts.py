@@ -37,6 +37,16 @@ def test_spoofable_and_own_headers_never_reach_your_app():
     assert h["x-fortress-crawler"] == "none"
 
 
+def test_underscore_header_aliases_are_dropped():
+    # Backends that fold "_" to "-" (CGI/WSGI, PHP-FPM) would otherwise see the client's spoofed alias collide
+    # with the real header the gate sets.
+    s = scope([(b"x_fortress_verified", b"key:admin"), (b"x_forwarded_for", b"10.0.0.1"),
+               (b"x_real_ip", b"10.0.0.1"), (b"weird_name", b"1")])
+    _, h = fwd(s)
+    assert h["x-fortress-verified"] == "0" and h["x-forwarded-for"] == "203.0.113.7"
+    assert all("_" not in k for k in h), h
+
+
 def test_gate_cookie_removed_other_cookies_kept():
     _, h = fwd(scope([(b"cookie", b"zt_clearance=secret; app=1")]))
     assert h["cookie"] == "app=1"

@@ -79,17 +79,29 @@ class ACL:
         cls.nets = out
 
     @classmethod
+    async def _refresh_once(cls):
+        try:
+            await cls.refresh()
+        except StoreDown:
+            pass            # a store outage keeps the last good lists
+        finally:
+            cls.loaded, cls.loading = time.time(), None
+
+    @classmethod
     async def match(cls, ip):
         """'block', 'allow' or None. Blocks win over allows."""
         now = time.time()
         if now - cls.loaded > ACL_REFRESH and cls.loading is None:
-            cls.loading = asyncio.ensure_future(cls.refresh())
+            cls.loading = asyncio.ensure_future(cls._refresh_once())
+            # Shield the shared refresh: if this request is cancelled (client disconnect) the refresh must keep
+            # running for everyone, and it (not this caller) resets `loaded`/`loading` when it finishes -- so a
+            # cancelled caller can't leave the lists marked fresh without a reload, which would let an attacker
+            # hold off a just-added block entry by disconnecting every ACL_REFRESH seconds. Concurrent callers
+            # (loading already set) don't wait; they use the current lists until the refresh lands.
             try:
-                await cls.loading
+                await asyncio.shield(cls.loading)
             except StoreDown:
                 pass
-            finally:
-                cls.loaded, cls.loading = now, None
         a = as_network(ip)
         if a is None:
             return None

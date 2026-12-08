@@ -245,6 +245,31 @@ def test_logged_out_session_is_anonymous(clock):
     assert "sid" not in ctx
 
 
+def test_revoked_cookie_cannot_skip_a_network_ban(clock):
+    # A logged-out (revoked) cookie is downgraded to anonymous; it must then face the anonymous checks, including
+    # the ban on its network -- not slip past because the session ops were fetched before the downgrade.
+    net = new_net()
+    ip = net + ".7"
+    h, _, who = session(ip)
+    asyncio.run(F.store.set("rev:" + who[2:], 600))
+    asyncio.run(F.store.set("ban:net:%s.0/24" % net, 600))
+    assert gate(ip, "/account", upstream=True, h=h)[0] == 403        # refused by the network ban
+    # a fresh (non-revoked) session from the same banned network still works: the ban is for anonymous visitors
+    ip2 = net + ".8"
+    h2, _, _ = session(ip2)
+    assert gate(ip2, "/account", upstream=True, h=h2) is None
+
+
+def test_revoked_cookie_gets_the_anonymous_rate_limit(clock, monkeypatch):
+    patch(monkeypatch, "RATE_LIMIT_MAX", 5)
+    ip = new_ip()
+    h, _, who = session(ip)
+    asyncio.run(F.store.set("rev:" + who[2:], 600))
+    b = int(clock[0] // F.RATE_LIMIT_WINDOW)
+    setv("rl:%s:%d" % (ip, b), F.RATE_LIMIT_MAX)                      # anonymous bucket already at the limit
+    assert gate(ip, "/account", upstream=True, h=h) == (429, "Too many requests.")
+
+
 # ---------------------------------------------------------------- traps and patterns
 @pytest.mark.parametrize("path", ["/backup.sql", "/BACKUP.SQL", "/x/../backup.sql", "/.env", "/.env.local",
                                   "/.git/config", "/%2egit/config"])
@@ -573,6 +598,14 @@ def test_json_integers_bounded():
     assert FH._json_int("9" * 20) == int("9" * 20)
     with pytest.raises(FH.BadJSON):
         FH._json_int("9" * 21)
+
+
+def test_json_rejects_non_finite_floats():
+    # parse_constant catches the literal NaN/Infinity tokens; an overflowing exponent must be refused too.
+    assert FH._json_float("1.5") == 1.5
+    for lit in ("1e999", "-1e999", "1e400"):
+        with pytest.raises(FH.BadJSON):
+            FH._json_float(lit)
 
 
 def test_session_expiry_edge_and_csrf_length(monkeypatch):

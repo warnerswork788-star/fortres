@@ -5,6 +5,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import posixpath
 import secrets
 import time
@@ -295,9 +296,18 @@ def _json_int(s):
 def _json_const(s):
     raise BadJSON("NaN/Infinity not allowed")
 
+def _json_float(s):
+    # parse_constant only catches the literal tokens NaN/Infinity; an overflowing exponent (1e999) parses to inf
+    # through the default float(), which the "no NaN/Infinity" guarantee is meant to forbid.
+    f = float(s)
+    if not math.isfinite(f):
+        raise BadJSON("non-finite number not allowed")
+    return f
+
 async def read_json(request):
-    """Strict JSON body: must be an object; bounded integers; no NaN/Infinity."""
-    data = json.loads(await request.body(), parse_int=_json_int, parse_constant=_json_const)
+    """Strict JSON body: must be an object; bounded integers; no NaN/Infinity (literal or via overflow)."""
+    data = json.loads(await request.body(), parse_int=_json_int, parse_constant=_json_const,
+                      parse_float=_json_float)
     if not isinstance(data, dict):
         raise BadJSON("object expected")
     return data

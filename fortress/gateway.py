@@ -224,7 +224,10 @@ def forward_headers(scope, ctx, drop=()):
         name = k.decode("latin1").lower()
         if name == "host":
             host = v.decode("latin1")
-        if name in _STRIP_REQ or name in named_hop or name.startswith("x-fortress-") or name in drop:
+        # Drop header names with "_": many backends (CGI/WSGI, PHP-FPM) fold "_" to "-", so a client's
+        # "X_Fortress_Verified" or "X_Forwarded_For" would otherwise collide with the real header the gate sets.
+        # nginx drops these by default for the same reason.
+        if "_" in name or name in _STRIP_REQ or name in named_hop or name.startswith("x-fortress-") or name in drop:
             continue
         if name == "cookie":
             v = _strip_own_cookie(v.decode("latin1")).encode("latin1")
@@ -279,7 +282,13 @@ async def proxy(scope, receive, send, reject, ctx):
                 raw += chunk
                 if len(raw) > LOGIN_MAX_BODY:
                     return await reject(413, "Payload too large.")
-        name = _login.account_name(raw, next((v.decode("latin1") for k, v in hin if k == b"content-type"), ""))
+        try:
+            name = _login.account_name(raw, next((v.decode("latin1") for k, v in hin if k == b"content-type"), ""))
+        except _login.MalformedLogin:
+            # A sign-in POST we cannot pin to one account: refuse it rather than forward it uncounted (that would
+            # let a malformed or parameter-polluted body slip past the per-account lock).
+            await _login.note_malformed(client_ip(scope), ctx.get("sid"), scope["path"])
+            return await reject(400, "Bad request.")
         acct = _login.account_key(name) if name else None
         try:
             ok = await _login.allowed(acct, client_ip(scope), ctx.get("sid"))

@@ -20,7 +20,7 @@ from .config import (LOGIN_ACCOUNT_MAX, LOGIN_FAIL_STATUS, LOGIN_FIELDS, LOGIN_P
                      LOGIN_VISITOR_MAX, LOGIN_WINDOW, SECRET, STRIKE_LIMIT, log)
 from .helpers import canon, safe_strike, sliding_incr
 from .observability import METRICS, security_event
-from .stores import store
+from .stores import StoreDown, store
 
 _PATHS = frozenset(canon(p) for p in LOGIN_PATHS)
 KNOWN_TTL = 30 * 86400          # a place that signed in to an account stays known for 30 days
@@ -31,26 +31,83 @@ def is_login(path, method):
     return bool(_PATHS) and method not in ("GET", "HEAD", "OPTIONS") and canon(path) in _PATHS
 
 
+class _Pairs(list):
+    """A JSON object's key/value pairs, kept as a list so duplicate keys stay visible (a plain list is a JSON
+    array instead, which names no login field)."""
+
+
+class MalformedLogin(ValueError):
+    """A sign-in POST that Fortress cannot reduce to exactly one account: a body it cannot parse (bad encoding,
+    too many fields, too deeply nested, a multipart body it cannot read), or one that names more than one account
+    (a duplicated or conflicting login field). The gate rejects it instead of forwarding, so a malformed or
+    parameter-polluted request cannot slip past the per-account lock the way a quietly-ignored one would."""
+
+
+def _multipart_pairs(body, content_type):
+    """(name, value) for the simple text fields of a multipart/form-data body. Minimal and strict: anything it
+    cannot read cleanly raises MalformedLogin (fail closed on a sign-in path)."""
+    import re
+    m = re.search(r'boundary="?([^";]+)"?', content_type or "")
+    if not m:
+        raise MalformedLogin("multipart without a boundary")
+    sep = b"--" + m.group(1).encode("latin1")
+    chunks = body.split(sep)
+    if len(chunks) > 102:                      # 100 fields + preamble + closing: as for urlencoded
+        raise MalformedLogin("multipart with too many parts")
+    pairs = []
+    for chunk in chunks:
+        chunk = chunk.strip(b"\r\n")
+        if not chunk or chunk == b"--":
+            continue
+        head, sawsep, value = chunk.partition(b"\r\n\r\n")
+        if not sawsep:
+            continue
+        dispo = next((ln for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-disposition:")), b"")
+        if b"filename=" in dispo:               # a file part, never a login field
+            continue
+        name = re.search(rb'name="([^"]*)"', dispo)
+        if not name:
+            continue
+        try:
+            pairs.append((name.group(1).decode("utf-8"), value.decode("utf-8")))
+        except UnicodeDecodeError:
+            raise MalformedLogin("multipart field is not UTF-8") from None
+    return pairs
+
+
 def account_name(body, content_type):
-    """The account a sign-in request is for, from a form or JSON body; None if it names none."""
+    """The account a sign-in request is for, from a form, JSON or multipart body. None when the body names no
+    login field (an unrecognised content type included). Raises MalformedLogin when the body is declared as a
+    known login format but cannot be parsed, or names more than one distinct account (parameter pollution)."""
     ctype = (content_type or "").split(";")[0].strip().lower()
     try:
         if ctype == "application/x-www-form-urlencoded":
             form = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=100)
-            values = {k: v[0] for k, v in form.items() if v}
+            pairs = [(k, v) for k, vs in form.items() for v in vs]
+        elif ctype == "multipart/form-data":
+            pairs = _multipart_pairs(body, content_type)
         elif ctype == "application/json" or ctype.endswith("+json"):
-            data = json.loads(body.decode("utf-8"))
-            values = data if isinstance(data, dict) else {}
+            # _Pairs keeps every top-level key, so a duplicated one (which json would otherwise collapse to its
+            # last value) is still visible as parameter pollution. Only objects become _Pairs, so a top-level
+            # JSON array stays a plain list and names no field.
+            data = json.loads(body.decode("utf-8"), object_pairs_hook=_Pairs)
+            pairs = [(k, v) for k, v in data if isinstance(v, str)] if isinstance(data, _Pairs) else []
         else:
             return None
-    except (UnicodeDecodeError, ValueError):
-        return None
-    for field in LOGIN_FIELDS:
-        v = values.get(field)
-        if isinstance(v, str) and v.strip():
-            # One account however it is typed: Unicode compatibility forms, case and surrounding spaces.
-            return unicodedata.normalize("NFKC", v).strip().casefold()[:256]
-    return None
+    except MalformedLogin:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise MalformedLogin("unparseable sign-in body") from None
+    # Every distinct account the body could be read as (across all login fields, counting duplicates).
+    seen = {field: None for field in LOGIN_FIELDS}
+    candidates = set()
+    for k, v in pairs:
+        if k in seen and isinstance(v, str) and v.strip():
+            acct = unicodedata.normalize("NFKC", v).strip().casefold()[:256]
+            candidates.add(acct)
+    if len(candidates) > 1:                    # duplicate or conflicting login fields: the app might pick another
+        raise MalformedLogin("more than one account named")
+    return candidates.pop() if candidates else None
 
 
 def account_key(name):
@@ -90,6 +147,19 @@ async def judge(acct, ip, sid, status, path):
         if acct is not None:
             for k in ["lk:%s:ip:%s" % (acct, ip)] + (["lk:%s:s:%s" % (acct, sid)] if sid else []):
                 await store.set(k, KNOWN_TTL)
+
+
+async def note_malformed(ip, sid, path):
+    """A sign-in request the gate refused as malformed/ambiguous still counts as a failed attempt for the visitor,
+    so refusing it is not a free way to probe. Keyed like judge()'s visitor count (per session if there is one,
+    else per address), to avoid punishing a shared address."""
+    who = "s:" + sid if sid else ip
+    METRICS.inc("fortress_login_total", result="malformed")
+    try:
+        if await sliding_incr("lv:" + who, LOGIN_WINDOW) > LOGIN_VISITOR_MAX:
+            await safe_strike(ip, STRIKE_LIMIT, "login-malformed", path, "s:" + sid if sid else None)
+    except StoreDown:
+        log.error("malformed sign-in not counted: security store unavailable")
 
 
 def check_config():

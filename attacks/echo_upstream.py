@@ -117,9 +117,12 @@ _ports_given = set()
 def free_port():
     """A port below the range the system takes outgoing connections' ports from (32768 and up on Linux). A port
     from that range could be taken by one of the attacks' own connections before the server binds it (seen in CI:
-    "bind: address already in use"). Each port is handed out once."""
+    "bind: address already in use"). Each port is handed out once.
+    Kept in 20000-29999 so no port's digits start with a proxy-config sentinel port (3000, 8000, 8080): those are
+    substituted one after another into the example configs (e.g. ':8000' then ':3000'), and a port like 30003
+    would turn '127.0.0.1:30003' into a mangled '...:263983' when the ':3000' pass ran over it."""
     for _ in range(1000):
-        p = random.randrange(20000, 32000)
+        p = random.randrange(20000, 30000)
         if p in _ports_given:
             continue
         s = socket.socket()
@@ -131,7 +134,7 @@ def free_port():
             s.close()
         _ports_given.add(p)
         return p
-    raise RuntimeError("no free port between 20000 and 32000")
+    raise RuntimeError("no free port between 20000 and 29999")
 
 
 def start(port=0, uds=None, wrap=None):
