@@ -1,6 +1,7 @@
 """Fortress: crawlers. Part of the fortress package; see fortress_app.py for the documentation."""
 from __future__ import annotations
 import asyncio
+import concurrent.futures
 import ipaddress
 import socket
 import time
@@ -18,6 +19,11 @@ CRAWLERS = {
 _crawl_cache = {}                 # (address, claimed crawler) -> (expiry, crawler name or "")
 _crawl_budget = [0, 0]            # [minute, lookups]
 _crawl_sem = None
+# A dedicated pool for reverse/forward DNS. asyncio.wait_for cannot cancel a lookup already running in a thread,
+# so an attacker delegating slow reverse DNS for a rented block could otherwise fill the shared default executor
+# and stall every other run_in_executor / getaddrinfo (upstream connects, store I/O). Isolated here, a flood of
+# stuck lookups only slows crawler verification, which fails safe (the visitor just gets the normal check).
+_dns_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fortress-dns")
 
 def crawler_claim(ua):
     u = ua.lower()
@@ -58,9 +64,9 @@ async def verified_crawler(addr, ua):
     loop = asyncio.get_running_loop()
     try:
         async with _crawl_sem:
-            host = (await asyncio.wait_for(loop.run_in_executor(None, _resolve_ptr, addr), 2)).lower().rstrip(".")
+            host = (await asyncio.wait_for(loop.run_in_executor(_dns_pool, _resolve_ptr, addr), 2)).lower().rstrip(".")
             if host.endswith(CRAWLERS[name]):
-                back = await asyncio.wait_for(loop.run_in_executor(None, _resolve_fwd, host), 2)
+                back = await asyncio.wait_for(loop.run_in_executor(_dns_pool, _resolve_fwd, host), 2)
                 if any(ipaddress.ip_address(x.split("%")[0]) == a for x in back):
                     result = name
     except (OSError, ValueError, asyncio.TimeoutError):

@@ -1186,13 +1186,27 @@ def test_login_protection_end_to_end():
     (b'{"login": "\\uff22ob"}', "application/json", "bob"),
     (b'{"username": 5}', "application/json", None),
     (b'["username"]', "application/json", None),
-    (b"\xff\xfe", "application/x-www-form-urlencoded", None),
-    (b"username=bob", "multipart/form-data; boundary=x", None),
     (b"password=only", "application/x-www-form-urlencoded", None),
+    (b"username=bob", "multipart/form-data; boundary=x", None),       # no real multipart part: names nothing
+    (b'--x\r\nContent-Disposition: form-data; name="username"\r\n\r\nBob\r\n--x--\r\n',
+     "multipart/form-data; boundary=x", "bob"),                       # a real multipart sign-in is now read
 ])
 def test_login_account_name(body, ctype, name):
     from fortress import login as L
     assert L.account_name(body, ctype) == name
+
+
+@pytest.mark.parametrize("body,ctype", [
+    (b"\xff\xfe", "application/x-www-form-urlencoded"),                   # not UTF-8
+    (b'{"username":' + b"[" * 60000, "application/json"),                 # too deeply nested (RecursionError)
+    (b"username=a&username=b", "application/x-www-form-urlencoded"),      # duplicate field: which account?
+    (b'{"username":"a","username":"b"}', "application/json"),             # duplicate JSON key
+    (b"username=a&email=b", "application/x-www-form-urlencoded"),         # two different login fields
+])
+def test_login_account_name_malformed_fails_closed(body, ctype):
+    from fortress import login as L
+    with pytest.raises(L.MalformedLogin):
+        L.account_name(body, ctype)
 
 
 def test_login_account_key_is_keyed_hash():

@@ -65,6 +65,30 @@ def test_one_refresh_at_a_time(monkeypatch):
     assert calls == [1] and A.ACL.loading is None
 
 
+def test_refresh_survives_a_cancelled_caller(monkeypatch):
+    done = []
+
+    async def refresh():
+        await asyncio.sleep(0.05)                 # in progress when the caller is cancelled
+        A.ACL.nets = {"block": [ipaddress.ip_network("203.0.113.0/24")], "allow": []}
+        done.append(1)
+    monkeypatch.setattr(A.ACL, "refresh", refresh)
+    monkeypatch.setattr(A.ACL, "loaded", 0.0)
+    monkeypatch.setattr(A.ACL, "loading", None)
+
+    async def run():
+        t = asyncio.ensure_future(A.ACL.match("198.51.100.1"))
+        await asyncio.sleep(0.01)                 # let the refresh start
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0.1)                  # the shielded refresh should finish on its own
+    asyncio.run(run())
+    assert done == [1] and A.ACL.loading is None and A.ACL.loaded > 0     # it completed and reset itself
+
+
 # ---------------------------------------------------------------- downloaded block lists
 @pytest.mark.parametrize("net,unsafe", [("4.0.0.0/8", False), ("4.0.0.0/7", True), ("2a00::/16", False),
                                         ("2a00::/15", True), ("10.1.2.3/32", True), ("45.155.205.0/24", False)])
@@ -209,7 +233,8 @@ def test_account_name_edges(monkeypatch):
     monkeypatch.setattr(L, "LOGIN_FIELDS", ("username",))
     form = "&".join("f%d=1" % i for i in range(99)) + "&username=Bob"
     assert L.account_name(form.encode(), "application/x-www-form-urlencoded") == "bob"          # 100 fields
-    assert L.account_name((form + "&x=1").encode(), "application/x-www-form-urlencoded") is None   # 101
+    with pytest.raises(L.MalformedLogin):                                                       # 101: refused
+        L.account_name((form + "&x=1").encode(), "application/x-www-form-urlencoded")
     long = "a" * 300
     assert L.account_name(('{"username": "%s"}' % long).encode(), "application/json") == "a" * 256
 

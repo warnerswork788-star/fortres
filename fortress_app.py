@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v24 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v25 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,27 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v25: fixes from a stronger AI review (Claude Opus). It reported 17 issues; 7 were real (each checked against the
+     code, then fixed with a test), the other 10 were false alarms or deliberate, documented trade-offs.
+  1. Fixed: a logged-out (revoked) session cookie was downgraded to anonymous only after the gate had already
+     read the store for a session, so it skipped the per-network ban and rate limit and got the 10x per-session
+     per-IP bucket. A revoked cookie from a banned network could therefore still get through. The gate now
+     re-reads the anonymous counters when it finds a cookie revoked.
+  2. Fixed: sign-in bodies the gate could not reduce to exactly one account were forwarded uncounted, so the
+     per-account lock could be skipped with a multipart body (now parsed), an unparseable one (too many fields,
+     too deeply nested, not UTF-8 -- now refused, not a 500), or a duplicated/conflicting login field (parameter
+     pollution -- now refused). Well-formed single-account sign-ins are unchanged.
+  3. Fixed: a client header whose name used underscores (X_Fortress_Verified, X_Forwarded_For) was forwarded to
+     your app, where CGI/WSGI/PHP fold "_" to "-" and it could collide with the header the gate sets. Dropped now,
+     as nginx does by default.
+  4. Fixed: read_json accepted an overflowing number (1e999) as Infinity despite promising no NaN/Infinity.
+  5. Fixed: the ban alert's text carried the request path raw, so a crafted path could inject lines into the
+     webhook/Slack/e-mail alert; it is escaped now (the log already was).
+  6. Fixed: reverse-DNS lookups for search-engine verification ran in the shared default thread pool, where an
+     attacker's slow DNS could starve other work; they now have their own pool.
+  7. Fixed: a client disconnecting at the right moment could cancel the shared allow/block-list refresh and leave
+     the lists marked fresh without reloading, holding off a just-added block entry; the refresh is shielded now.
 
 v24: an AI review of every module (18 of 19 reported issues were false alarms, checked against the code) and the
      one real fix it led to.

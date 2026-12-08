@@ -189,6 +189,33 @@ class Fortress:
 
         if sid and g("rev", False):     # revoked by logout: from here on the request is anonymous
             sid, token, who = None, None, ip
+            # The ops above were built for a session (no network ban/limit, a 10x per-IP bucket). Re-fetch the
+            # anonymous counters so a logged-out cookie can't skip the network ban, the per-network rate limit or
+            # the overload share. One extra round trip, only for the rare revoked cookie.
+            rkey, rmax = "rl", RATE_LIMIT_MAX
+            public = (path in PUBLIC and path != HEALTH) or open_path or upstream
+            ops2, ix2 = [], {}
+
+            def add2(name, op):
+                ix2[name] = len(ops2)
+                ops2.append(op)
+            add2("rl_cur", ("i", "rl:%s:%d" % (ip, b), 2 * W, 1))
+            add2("rl_prev", ("g", "rl:%s:%d" % (ip, b - 1)))
+            if net:
+                add2("ban_net", ("x", "ban:net:" + net))
+                add2("rn", ("i", "rn:%s:%d" % (net, b), 2 * W, 1))
+                add2("rn_prev", ("g", "rn:%s:%d" % (net, b - 1)))
+            if public:
+                add2("gl", ("i", "gl:%d" % int(now), 3, 1))
+                add2("gl_prev", ("g", "gl:%d" % (int(now) - 1)))
+                add2("ok", ("x", "ok:" + ip))
+                add2("ov", ("i", "ov:%s:%d" % (ip, b), 2 * W, 1))
+                add2("ov_prev", ("g", "ov:%s:%d" % (ip, b - 1)))
+            vals2 = await S(store.multi(ops2), [False if o[0] == "x" else 0 for o in ops2])
+            base = len(vals)
+            vals = vals + vals2
+            for k, i in ix2.items():
+                ix[k] = base + i          # the anonymous values now win over the session ones
 
         if sid and g("ban_who", False):
             cache_ban(who)

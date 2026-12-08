@@ -5,6 +5,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import posixpath
 import secrets
 import time
@@ -221,8 +222,11 @@ async def strike(ip, weight, reason, path, who=None):
         METRICS.inc("fortress_bans_total", kind="session" if who != ip else "address")
         security_event("ban", logging.ERROR, "temporary ban who=%s ttl=%ss", who, BAN_TTL, who=who, ip=ip,
                        ttl=BAN_TTL, reason=reason)
+        # Escape the path: it is attacker-controlled and already percent-decoded, so a raw newline or markup would
+        # otherwise reach the alert's webhook/Slack/e-mail summary and could forge lines an operator trusts.
         ALERTS.notify("ban", "%s banned for %d min (last offence: %s on %s)"
-                      % ("session from " + ip if who != ip else ip, BAN_TTL // 60, reason, path[:80]),
+                      % ("session from " + ip if who != ip else ip, BAN_TTL // 60, reason,
+                         path[:80].encode("unicode_escape").decode("ascii")),
                       ip=ip, reason=reason, path=path[:200], ttl_seconds=BAN_TTL)
         if who != ip:
             await strike(ip, 5, "session-banned", path)
@@ -295,9 +299,18 @@ def _json_int(s):
 def _json_const(s):
     raise BadJSON("NaN/Infinity not allowed")
 
+def _json_float(s):
+    # parse_constant only catches the literal tokens NaN/Infinity; an overflowing exponent (1e999) parses to inf
+    # through the default float(), which the "no NaN/Infinity" guarantee is meant to forbid.
+    f = float(s)
+    if not math.isfinite(f):
+        raise BadJSON("non-finite number not allowed")
+    return f
+
 async def read_json(request):
-    """Strict JSON body: must be an object; bounded integers; no NaN/Infinity."""
-    data = json.loads(await request.body(), parse_int=_json_int, parse_constant=_json_const)
+    """Strict JSON body: must be an object; bounded integers; no NaN/Infinity (literal or via overflow)."""
+    data = json.loads(await request.body(), parse_int=_json_int, parse_constant=_json_const,
+                      parse_float=_json_float)
     if not isinstance(data, dict):
         raise BadJSON("object expected")
     return data
