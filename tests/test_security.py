@@ -1214,10 +1214,35 @@ def test_login_protection_end_to_end():
      "multipart/form-data; boundary=x", "bob"),                       # a real multipart sign-in is now read
     (b'--x\r\nContent-Disposition: form-data; name=username\r\n\r\nBob\r\n--x--\r\n',
      "multipart/form-data; boundary=x", "bob"),   # unquoted token name, as a lenient backend reads it: not skipped
+    (b'--x\r\nContent-Disposition: form-data; name="username"; dummy="filename="\r\n\r\nBob\r\n--x--\r\n',
+     "multipart/form-data; boundary=x", "bob"),   # 'filename=' buried in another param is not a real file part
+    (b'--x\nContent-Disposition: form-data; name="username"\n\nBob\n--x--\n',
+     "multipart/form-data; boundary=x", "bob"),   # LF-only line endings, which lenient parsers accept
+    (b'--realbnd\r\nContent-Disposition: form-data; name="username"\r\n\r\nBob\r\n--realbnd--\r\n',
+     'multipart/form-data; x="boundary=fake"; boundary=realbnd', "bob"),   # boundary is the real param, not the decoy
+    (b'--x\r\nContent-Disposition: form-data; name="username"; filename="a.txt"\r\n\r\nvictim\r\n--x--\r\n',
+     "multipart/form-data; boundary=x", None),    # a real file part named like a login field is still a file
 ])
 def test_login_account_name(body, ctype, name):
     from fortress import login as L
     assert L.account_name(body, ctype) == name
+
+
+def test_login_account_name_reads_the_query_string():
+    # Frameworks that merge query and body (Go FormValue, Rails, PHP $_REQUEST) would take the account from the
+    # query while a body-only reader counted nothing. The query is now part of what names the account.
+    from fortress import login as L
+    assert L.account_name(b"password=guess", "application/x-www-form-urlencoded", b"username=victim") == "victim"
+    assert L.account_name(b"", "", b"email=Bob%40Example.com") == "bob@example.com"
+    # query and body naming different accounts is parameter pollution -> fail closed
+    with pytest.raises(L.MalformedLogin):
+        L.account_name(b"username=a", "application/x-www-form-urlencoded", b"username=b")
+
+
+def test_login_account_name_strips_control_characters():
+    # control characters (incl. CR/LF) are never part of a real account and must not ride into logs or the key
+    from fortress import login as L
+    assert L.account_name(b'{"username": "vic\\ntim"}', "application/json") == "victim"
 
 
 @pytest.mark.parametrize("body,ctype", [
@@ -1226,6 +1251,8 @@ def test_login_account_name(body, ctype, name):
     (b"username=a&username=b", "application/x-www-form-urlencoded"),      # duplicate field: which account?
     (b'{"username":"a","username":"b"}', "application/json"),             # duplicate JSON key
     (b"username=a&email=b", "application/x-www-form-urlencoded"),         # two different login fields
+    (b'--x\r\nContent-Disposition: form-data; name*=UTF-8\'\'user\r\n\r\nBob\r\n--x--\r\n',
+     "multipart/form-data; boundary=x"),                                  # RFC 2231 extended name: can't be sure
 ])
 def test_login_account_name_malformed_fails_closed(body, ctype):
     from fortress import login as L

@@ -283,7 +283,8 @@ async def proxy(scope, receive, send, reject, ctx):
                 if len(raw) > LOGIN_MAX_BODY:
                     return await reject(413, "Payload too large.")
         try:
-            name = _login.account_name(raw, next((v.decode("latin1") for k, v in hin if k == b"content-type"), ""))
+            name = _login.account_name(raw, next((v.decode("latin1") for k, v in hin if k == b"content-type"), ""),
+                                        scope.get("query_string", b""))
         except _login.MalformedLogin:
             # A sign-in POST we cannot pin to one account: refuse it rather than forward it uncounted (that would
             # let a malformed or parameter-polluted body slip past the per-account lock).

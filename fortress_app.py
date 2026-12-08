@@ -24,7 +24,10 @@ v26: a second review pass with two other model families (Google Gemini and xAI G
      "infinite loop" that h11 actually turns into a clean error; a sliding-window crash that cannot happen because
      the store returns 0, not None; dot-segment and encoded-slash open-path/login bypasses already blocked by
      _is_open and canon; an X-Forwarded-Host injection already stopped by the gate's ALLOWED_HOSTS check; a
-     slow-body DoS already bounded by BODY_TIMEOUT). Five were real and are fixed with tests.
+     slow-body DoS already bounded by BODY_TIMEOUT), and some were deliberate, documented trade-offs (the login
+     concurrency TOCTOU, the per-session visitor count's reliance on the proof-of-work mint cost, and treating a
+     3xx on the login path as a success, which is how a redirect-after-login app signals one). Eight were real
+     and are fixed with tests; the last three are a harder look at the multipart/login parsing Grok kept probing.
   1. Fixed: _trusted() (the guard that stops the gate striking/banning its own proxy, and the test that decides
      whether to read X-Forwarded-For) could not recognise an IPv6 proxy. It parsed the address with ip_address(),
      which rejects both the /64 prefix client_ip() collapses IPv6 to and the ::ffff: IPv4-mapped form a proxy
@@ -43,6 +46,19 @@ v26: a second review pass with two other model families (Google Gemini and xAI G
   5. Fixed: a WebSocket client that earned a ban after its socket opened kept receiving server pushes until the
      session deadline if it stayed silent, because the ban was checked only on an inbound frame. The once-a-second
      watchdog now enforces the ban too.
+  6. Fixed: the multipart sign-in parser could be dodged three more ways, each letting a lenient backend read a
+     login field Fortress missed (so the account went uncounted): a "filename=" substring buried in another
+     parameter's quoted value was mistaken for a file part; LF-only line endings were not recognised; and the
+     boundary was taken by a naive search that a decoy boundary= in another parameter could hijack. The boundary
+     is now read as a real Content-Type parameter, both line endings are accepted, "filename" is matched as an
+     actual parameter, and an RFC 2231 extended name (name*=) -- which we cannot read with certainty -- is
+     refused rather than skipped.
+  7. Fixed: account_name() read only the body, so an app that merges query and body parameters (Go's FormValue,
+     Rails params, PHP $_REQUEST) could take the account from the query string while Fortress counted nothing --
+     the distributed-guessing case the per-account lock exists for. The query string is now read too, and naming
+     different accounts in the query and body is treated as parameter pollution (refused).
+  8. Fixed: a sign-in account name is stripped of control characters (including CR/LF) before it is logged or
+     hashed, so it cannot forge a second log line if logs are not in JSON form.
 
 v25: fixes from a stronger AI review (Claude Opus). It reported 17 issues; 6 were real (each checked against the
      code, then fixed with a test), the other 11 were false alarms or deliberate, documented trade-offs (one of
