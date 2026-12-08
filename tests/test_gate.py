@@ -585,6 +585,10 @@ def test_hostname_and_canon():
     assert FH.hostname("Example.COM.:443") == "example.com"
     assert FH.canon("/a%252525") == "/a%25"                     # decoded exactly twice
     assert FH.canon("/A/./b/../%252egit/") == "/a/.git"
+    # servlet containers drop ;matrix params before routing, so canon must too or /login;x dodges is_login
+    assert FH.canon("/login;jsessionid=abc") == "/login"
+    assert FH.canon("/a;p1/b;p2/login;x=y") == "/a/b/login"
+    assert FH.canon("/login%3Bx=y") == "/login"                 # even when the ';' arrives percent-encoded
 
 
 def test_sliding_incr_counts_half_of_the_last_period(monkeypatch):
@@ -616,6 +620,12 @@ def test_session_expiry_edge_and_csrf_length(monkeypatch):
     assert FH.check_session(token, UA, "1.2.3.4", None)                   # valid up to its last second
     monkeypatch.setattr(FH.time, "time", lambda: exp + 0.5)
     assert not FH.check_session(token, UA, "1.2.3.4", None)
+
+
+def test_check_session_rejects_an_overlong_expiry_field():
+    # A huge all-digit expiry must be rejected on length before int() parses it (quadratic on Python < 3.11).
+    token = "9" * 100000 + ".csrf.sig"
+    assert FH.check_session(token, UA, "1.2.3.4", None) is False
 
 
 def test_hsts_only_over_https(monkeypatch):

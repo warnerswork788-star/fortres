@@ -33,11 +33,10 @@ def _ua_hash(ua):
     return hashlib.sha256(_b(ua)).hexdigest()[:16]
 
 def _trusted(ip):
-    try:
-        a = ipaddress.ip_address(ip)
-    except ValueError:
-        return False
-    return any(a in n for n in TRUSTED)
+    # `ip` may be a normalised IPv6 /64 (client_ip collapses IPv6 to its prefix), so handle the CIDR form the
+    # way _in does. Otherwise strike()'s guard against banning our own proxy silently fails for an IPv6 proxy:
+    # ip_address() can't parse "2001:db8::/64", _trusted returns False, and the proxy's whole /64 gets banned.
+    return _in(ip, TRUSTED)
 
 def normalize_ip(raw):
     """Validate; map IPv4-in-IPv6 to IPv4; collapse IPv6 to its /64 so one host
@@ -138,9 +137,13 @@ def hostname(value):
     return value.split(":")[0].rstrip(".")       # "example.com." is the same host
 
 def canon(path):
-    """Canonical form for trap matching: decode twice, collapse // . .. and case."""
+    """Canonical form for trap/login matching: decode twice, drop ;matrix params per segment, collapse // . ..
+    and case. Servlet containers (Tomcat, Jetty) strip ';params' before routing, so /login;x=y reaches the app
+    as /login; dropping them here keeps is_login/honeypot matching from being dodged with a ';' suffix. This only
+    affects what Fortress classifies on, never what is forwarded (the raw path is proxied unchanged)."""
     for _ in range(2):
         path = unquote(path)
+    path = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
     path = posixpath.normpath("/" + path.lstrip("/"))
     return path.lower().rstrip("/") or "/"
 
@@ -330,7 +333,10 @@ def issue_session(ua, ip):
 def check_session(token, ua, ip, csrf_header):
     try:
         exp_s, csrf, sig = (token or "").split(".", 2)
-        if not exp_s.isascii() or not exp_s.isdigit() or int(exp_s) < time.time():
+        # Cap the digit count before int(): old Pythons (< 3.11 without the int-digits limit) parse a huge digit
+        # string in quadratic time, and a cookie is attacker-controlled. Same guard as _json_int. A real expiry
+        # is ~10 digits; 20 is ample.
+        if len(exp_s) > 20 or not exp_s.isascii() or not exp_s.isdigit() or int(exp_s) < time.time():
             return False
         if not _eq(sig, _sess_sig(ua, ip, "%s.%s" % (exp_s, csrf))):
             return False

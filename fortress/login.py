@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import unicodedata
 from urllib.parse import parse_qs
 from .config import (LOGIN_ACCOUNT_MAX, LOGIN_FAIL_STATUS, LOGIN_FIELDS, LOGIN_PATHS,
@@ -43,14 +44,36 @@ class MalformedLogin(ValueError):
     parameter-polluted request cannot slip past the per-account lock the way a quietly-ignored one would."""
 
 
+def _ct_boundary(content_type):
+    """The boundary from a multipart Content-Type, as a real parameter. ';' is not a valid boundary character
+    (RFC 2046), so splitting the header on ';' is safe, and reading boundary only as a top-level parameter stops
+    a boundary= buried inside another quoted parameter (e.g. x="boundary=FOO") from being picked up instead."""
+    for part in (content_type or "").split(";")[1:]:
+        k, sep, v = part.partition("=")
+        if sep and k.strip().lower() == "boundary":
+            v = v.strip()
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                v = v[1:-1]
+            return v
+    return ""
+
+
+# A ';'-delimited (or leading) parameter, so a substring buried in another parameter's quoted value can't trip it.
+_MP_FILENAME = re.compile(rb'(?:^|;)\s*filename\*?\s*=', re.I)       # a file part (filename or filename*)
+_MP_NAME_EXT = re.compile(rb'(?:^|;)\s*name\*\s*=', re.I)            # RFC 2231 extended name: fail closed
+_MP_NAME = re.compile(rb'(?:^|;)\s*name\s*=\s*"([^"]*)"', re.I)
+_MP_NAME_TOKEN = re.compile(rb'(?:^|;)\s*name\s*=\s*([^\s";]+)', re.I)
+
+
 def _multipart_pairs(body, content_type):
-    """(name, value) for the simple text fields of a multipart/form-data body. Minimal and strict: anything it
-    cannot read cleanly raises MalformedLogin (fail closed on a sign-in path)."""
-    import re
-    m = re.search(r'boundary="?([^";]+)"?', content_type or "")
-    if not m:
+    """(name, value) for the simple text fields of a multipart/form-data body. Minimal and strict, and matched to
+    what lenient backends (Go's mime/multipart, Werkzeug, PHP) read, so a part Fortress skips is one the app skips
+    too: otherwise a field the app acts on but Fortress misses would name an account that never gets counted,
+    bypassing the per-account lock. Anything it cannot read cleanly raises MalformedLogin (fail closed)."""
+    boundary = _ct_boundary(content_type)
+    if not boundary:
         raise MalformedLogin("multipart without a boundary")
-    sep = b"--" + m.group(1).encode("latin1")
+    sep = b"--" + boundary.encode("latin1")
     chunks = body.split(sep)
     if len(chunks) > 102:                      # 100 fields + preamble + closing: as for urlencoded
         raise MalformedLogin("multipart with too many parts")
@@ -59,13 +82,20 @@ def _multipart_pairs(body, content_type):
         chunk = chunk.strip(b"\r\n")
         if not chunk or chunk == b"--":
             continue
-        head, sawsep, value = chunk.partition(b"\r\n\r\n")
+        head, sawsep, value = b"", b"", b""
+        for term in (b"\r\n\r\n", b"\n\n"):    # lenient parsers accept LF-only; split on whichever comes first
+            head, sawsep, value = chunk.partition(term)
+            if sawsep:
+                break
         if not sawsep:
             continue
-        dispo = next((ln for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-disposition:")), b"")
-        if b"filename=" in dispo:               # a file part, never a login field
+        dispo = next((ln for ln in re.split(rb"\r\n|\n", head)
+                      if ln.lower().startswith(b"content-disposition:")), b"")
+        if _MP_FILENAME.search(dispo):          # a file part, never a login field
             continue
-        name = re.search(rb'name="([^"]*)"', dispo)
+        if _MP_NAME_EXT.search(dispo):          # name*=UTF-8'' : a lenient backend may read it; we can't be sure
+            raise MalformedLogin("multipart field uses an extended name")
+        name = _MP_NAME.search(dispo) or _MP_NAME_TOKEN.search(dispo)
         if not name:
             continue
         try:
@@ -75,10 +105,13 @@ def _multipart_pairs(body, content_type):
     return pairs
 
 
-def account_name(body, content_type):
-    """The account a sign-in request is for, from a form, JSON or multipart body. None when the body names no
-    login field (an unrecognised content type included). Raises MalformedLogin when the body is declared as a
-    known login format but cannot be parsed, or names more than one distinct account (parameter pollution)."""
+def account_name(body, content_type, query=b""):
+    """The account a sign-in request is for, from a form, JSON or multipart body AND the query string. None when
+    nothing names a login field (an unrecognised content type included). Raises MalformedLogin when the body is
+    declared as a known login format but cannot be parsed, or when more than one distinct account is named across
+    the body and the query (parameter pollution). The query is read because frameworks that merge query and body
+    parameters (Go's FormValue/ParseForm, Rails params, PHP $_REQUEST) would otherwise take the account from the
+    query while Fortress, reading only the body, counted nothing -- the distributed-guessing case the lock is for."""
     ctype = (content_type or "").split(";")[0].strip().lower()
     try:
         if ctype == "application/x-www-form-urlencoded":
@@ -93,18 +126,24 @@ def account_name(body, content_type):
             data = json.loads(body.decode("utf-8"), object_pairs_hook=_Pairs)
             pairs = [(k, v) for k, v in data if isinstance(v, str)] if isinstance(data, _Pairs) else []
         else:
-            return None
+            pairs = []
+        if query:
+            qform = parse_qs(query.decode("utf-8"), keep_blank_values=True, max_num_fields=100)
+            pairs = list(pairs) + [(k, v) for k, vs in qform.items() for v in vs]
     except MalformedLogin:
         raise
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise MalformedLogin("unparseable sign-in body") from None
-    # Every distinct account the body could be read as (across all login fields, counting duplicates).
+    # Every distinct account the request could be read as (across all login fields, counting duplicates).
     seen = {field: None for field in LOGIN_FIELDS}
     candidates = set()
     for k, v in pairs:
         if k in seen and isinstance(v, str) and v.strip():
-            acct = unicodedata.normalize("NFKC", v).strip().casefold()[:256]
-            candidates.add(acct)
+            # drop control characters (incl. CR/LF): never part of a real account, and they would otherwise ride
+            # into log lines / the hashed key unchanged.
+            acct = "".join(c for c in unicodedata.normalize("NFKC", v) if c.isprintable()).strip().casefold()[:256]
+            if acct:
+                candidates.add(acct)
     if len(candidates) > 1:                    # duplicate or conflicting login fields: the app might pick another
         raise MalformedLogin("more than one account named")
     return candidates.pop() if candidates else None

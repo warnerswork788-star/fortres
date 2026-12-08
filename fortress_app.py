@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v25 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v26 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,47 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v26: a second review pass with two other model families (Google Gemini and xAI Grok) to catch what the Opus
+     pass missed. Most of what they reported was again false alarms, checked against the code (an upstream-EOF
+     "infinite loop" that h11 actually turns into a clean error; a sliding-window crash that cannot happen because
+     the store returns 0, not None; dot-segment and encoded-slash open-path/login bypasses already blocked by
+     _is_open and canon; an X-Forwarded-Host injection already stopped by the gate's ALLOWED_HOSTS check; a
+     slow-body DoS already bounded by BODY_TIMEOUT), and some were deliberate, documented trade-offs (the login
+     concurrency TOCTOU, the per-session visitor count's reliance on the proof-of-work mint cost, and treating a
+     3xx on the login path as a success, which is how a redirect-after-login app signals one). Eight were real
+     and are fixed with tests; the last three are a harder look at the multipart/login parsing Grok kept probing.
+  1. Fixed: _trusted() (the guard that stops the gate striking/banning its own proxy, and the test that decides
+     whether to read X-Forwarded-For) could not recognise an IPv6 proxy. It parsed the address with ip_address(),
+     which rejects both the /64 prefix client_ip() collapses IPv6 to and the ::ffff: IPv4-mapped form a proxy
+     bound to :: presents. So an offence behind an IPv6 proxy could ban the proxy's whole /64, and a mapped proxy
+     had its X-Forwarded-For ignored. It now matches like the allow/block lists do (unwrapping and CIDR aware).
+     Flagged independently by both families.
+  2. Fixed: a multipart sign-in field with an unquoted name (name=user, which Go and other lenient backends read)
+     was skipped, so account_name() saw no account and the per-account lock was bypassed -- the same class as
+     v25's multipart fix, one spelling further. Unquoted token names are now read too.
+  3. Fixed: canon() (used for login-path and honeypot matching) did not drop ;matrix parameters, but servlet
+     containers (Tomcat, Jetty) strip them before routing, so POST /login;x=y reached the app as /login while
+     is_login() saw /login;x=y and skipped login counting. canon() now strips ;params per segment. This only
+     changes what Fortress classifies on; the raw path is still proxied unchanged.
+  4. Fixed: check_session() called int() on the cookie's expiry field after a digit check but with no length cap,
+     the same quadratic-parse exposure _json_int already guards against. Capped at 20 digits before int().
+  5. Fixed: a WebSocket client that earned a ban after its socket opened kept receiving server pushes until the
+     session deadline if it stayed silent, because the ban was checked only on an inbound frame. The once-a-second
+     watchdog now enforces the ban too.
+  6. Fixed: the multipart sign-in parser could be dodged three more ways, each letting a lenient backend read a
+     login field Fortress missed (so the account went uncounted): a "filename=" substring buried in another
+     parameter's quoted value was mistaken for a file part; LF-only line endings were not recognised; and the
+     boundary was taken by a naive search that a decoy boundary= in another parameter could hijack. The boundary
+     is now read as a real Content-Type parameter, both line endings are accepted, "filename" is matched as an
+     actual parameter, and an RFC 2231 extended name (name*=) -- which we cannot read with certainty -- is
+     refused rather than skipped.
+  7. Fixed: account_name() read only the body, so an app that merges query and body parameters (Go's FormValue,
+     Rails params, PHP $_REQUEST) could take the account from the query string while Fortress counted nothing --
+     the distributed-guessing case the per-account lock exists for. The query string is now read too, and naming
+     different accounts in the query and body is treated as parameter pollution (refused).
+  8. Fixed: a sign-in account name is stripped of control characters (including CR/LF) before it is logged or
+     hashed, so it cannot forge a second log line if logs are not in JSON form.
 
 v25: fixes from a stronger AI review (Claude Opus). It reported 17 issues; 6 were real (each checked against the
      code, then fixed with a test), the other 11 were false alarms or deliberate, documented trade-offs (one of

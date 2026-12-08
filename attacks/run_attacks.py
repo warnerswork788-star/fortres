@@ -2232,6 +2232,44 @@ def _():
     expect(json.loads(hits[0]["body"]) == {"username": "j-" + m, "password": "right"}, hits[0]["body"][:200])
     expect(hits[1]["body"] == "username=f-%s&password=right&x=%%26" % m, hits[1]["body"][:200])
 
+def _account_locks(label, guess):
+    """A botnet (10 fresh addresses + sessions) each fails one sign-in for one victim account through `guess`,
+    then a fresh address offering the right password must be refused (429): the account is locked for new places.
+    Each `guess(c, victim)` must name `victim` in a way a backend would read; if Fortress misses it the account
+    never locks and the final attempt reaches the app, so this fails on the pre-v26 code the fix closed."""
+    victim = "victim-" + tag()
+    for _ in range(10):
+        c = client(ip=new_ip())
+        gw_login(c)
+        guess(c, victim)
+    late = client(ip=new_ip())
+    gw_login(late)
+    before = len(reached("/signin"))
+    r = late.post("/signin", data={"username": victim, "password": "right"})
+    expect(r.status_code == 429, "%s: account not locked after 10 failures: %s" % (label, r.status_code))
+    expect(len(reached("/signin")) == before, "%s: a sign-in for the locked account reached the app" % label)
+
+
+@gw_attack("W44 multipart sign-in with a decoy filename= in another parameter is counted (per-account lock holds)")
+def _():
+    def guess(c, victim):
+        body = ('--zxc\r\nContent-Disposition: form-data; name="username"; z="filename="\r\n\r\n%s\r\n'
+                '--zxc\r\nContent-Disposition: form-data; name="password"\r\n\r\nguess\r\n--zxc--\r\n' % victim)
+        c.post("/signin", content=body.encode(), headers={"content-type": "multipart/form-data; boundary=zxc"})
+    _account_locks("W44", guess)
+
+
+@gw_attack("W45 sign-in to /signin;jsessionid=... (servlet path parameters) is counted (per-account lock holds)")
+def _():
+    _account_locks("W45", lambda c, victim: c.post("/signin;jsessionid=" + tag(),
+                                                    data={"username": victim, "password": "guess"}))
+
+
+@gw_attack("W46 account named only in the query string is counted (per-account lock holds)")
+def _():
+    _account_locks("W46", lambda c, victim: c.post("/signin?username=" + victim, data={"password": "guess"}))
+
+
 @gw_attack("W40 an address on a block list is refused, IPv4 and IPv6; the list's poisoned entries are ignored")
 def _():
     _blocklist_checks()

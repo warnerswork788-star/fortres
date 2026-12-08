@@ -288,6 +288,28 @@ def test_cloudflare_worker_address_can_be_banned():
     assert asyncio.run(F.store.get("ban:" + who))
 
 
+def test_trusted_ipv6_proxy_prefix_is_not_banned(monkeypatch):
+    """An offence attributed to a trusted IPv6 proxy's own address (which client_ip collapses to a /64) must not
+    ban it: _trusted has to recognise the CIDR form, or one offence locks out every visitor behind that proxy."""
+    import ipaddress
+    from fortress import helpers as FH
+    monkeypatch.setattr(FH, "TRUSTED", [ipaddress.ip_network("2001:db8::/48")])
+    who = FH.normalize_ip("2001:db8:0:1::5")              # -> "2001:db8:0:1::/64", inside the trusted /48
+    assert "/" in who and FH._trusted(who)                # regression: ip_address() can't parse this; _in can
+    asyncio.run(FH.strike(who, 100, "test", "/"))
+    assert not asyncio.run(FH.store.get("ban:" + who))
+
+
+def test_trusted_ipv4_mapped_proxy_is_recognised(monkeypatch):
+    """An IPv4 proxy seen as its IPv4-mapped IPv6 form (process bound to ::) must still count as trusted, or XFF
+    is ignored and offences are wrongly pinned to the proxy. _trusted has to unwrap ::ffff: like normalize_ip."""
+    import ipaddress
+    from fortress import helpers as FH
+    monkeypatch.setattr(FH, "TRUSTED", [ipaddress.ip_network("10.0.0.1/32")])
+    assert FH._trusted("::ffff:10.0.0.1")                 # regression: bare _trusted did not unwrap the mapping
+    assert not FH._trusted("::ffff:10.0.0.2")
+
+
 # ---------------------------------------------------------------- gateway mode settings
 @pytest.mark.parametrize("extra,ok", [
     ({"UPSTREAM_URL": "http://app:3000"}, True),
@@ -1190,10 +1212,37 @@ def test_login_protection_end_to_end():
     (b"username=bob", "multipart/form-data; boundary=x", None),       # no real multipart part: names nothing
     (b'--x\r\nContent-Disposition: form-data; name="username"\r\n\r\nBob\r\n--x--\r\n',
      "multipart/form-data; boundary=x", "bob"),                       # a real multipart sign-in is now read
+    (b'--x\r\nContent-Disposition: form-data; name=username\r\n\r\nBob\r\n--x--\r\n',
+     "multipart/form-data; boundary=x", "bob"),   # unquoted token name, as a lenient backend reads it: not skipped
+    (b'--x\r\nContent-Disposition: form-data; name="username"; dummy="filename="\r\n\r\nBob\r\n--x--\r\n',
+     "multipart/form-data; boundary=x", "bob"),   # 'filename=' buried in another param is not a real file part
+    (b'--x\nContent-Disposition: form-data; name="username"\n\nBob\n--x--\n',
+     "multipart/form-data; boundary=x", "bob"),   # LF-only line endings, which lenient parsers accept
+    (b'--realbnd\r\nContent-Disposition: form-data; name="username"\r\n\r\nBob\r\n--realbnd--\r\n',
+     'multipart/form-data; x="boundary=fake"; boundary=realbnd', "bob"),   # boundary is the real param, not the decoy
+    (b'--x\r\nContent-Disposition: form-data; name="username"; filename="a.txt"\r\n\r\nvictim\r\n--x--\r\n',
+     "multipart/form-data; boundary=x", None),    # a real file part named like a login field is still a file
 ])
 def test_login_account_name(body, ctype, name):
     from fortress import login as L
     assert L.account_name(body, ctype) == name
+
+
+def test_login_account_name_reads_the_query_string():
+    # Frameworks that merge query and body (Go FormValue, Rails, PHP $_REQUEST) would take the account from the
+    # query while a body-only reader counted nothing. The query is now part of what names the account.
+    from fortress import login as L
+    assert L.account_name(b"password=guess", "application/x-www-form-urlencoded", b"username=victim") == "victim"
+    assert L.account_name(b"", "", b"email=Bob%40Example.com") == "bob@example.com"
+    # query and body naming different accounts is parameter pollution -> fail closed
+    with pytest.raises(L.MalformedLogin):
+        L.account_name(b"username=a", "application/x-www-form-urlencoded", b"username=b")
+
+
+def test_login_account_name_strips_control_characters():
+    # control characters (incl. CR/LF) are never part of a real account and must not ride into logs or the key
+    from fortress import login as L
+    assert L.account_name(b'{"username": "vic\\ntim"}', "application/json") == "victim"
 
 
 @pytest.mark.parametrize("body,ctype", [
@@ -1202,6 +1251,8 @@ def test_login_account_name(body, ctype, name):
     (b"username=a&username=b", "application/x-www-form-urlencoded"),      # duplicate field: which account?
     (b'{"username":"a","username":"b"}', "application/json"),             # duplicate JSON key
     (b"username=a&email=b", "application/x-www-form-urlencoded"),         # two different login fields
+    (b'--x\r\nContent-Disposition: form-data; name*=UTF-8\'\'user\r\n\r\nBob\r\n--x--\r\n',
+     "multipart/form-data; boundary=x"),                                  # RFC 2231 extended name: can't be sure
 ])
 def test_login_account_name_malformed_fails_closed(body, ctype):
     from fortress import login as L
