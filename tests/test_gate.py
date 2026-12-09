@@ -270,6 +270,41 @@ def test_revoked_cookie_gets_the_anonymous_rate_limit(clock, monkeypatch):
     assert gate(ip, "/account", upstream=True, h=h) == (429, "Too many requests.")
 
 
+def test_revoked_cookie_faces_the_network_rate_limit(clock, monkeypatch):
+    # The re-read must also apply the per-network rate limit to a logged-out cookie (the session ops skip it).
+    patch(monkeypatch, "NET_RATE_MAX", 5)
+    net = new_net()
+    ip = net + ".7"
+    h, _, who = session(ip)
+    asyncio.run(F.store.set("rev:" + who[2:], 600))
+    b = int(clock[0] // F.RATE_LIMIT_WINDOW)
+    setv("rn:%s.0/24:%d" % (net, b), F.NET_RATE_MAX)                  # network bucket already at the limit
+    assert gate(ip, "/account", upstream=True, h=h) == (429, "Too many requests.")
+
+
+def test_revoked_cookie_rate_limit_counts_the_previous_window(clock, monkeypatch):
+    # The sliding window must include the previous anonymous window for a revoked cookie (not the session one).
+    # The clock is mid-window (half the previous window still counts), so 20 * 0.5 = 10 > the limit of 5.
+    patch(monkeypatch, "RATE_LIMIT_MAX", 5)
+    ip = new_ip()
+    h, _, who = session(ip)
+    asyncio.run(F.store.set("rev:" + who[2:], 600))
+    b = int(clock[0] // F.RATE_LIMIT_WINDOW)
+    setv("rl:%s:%d" % (ip, b - 1), 20)                               # previous anonymous window only
+    assert gate(ip, "/account", upstream=True, h=h) == (429, "Too many requests.")
+
+
+def test_revoked_cookie_network_rate_counts_the_previous_window(clock, monkeypatch):
+    patch(monkeypatch, "NET_RATE_MAX", 5)
+    net = new_net()
+    ip = net + ".7"
+    h, _, who = session(ip)
+    asyncio.run(F.store.set("rev:" + who[2:], 600))
+    b = int(clock[0] // F.RATE_LIMIT_WINDOW)
+    setv("rn:%s.0/24:%d" % (net, b - 1), 20)                         # previous network window only
+    assert gate(ip, "/account", upstream=True, h=h) == (429, "Too many requests.")
+
+
 # ---------------------------------------------------------------- traps and patterns
 @pytest.mark.parametrize("path", ["/backup.sql", "/BACKUP.SQL", "/x/../backup.sql", "/.env", "/.env.local",
                                   "/.git/config", "/%2egit/config"])
