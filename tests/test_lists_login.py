@@ -324,6 +324,20 @@ def test_sign_in_form_size_cap(monkeypatch):
     assert _proxy_login(monkeypatch, body=b"username=" + b"a" * 12)[1] == [(413, "Payload too large.")]
 
 
+def test_malformed_sign_in_is_refused_and_counted(monkeypatch):
+    # A sign-in the gate can't pin to one account (here: parameter pollution, two usernames) must be refused with
+    # 400 and recorded as a failed attempt (note_malformed), not forwarded uncounted -- otherwise a probe could
+    # slip past the per-account lock for free.
+    counted = []
+
+    async def spy(ip, sid, path):
+        counted.append((ip, path))
+    monkeypatch.setattr(L, "note_malformed", spy)
+    sent, refused = _proxy_login(monkeypatch, body=b"username=a&username=b")
+    assert refused == [(400, "Bad request.")]        # refused with exactly 400, and never forwarded
+    assert sent == [] and len(counted) == 1          # the malformed attempt was counted, not silently dropped
+
+
 def test_sign_in_during_a_store_outage(monkeypatch):
     async def down(*a):
         raise F.StoreDown("down")
