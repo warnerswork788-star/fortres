@@ -9,7 +9,7 @@ fortress/admin_api.py | admin | number | 91 | bans = [{"who": k[4:], "seconds_le
 fortress/apikeys.py | _parse | number | 41 | "(got %r)." % item[:40]) | only shortens an error message
 fortress/crawlers.py | verified_crawler | number | 24 | minute = int(now // 60) | both forms give the same result here (see the code: the other operand decides, or the value is reset before use)
 fortress/crawlers.py | verified_crawler | number | 49 | _crawl_sem = _crawl_sem or asyncio.Semaphore(8) | tuning value (buffer, timeout, ping, keep-alive age, scan or cache size, redirect count): one more or less changes no decision
-fortress/crawlers.py | verified_crawler | number | 94 | back = await asyncio.wait_for(loop.run_in_executor(None, _resolve_fwd, host), 2) | tuning value (buffer, timeout, ping, keep-alive age, scan or cache size, redirect count): one more or less changes no decision
+fortress/crawlers.py | verified_crawler | number | 99 | back = await asyncio.wait_for(loop.run_in_executor(_dns_pool, _resolve_fwd, host), 2) | tuning value (buffer, timeout, ping, keep-alive age, scan or cache size, redirect count): one more or less changes no decision
 fortress/feeds.py | _schedule | compare | 20 | if URLS and now >= cls.next_refresh and (cls.task is None or cls.task.done()): | timing edge of a float clock comparison (> versus >=): equal values never occur in practice
 fortress/feeds.py | blocked | number | 32 | if net.num_addresses == 1: | both forms give the same result here (see the code: the other operand decides, or the value is reset before use)
 fortress/feeds.py | overlaps | compare | 15 | if plen <= net.prefixlen: | both forms give the same result here (see the code: the other operand decides, or the value is reset before use)
