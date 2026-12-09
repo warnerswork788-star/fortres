@@ -324,6 +324,17 @@ def test_sign_in_form_size_cap(monkeypatch):
     assert _proxy_login(monkeypatch, body=b"username=" + b"a" * 12)[1] == [(413, "Payload too large.")]
 
 
+def test_ct_boundary_parsing():
+    # Direct checks of the exact boundary string so the quote-stripping and parameter parsing are pinned
+    # (end-to-end the lenient parser can still read a field with a wrong boundary, which hides these).
+    assert L._ct_boundary("multipart/form-data; boundary=abc") == "abc"          # unquoted token
+    assert L._ct_boundary('multipart/form-data; boundary="abc"') == "abc"        # quoted -> stripped exactly
+    assert L._ct_boundary('multipart/form-data; x="boundary=fake"; boundary=real') == "real"  # decoy param ignored
+    assert L._ct_boundary('multipart/form-data; boundary=""') == ""              # 2-char quoted value -> empty
+    assert L._ct_boundary("multipart/form-data") == ""                           # no boundary parameter
+    assert L._ct_boundary("multipart/form-data; boundary=") == ""                # present but empty
+
+
 def test_malformed_sign_in_is_refused_and_counted(monkeypatch):
     # A sign-in the gate can't pin to one account (here: parameter pollution, two usernames) must be refused with
     # 400 and recorded as a failed attempt (note_malformed), not forwarded uncounted -- otherwise a probe could

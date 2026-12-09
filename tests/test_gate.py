@@ -628,6 +628,16 @@ def test_check_session_rejects_an_overlong_expiry_field():
     assert FH.check_session(token, UA, "1.2.3.4", None) is False
 
 
+@pytest.mark.parametrize("digits,ok", [(20, True), (21, False)])
+def test_check_session_expiry_digit_cap_boundary(digits, ok):
+    # A validly-signed far-future expiry of exactly 20 digits is accepted; 21 is rejected by the length cap
+    # (before int()). Pins both the cap value (20) and that it is a strict '> 20'.
+    exp_s = "9" * digits
+    body = "%s.%s" % (exp_s, "c" * 32)
+    token = "%s.%s" % (body, FH._sess_sig(UA, "1.2.3.4", body))
+    assert FH.check_session(token, UA, "1.2.3.4", None) is ok
+
+
 def test_hsts_only_over_https(monkeypatch):
     monkeypatch.setattr(FH, "COOKIE_SECURE", True)
     assert FH.security_headers("n")["Strict-Transport-Security"].startswith("max-age=63072000")
