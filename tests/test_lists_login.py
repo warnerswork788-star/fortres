@@ -324,6 +324,37 @@ def test_sign_in_form_size_cap(monkeypatch):
     assert _proxy_login(monkeypatch, body=b"username=" + b"a" * 12)[1] == [(413, "Payload too large.")]
 
 
+def test_ct_boundary_parsing():
+    # Direct checks of the exact boundary string so the quote-stripping and parameter parsing are pinned
+    # (end-to-end the lenient parser can still read a field with a wrong boundary, which hides these).
+    assert L._ct_boundary("multipart/form-data; boundary=abc") == "abc"          # unquoted token
+    assert L._ct_boundary('multipart/form-data; boundary="abc"') == "abc"        # quoted -> stripped exactly
+    assert L._ct_boundary('multipart/form-data; x="boundary=fake"; boundary=real') == "real"  # decoy param ignored
+    assert L._ct_boundary('multipart/form-data; boundary=""') == ""              # 2-char quoted value -> empty
+    assert L._ct_boundary("multipart/form-data") == ""                           # no boundary parameter
+    assert L._ct_boundary("multipart/form-data; boundary=") == ""                # present but empty
+
+
+def test_note_malformed_strikes_one_past_the_visitor_limit(monkeypatch):
+    # A visitor sending malformed sign-ins is struck once its count passes LOGIN_VISITOR_MAX -- not at the limit
+    # (pins the strict '>') and not never (pins that safe_strike is actually called).
+    monkeypatch.setattr(L, "LOGIN_VISITOR_MAX", 3)
+    struck = []
+
+    async def spy(ip, weight, reason, path, who):
+        struck.append(reason)
+    monkeypatch.setattr(L, "safe_strike", spy)
+    ip = "10.%d.0.9" % random.randrange(1, 250)
+
+    async def run():
+        for _ in range(3):                       # up to the limit: count 1,2,3 -> none exceeds 3
+            await L.note_malformed(ip, None, "/login")
+        assert struck == []
+        await L.note_malformed(ip, None, "/login")   # count 4 > 3 -> struck
+        assert struck == ["login-malformed"]
+    asyncio.run(run())
+
+
 def test_malformed_sign_in_is_refused_and_counted(monkeypatch):
     # A sign-in the gate can't pin to one account (here: parameter pollution, two usernames) must be refused with
     # 400 and recorded as a failed attempt (note_malformed), not forwarded uncounted -- otherwise a probe could
