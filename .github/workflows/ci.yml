@@ -228,9 +228,18 @@ jobs:
           fi
           kind load docker-image fortres:ci echo:ci
           if [ "$CONTROLLER" = istio ]; then
-            for c in base istiod gateway; do
-              dl curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
-            done
+            # Charts come from ci/istio-charts/ when vendored (no network needed, so a chart-bucket outage can't
+            # break CI); otherwise they are fetched from the release bucket (dl retries transient failures). Either
+            # way the three tarballs are checked against the pinned digests below, so the source can't change them.
+            if [ -f ci/istio-charts/base-$ISTIO.tgz ]; then
+              echo "istio charts: vendored (ci/istio-charts)"
+              cp ci/istio-charts/base-$ISTIO.tgz ci/istio-charts/istiod-$ISTIO.tgz ci/istio-charts/gateway-$ISTIO.tgz .
+            else
+              echo "istio charts: release bucket"
+              for c in base istiod gateway; do
+                dl curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
+              done
+            fi
             printf '%s  %s\n' "$ISTIO_BASE_SHA256" base-$ISTIO.tgz "$ISTIO_ISTIOD_SHA256" istiod-$ISTIO.tgz \
               "$ISTIO_GATEWAY_SHA256" gateway-$ISTIO.tgz | sha256sum -c
             # attacks/kind_istio.yaml: istiod values, gateway values, the Gateway (three YAML documents)
