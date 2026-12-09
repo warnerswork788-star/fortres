@@ -335,6 +335,26 @@ def test_ct_boundary_parsing():
     assert L._ct_boundary("multipart/form-data; boundary=") == ""                # present but empty
 
 
+def test_note_malformed_strikes_one_past_the_visitor_limit(monkeypatch):
+    # A visitor sending malformed sign-ins is struck once its count passes LOGIN_VISITOR_MAX -- not at the limit
+    # (pins the strict '>') and not never (pins that safe_strike is actually called).
+    monkeypatch.setattr(L, "LOGIN_VISITOR_MAX", 3)
+    struck = []
+
+    async def spy(ip, weight, reason, path, who):
+        struck.append(reason)
+    monkeypatch.setattr(L, "safe_strike", spy)
+    ip = "10.%d.0.9" % random.randrange(1, 250)
+
+    async def run():
+        for _ in range(3):                       # up to the limit: count 1,2,3 -> none exceeds 3
+            await L.note_malformed(ip, None, "/login")
+        assert struck == []
+        await L.note_malformed(ip, None, "/login")   # count 4 > 3 -> struck
+        assert struck == ["login-malformed"]
+    asyncio.run(run())
+
+
 def test_malformed_sign_in_is_refused_and_counted(monkeypatch):
     # A sign-in the gate can't pin to one account (here: parameter pollution, two usernames) must be refused with
     # 400 and recorded as a failed attempt (note_malformed), not forwarded uncounted -- otherwise a probe could
