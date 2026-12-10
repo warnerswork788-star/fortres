@@ -1,14 +1,35 @@
-# Weekly update proposals; each arrives as a pull request that runs the full CI (unit tests, attack suite, Docker).
-# After a requirements.txt bump, regenerate requirements.lock (see its header): the unit tests fail until you do.
+# Dependabot version updates. Pairs with the repo's existing supply-chain measures (hash-pinned Python
+# lockfiles + pip-audit, SHA-pinned Actions, a pinned Docker base image): Dependabot regenerates the pins
+# when it bumps, and CI (pip-audit --require-hashes, the supply-chain test, the full suite) still gates
+# every PR. Grouped + weekly to keep the noise to about one PR per ecosystem.
 version: 2
 updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: ci
+
   - package-ecosystem: pip
     directory: /
-    schedule: {interval: weekly}
-    open-pull-requests-limit: 5
-  - package-ecosystem: docker          # the base image digest
-    directory: /
-    schedule: {interval: weekly}
-  - package-ecosystem: github-actions  # the pinned action SHAs
-    directory: /
-    schedule: {interval: weekly}
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      python:
+        patterns: ["*"]
+    commit-message:
+      prefix: deps
