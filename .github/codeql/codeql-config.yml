@@ -1,0 +1,13 @@
+name: Fortress CodeQL config
+
+# Scan the code that actually ships and runs in production. The test/attack harness (tests/, attacks/) and the
+# dev tooling (tools/) are not deployed, and their findings (e.g. SHA-256 of a random test API key, 644/755 on a
+# non-secret envoy config a container reads) are correct in context -- scanning them only adds noise that hides
+# real findings in the gateway itself.
+paths:
+  - fortress
+  - fortress_app.py
+  - integrations
+
+queries:
+  - uses: security-extended
