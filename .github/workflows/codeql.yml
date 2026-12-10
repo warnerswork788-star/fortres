@@ -1,0 +1,39 @@
+name: CodeQL
+
+# Static security analysis (dataflow/taint) by GitHub CodeQL — a different technique from the repo's
+# ruff/bandit checks and AI reviews, so it catches a different class of issues. Results show under the
+# repository's Security -> Code scanning tab. Public repos get this free; a private repo needs GitHub
+# Advanced Security enabled for the results to be ingested.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "27 3 * * 1"          # weekly, Monday 03:27 UTC (off the hour to avoid scheduler congestion)
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write        # upload the SARIF results
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1          # v7.0.1
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@339bb1ca08f93a092d91fdfb25de14f6508398fa  # v3.39.6
+        with:
+          languages: python
+          # security-extended runs more security queries than the default set, at some extra time.
+          queries: security-extended
+      - name: Analyze
+        uses: github/codeql-action/analyze@339bb1ca08f93a092d91fdfb25de14f6508398fa  # v3.39.6
+        with:
+          category: "/language:python"
