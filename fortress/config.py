@@ -61,6 +61,14 @@ _secret = os.getenv("SERVER_SECRET", "")
 if len(_secret) < 32:
     sys.exit("SERVER_SECRET must be set (32+ chars). Refusing to start.")
 SECRET = _secret.encode("utf-8", "surrogatepass")
+# Length isn't strength: a long but low-entropy secret (repeated characters, an obvious placeholder) is guessable,
+# and SERVER_SECRET keys every session cookie and ban signature -- guess it and an attacker forges them. Warn (not
+# refuse: the operator set it deliberately, as with ALLOWED_HOSTS='*') so a weak secret can't pass unnoticed.
+_WEAK_SECRETS = {"changeme", "secret", "password", "please-change-me", "your-secret-here", "test", "0" * 32}
+if len(set(_secret)) < 8 or _secret.strip().lower() in _WEAK_SECRETS:
+    log.warning("SERVER_SECRET looks weak (few distinct characters or a known placeholder). It keys every session "
+                "and ban signature; a guessable value lets an attacker forge them. Use 32+ random characters, e.g. "
+                "`python -c \"import secrets; print(secrets.token_urlsafe(48))\"`.")
 
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
@@ -97,6 +105,11 @@ POW_BITS = _int("POW_BITS", 4 * _int("POW_DIFFICULTY", 4, 1, 8), 1, 32)   # lead
 SESSION_TTL = _int("SESSION_TTL", 28800 if EDGE else 1800, 60)
 COOKIE_SECURE = _flag("COOKIE_SECURE", True)
 FAIL_OPEN = _flag("FAIL_OPEN", False)
+if FAIL_OPEN and EDGE:
+    log.warning("FAIL_OPEN=true: if the security store (Redis/SQLite) becomes unavailable, requests are ALLOWED "
+                "THROUGH UNCHECKED instead of refused. This trades the gate for availability -- a store outage "
+                "becomes an open door. The default (fail-closed, 503 on outage) is safer; only keep FAIL_OPEN if "
+                "you have weighed that.")
 BIND_IP = _flag("BIND_IP", False)
 TRUST_UNIX = _flag("TRUST_UNIX_SOCKET", False)
 GLOBAL_RATE_MAX = _int("GLOBAL_RATE_MAX", 500, 1)     # unauthenticated requests/sec, all IPs combined
@@ -268,7 +281,10 @@ def _warn_public_upstream():
                     "the internet except through Fortress (firewall, private network, or UPSTREAM_UNIX_SOCKET), "
                     "and have it check X-Fortress-Auth.", host, ", ".join(sorted(public)))
     elif not GATEWAY_SECRET:
-        log.info("Tip: set GATEWAY_SECRET and have your app reject requests without a matching X-Fortress-Auth.")
+        log.warning("GATEWAY_SECRET is not set: your app cannot tell a request that came through Fortress from one "
+                    "sent straight to it, so anyone who can reach the app's address bypasses the gate entirely. Set "
+                    "GATEWAY_SECRET (32+ random chars) and have your app reject requests without a matching "
+                    "X-Fortress-Auth header.")
 
 
 _warn_public_upstream()

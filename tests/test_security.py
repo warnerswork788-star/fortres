@@ -14,7 +14,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.update(
-    SERVER_SECRET="t" * 64,
+    SERVER_SECRET="test-fortress-server-secret-0123456789abcdef",
     FORTRESS_DATA_DIR=tempfile.mkdtemp(),
     COOKIE_SECURE="false",
     POW_BITS="8",                 # fast proof-of-work for tests
@@ -226,6 +226,33 @@ def test_requires_allowed_hosts():
     p = subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env,
                        capture_output=True, text=True)
     assert p.returncode != 0 and "ALLOWED_HOSTS" in p.stderr
+
+
+def _import_with(**overrides):
+    env = dict(os.environ, **overrides)
+    return subprocess.run([sys.executable, "-c", "import fortress_app"], cwd=ROOT, env=env,
+                          capture_output=True, text=True)
+
+
+def test_warns_on_a_weak_server_secret():
+    # long but low-entropy (one distinct char): imports fine, but warns loudly -- it keys sessions and bans.
+    p = _import_with(SERVER_SECRET="x" * 40)
+    assert p.returncode == 0 and "SERVER_SECRET looks weak" in p.stderr
+    # a proper high-entropy secret is silent
+    assert "SERVER_SECRET looks weak" not in _import_with(SERVER_SECRET="Zq7-" + "AbCdEf90" * 5).stderr
+
+
+def test_warns_on_fail_open_in_edge_mode():
+    p = _import_with(UPSTREAM_URL="http://127.0.0.1:3000", GATEWAY_SECRET="g" * 32, FAIL_OPEN="true")
+    assert p.returncode == 0 and "FAIL_OPEN" in p.stderr and "UNCHECKED" in p.stderr
+    assert "ALLOWED THROUGH UNCHECKED" not in _import_with(
+        UPSTREAM_URL="http://127.0.0.1:3000", GATEWAY_SECRET="g" * 32, FAIL_OPEN="false").stderr
+
+
+def test_warns_when_gateway_has_no_shared_secret():
+    # without GATEWAY_SECRET the app can't tell gate traffic from a direct bypass.
+    p = _import_with(UPSTREAM_URL="http://127.0.0.1:3000")
+    assert p.returncode == 0 and "GATEWAY_SECRET is not set" in p.stderr and "bypasses the gate" in p.stderr
 
 
 def test_connection_cap_groups_ipv6_by_64():
