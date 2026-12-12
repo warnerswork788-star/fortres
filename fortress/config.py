@@ -333,3 +333,25 @@ LOGIN_WINDOW = _int("LOGIN_WINDOW", 900, 60, 86400)          # seconds the failu
 LOGIN_ACCOUNT_MAX = _int("LOGIN_ACCOUNT_MAX", 10, 1)         # failures per account before it is locked for new places
 LOGIN_VISITOR_MAX = _int("LOGIN_VISITOR_MAX", 20, 1)         # failures per visitor (any accounts) before a ban
 LOGIN_MAX_BODY = 65536                                       # sign-in forms are small; larger ones are refused
+
+# Production enforcement: the warnings above let a careless operator ship a bypass anyway. On a real,
+# internet-facing deployment (COOKIE_SECURE on and ALLOWED_HOSTS not purely local) the three dangerous
+# configs are REFUSED, not just warned -- each with an explicit, documented escape hatch so a deliberate
+# choice is still possible. Local/dev (COOKIE_SECURE off, or only local hosts) keeps the warnings and starts.
+_local_only = bool(ALLOWED_HOSTS) and all(_is_local_host(h) for h in ALLOWED_HOSTS)
+PRODUCTION = COOKIE_SECURE and not _local_only
+if PRODUCTION:
+    if len(set(_secret)) < 8 or _secret.strip().lower() in _WEAK_SECRETS:
+        sys.exit("SERVER_SECRET is too weak for a production deployment (few distinct characters or a known "
+                 "placeholder). It keys every session and ban signature. Refusing to start. Use 32+ random "
+                 "characters: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
+    if FAIL_OPEN and not _flag("FAIL_OPEN_ACK", False):
+        sys.exit("FAIL_OPEN=true in production: a security-store outage would let every request through "
+                 "unchecked (an outage becomes an open door). Refusing to start. The default is fail-closed "
+                 "(503 on outage); if you accept the trade-off, set FAIL_OPEN_ACK=true.")
+    if GATEWAY and not GATEWAY_SECRET and not _flag("GATEWAY_NO_SECRET_ACK", False):
+        sys.exit("Gateway mode in production without GATEWAY_SECRET: your app cannot tell gate traffic from a "
+                 "request sent straight to it, so anyone who can reach the app's address bypasses the gate. "
+                 "Refusing to start. Set GATEWAY_SECRET (32+ random chars) and have your app reject requests "
+                 "without a matching X-Fortress-Auth header; or, if the app is network-isolated, set "
+                 "GATEWAY_NO_SECRET_ACK=true.")

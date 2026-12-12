@@ -255,6 +255,29 @@ def test_warns_when_gateway_has_no_shared_secret():
     assert p.returncode == 0 and "GATEWAY_SECRET is not set" in p.stderr and "bypasses the gate" in p.stderr
 
 
+_PROD = dict(COOKIE_SECURE="true", ALLOWED_HOSTS="example.com")
+_STRONG = "Zq7-" + "AbCdEf90" * 5                 # 44 chars, many distinct: passes the weak-secret check
+
+
+def test_refuses_weak_secret_in_production():
+    assert _import_with(SERVER_SECRET="x" * 40, **_PROD).returncode != 0
+    assert "too weak for a production" in _import_with(SERVER_SECRET="x" * 40, **_PROD).stderr
+    assert _import_with(SERVER_SECRET=_STRONG, **_PROD).returncode == 0     # strong secret starts
+
+
+def test_refuses_fail_open_in_production_without_ack():
+    assert _import_with(SERVER_SECRET=_STRONG, FAIL_OPEN="true", **_PROD).returncode != 0
+    assert _import_with(SERVER_SECRET=_STRONG, FAIL_OPEN="true", FAIL_OPEN_ACK="true", **_PROD).returncode == 0
+
+
+def test_refuses_gateway_without_secret_in_production():
+    base = dict(SERVER_SECRET=_STRONG, UPSTREAM_URL="http://127.0.0.1:3000", **_PROD)
+    assert _import_with(**base).returncode != 0
+    assert "without GATEWAY_SECRET" in _import_with(**base).stderr
+    assert _import_with(GATEWAY_SECRET="g" * 32, **base).returncode == 0          # secret set -> starts
+    assert _import_with(GATEWAY_NO_SECRET_ACK="true", **base).returncode == 0      # explicit ack -> starts
+
+
 def test_connection_cap_groups_ipv6_by_64():
     """One IPv6 /64 is one client for the per-IP connection cap (as for bans)."""
     assert F.normalize_ip("2001:db8::1") == F.normalize_ip("2001:db8::ffff:1")
