@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v26 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v27 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,17 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+
+v27: deployment guardrails. Most real break-ins go around a gateway, not through it -- misconfiguration is the
+     usual door -- so startup now flags the three configs that matter most: a long-but-low-entropy SERVER_SECRET
+     (it keys every session and ban signature, so a guessable value lets them be forged); FAIL_OPEN while guarding
+     an app (a store outage then lets every request through unchecked, instead of the safe default of refusing with
+     503); and gateway mode with no GATEWAY_SECRET (your app then cannot tell gate traffic from a request sent
+     straight to it, so anyone who can reach the app's address bypasses the gate). In dev/local (COOKIE_SECURE off,
+     or only local ALLOWED_HOSTS) these are loud warnings; on a real deployment (COOKIE_SECURE on, a non-local
+     host) they are REFUSED at startup -- each with a documented escape hatch (FAIL_OPEN_ACK, GATEWAY_NO_SECRET_ACK)
+     so a deliberate choice is still possible -- so a careless operator can't silently ship the bypass. No change
+     to request handling.
 
 v26: a second review pass with two other model families (Google Gemini and xAI Grok) to catch what the Opus
      pass missed. Most of what they reported was again false alarms, checked against the code (an upstream-EOF

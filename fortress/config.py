@@ -61,6 +61,14 @@ _secret = os.getenv("SERVER_SECRET", "")
 if len(_secret) < 32:
     sys.exit("SERVER_SECRET must be set (32+ chars). Refusing to start.")
 SECRET = _secret.encode("utf-8", "surrogatepass")
+# Length isn't strength: a long but low-entropy secret (repeated characters, an obvious placeholder) is guessable,
+# and SERVER_SECRET keys every session cookie and ban signature -- guess it and an attacker forges them. Warn (not
+# refuse: the operator set it deliberately, as with ALLOWED_HOSTS='*') so a weak secret can't pass unnoticed.
+_WEAK_SECRETS = {"changeme", "secret", "password", "please-change-me", "your-secret-here", "test", "0" * 32}
+if len(set(_secret)) < 8 or _secret.strip().lower() in _WEAK_SECRETS:
+    log.warning("SERVER_SECRET looks weak (few distinct characters or a known placeholder). It keys every session "
+                "and ban signature; a guessable value lets an attacker forge them. Use 32+ random characters, e.g. "
+                "`python -c \"import secrets; print(secrets.token_urlsafe(48))\"`.")
 
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
@@ -97,6 +105,11 @@ POW_BITS = _int("POW_BITS", 4 * _int("POW_DIFFICULTY", 4, 1, 8), 1, 32)   # lead
 SESSION_TTL = _int("SESSION_TTL", 28800 if EDGE else 1800, 60)
 COOKIE_SECURE = _flag("COOKIE_SECURE", True)
 FAIL_OPEN = _flag("FAIL_OPEN", False)
+if FAIL_OPEN and EDGE:
+    log.warning("FAIL_OPEN=true: if the security store (Redis/SQLite) becomes unavailable, requests are ALLOWED "
+                "THROUGH UNCHECKED instead of refused. This trades the gate for availability -- a store outage "
+                "becomes an open door. The default (fail-closed, 503 on outage) is safer; only keep FAIL_OPEN if "
+                "you have weighed that.")
 BIND_IP = _flag("BIND_IP", False)
 TRUST_UNIX = _flag("TRUST_UNIX_SOCKET", False)
 GLOBAL_RATE_MAX = _int("GLOBAL_RATE_MAX", 500, 1)     # unauthenticated requests/sec, all IPs combined
@@ -268,7 +281,10 @@ def _warn_public_upstream():
                     "the internet except through Fortress (firewall, private network, or UPSTREAM_UNIX_SOCKET), "
                     "and have it check X-Fortress-Auth.", host, ", ".join(sorted(public)))
     elif not GATEWAY_SECRET:
-        log.info("Tip: set GATEWAY_SECRET and have your app reject requests without a matching X-Fortress-Auth.")
+        log.warning("GATEWAY_SECRET is not set: your app cannot tell a request that came through Fortress from one "
+                    "sent straight to it, so anyone who can reach the app's address bypasses the gate entirely. Set "
+                    "GATEWAY_SECRET (32+ random chars) and have your app reject requests without a matching "
+                    "X-Fortress-Auth header.")
 
 
 _warn_public_upstream()
@@ -317,3 +333,25 @@ LOGIN_WINDOW = _int("LOGIN_WINDOW", 900, 60, 86400)          # seconds the failu
 LOGIN_ACCOUNT_MAX = _int("LOGIN_ACCOUNT_MAX", 10, 1)         # failures per account before it is locked for new places
 LOGIN_VISITOR_MAX = _int("LOGIN_VISITOR_MAX", 20, 1)         # failures per visitor (any accounts) before a ban
 LOGIN_MAX_BODY = 65536                                       # sign-in forms are small; larger ones are refused
+
+# Production enforcement: the warnings above let a careless operator ship a bypass anyway. On a real,
+# internet-facing deployment (COOKIE_SECURE on and ALLOWED_HOSTS not purely local) the three dangerous
+# configs are REFUSED, not just warned -- each with an explicit, documented escape hatch so a deliberate
+# choice is still possible. Local/dev (COOKIE_SECURE off, or only local hosts) keeps the warnings and starts.
+_local_only = bool(ALLOWED_HOSTS) and all(_is_local_host(h) for h in ALLOWED_HOSTS)
+PRODUCTION = COOKIE_SECURE and not _local_only
+if PRODUCTION:
+    if len(set(_secret)) < 8 or _secret.strip().lower() in _WEAK_SECRETS:
+        sys.exit("SERVER_SECRET is too weak for a production deployment (few distinct characters or a known "
+                 "placeholder). It keys every session and ban signature. Refusing to start. Use 32+ random "
+                 "characters: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
+    if FAIL_OPEN and not _flag("FAIL_OPEN_ACK", False):
+        sys.exit("FAIL_OPEN=true in production: a security-store outage would let every request through "
+                 "unchecked (an outage becomes an open door). Refusing to start. The default is fail-closed "
+                 "(503 on outage); if you accept the trade-off, set FAIL_OPEN_ACK=true.")
+    if GATEWAY and not GATEWAY_SECRET and not _flag("GATEWAY_NO_SECRET_ACK", False):
+        sys.exit("Gateway mode in production without GATEWAY_SECRET: your app cannot tell gate traffic from a "
+                 "request sent straight to it, so anyone who can reach the app's address bypasses the gate. "
+                 "Refusing to start. Set GATEWAY_SECRET (32+ random chars) and have your app reject requests "
+                 "without a matching X-Fortress-Auth header; or, if the app is network-isolated, set "
+                 "GATEWAY_NO_SECRET_ACK=true.")

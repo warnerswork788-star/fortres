@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-os.environ.setdefault("SERVER_SECRET", "t" * 64)
+os.environ.setdefault("SERVER_SECRET", "test-fortress-server-secret-0123456789abcdef")
 os.environ.setdefault("FORTRESS_DATA_DIR", tempfile.mkdtemp())
 os.environ.setdefault("ALLOWED_HOSTS", "127.0.0.1")
 os.environ.setdefault("COOKIE_SECURE", "false")
