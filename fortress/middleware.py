@@ -15,13 +15,15 @@ from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, A
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT,
-    TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, log)
+    TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, store_down)
 from .stores import (StoreDown, store)
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN)
 from .feeds import Feeds
 from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, client_addr, client_ip, cookie_value,
-    forced_request, hostname, parse_headers, security_headers, strike, suspicious)
+    forced_request, hostname, mfa_ok, parse_headers, security_headers, strike, suspicious)
+from . import totp as _totp
+from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
 from .admin_api import (_in_nets, admin)
@@ -282,6 +284,13 @@ class Fortress:
                 await hit(1, "no-clearance")
                 return 401, "Clearance required."
             ctx["sid"] = sid
+        # Second factor: a valid session alone is not enough for a TOTP-protected app path -- require a valid,
+        # session-bound MFA cookie (minted at SEC/totp after a correct code). The gate's own endpoints are never
+        # `upstream`, so the step-up page and its verify stay reachable while the app path is held back.
+        if sid and upstream and _totp.enabled() and _totp.required(path):
+            mfa = cookie_value(h.get("cookie", ""), MFA_COOKIE_NAME)
+            if not (mfa and mfa_ok(mfa, sid)):
+                return ("totp",)
         # One solved challenge must not be shareable across a botnet: cap per session, on every path.
         # Sliding window (like the per-IP limit): no double allowance around a minute boundary.
         if sid and g("rt_prev") * (1 - (now % 60) / 60) + g("rt") > SESSION_RATE_MAX:
@@ -426,10 +435,21 @@ class Fortress:
                 return await answer(401)
             body = GATE_PAGE.replace("__N__", scope["state"]["nonce"])
             return await HTMLResponse(body, status_code=401)(scope, None, send)
+        if verdict and verdict[0] == "totp":
+            # Forward-auth proxies serve their own page via an internal redirect on 401; in gateway mode we
+            # answer with the step-up page so the browser can present the second factor.
+            if nginx:
+                return await answer(401)
+            from .routes import TOTP_PAGE
+            body = TOTP_PAGE.replace("__N__", scope["state"]["nonce"])
+            return await HTMLResponse(body, status_code=401)(scope, None, send)
         if verdict:
             return await answer(verdict[0], verdict[1], retry=verdict[2] if len(verdict) > 2 else None)
         out = {"X-Fortress-Verified": verified_value(ctx)}
         out["X-Fortress-Crawler"] = ctx.get("crawler") or "none"   # always set: no gap for the proxy to fill
+        fp = _fingerprint.observe(view)        # JA4H of the original request (reconstructed from the proxy's copy)
+        if fp:
+            out["X-Fortress-JA4H"] = fp
         if GATEWAY_SECRET:
             out["X-Fortress-Auth"] = GATEWAY_SECRET
         return await answer(200, headers=out)
@@ -594,6 +614,10 @@ class Fortress:
         record_verdict(verdict[0] if verdict else None)
         if verdict and verdict[0] == "challenge":
             return await gate_page(scope, send_w)
+        if verdict and verdict[0] == "totp":
+            from .routes import TOTP_PAGE
+            body = TOTP_PAGE.replace("__N__", scope["state"]["nonce"])
+            return await HTMLResponse(body, status_code=401)(scope, receive, send_w)
         if verdict:
             return await reject(*verdict)
         scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input

@@ -1,0 +1,104 @@
+"""Fortress: JA4H request fingerprinting. Part of the fortress package; see fortress_app.py.
+
+Computes a JA4H fingerprint (the FoxIO open standard) of each forwarded request and passes it to your app as
+`X-Fortress-JA4H`, and logs/metrics it. A JA4H summarises the *shape* of an HTTP request -- method, version,
+whether a cookie and referer are present, how many headers there are, the Accept-Language, the ordered header
+names, and the cookie field names -- independently of the values. Automation tools (curl, python-requests, Go's
+net/http, headless frameworks) each emit a characteristic shape that differs from a real browser's, so the
+fingerprint is a strong signal for correlation, SIEM rules and threat-intel feeds even when the User-Agent is
+spoofed.
+
+Fortress does not ban on the fingerprint by default: UA-vs-shape heuristics cause false positives on unusual but
+legitimate clients, and the right place to act on a fingerprint is your app, a WAF, or a SIEM that can weigh it
+against everything else. Fortress computes it, exposes it, and -- as a mild, false-positive-safe signal -- counts
+requests whose shape is inconsistent with a mainstream browser they claim to be, so you can alert on a spike.
+
+Format:  ja4h_a _ ja4h_b _ ja4h_c _ ja4h_d
+  a = method[2] + version[2] + (cookie? c:n) + (referer? r:n) + header-count[2] + accept-language[4 or 0000]
+  b = first 12 hex of SHA-256 of the header names, in order, excluding cookie and referer
+  c = first 12 hex of SHA-256 of the cookie field names, sorted (000000000000 if no cookie)
+  d = first 12 hex of SHA-256 of the cookie "name=value" fields, sorted (000000000000 if no cookie)
+"""
+from __future__ import annotations
+import hashlib
+
+from .observability import METRICS
+
+_ZERO = "000000000000"
+# Tokens that only ever appear in a real browser's User-Agent for a mainstream engine.
+_BROWSER_UA = ("mozilla/",)
+_BROWSER_HINT = ("chrome/", "firefox/", "safari/", "edg/", "edge/", "opr/", "gecko")
+
+
+def _sha12(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def ja4h(scope):
+    """The JA4H fingerprint string for an ASGI request scope."""
+    method = scope.get("method", "")
+    http_version = scope.get("http_version", "1.1")
+    ver = {"1.0": "10", "1.1": "11", "2": "20", "2.0": "20", "3": "30", "3.0": "30"}.get(http_version, "11")
+    names, cookie_hdr, has_cookie, has_referer, lang = [], "", False, False, "0000"
+    for k, v in scope.get("headers", []):
+        name = k.decode("latin1").lower()
+        if name == "cookie":
+            has_cookie = True
+            cookie_hdr = v.decode("latin1")
+            continue
+        if name == "referer":
+            has_referer = True
+            continue
+        names.append(name)
+        if name == "accept-language":
+            val = v.decode("latin1").strip().lower()
+            lang = (val[:4] + "0000")[:4] if val else "0000"
+    count = min(len(names) + has_cookie + has_referer, 99)
+    a = "%s%s%s%s%02d%s" % ((method[:2].lower() or "xx"), ver, "c" if has_cookie else "n",
+                            "r" if has_referer else "n", count, lang)
+    b = _sha12(",".join(names))
+    if has_cookie:
+        fields = [p.strip() for p in cookie_hdr.split(";") if p.strip()]
+        cnames = sorted(f.split("=", 1)[0].strip() for f in fields)
+        c = _sha12(",".join(cnames))
+        d = _sha12(",".join(sorted(fields)))
+    else:
+        c = d = _ZERO
+    return "%s_%s_%s_%s" % (a, b, c, d)
+
+
+def _claims_browser(h):
+    ua = h.get("user-agent", "").lower()
+    return ua.startswith(_BROWSER_UA) and any(t in ua for t in _BROWSER_HINT)
+
+
+def browser_inconsistent(h):
+    """True when the request claims a mainstream browser (User-Agent) but is missing header fields every such
+    browser sends on a normal request -- a cheap tell for an off-the-shelf tool wearing a browser's User-Agent.
+    Deliberately conservative (never the basis for a ban here): only flags a claimed browser with NO Accept
+    header or NO Accept-Language, which real Chrome/Firefox/Safari/Edge always send."""
+    if not _claims_browser(h):
+        return False
+    return not h.get("accept") or not h.get("accept-language")
+
+
+def _first(scope, want):
+    """First value of a header from a raw ASGI scope, lower-cased, '' if absent."""
+    for k, v in scope.get("headers", []):
+        if k.decode("latin1").lower() == want:
+            return v.decode("latin1").strip().lower()
+    return ""
+
+
+def observe(scope):
+    """Compute the fingerprint, record a metric, and return it for forwarding. Never raises."""
+    try:
+        h = {"user-agent": _first(scope, "user-agent"), "accept": _first(scope, "accept"),
+             "accept-language": _first(scope, "accept-language")}
+        fp = ja4h(scope)
+        METRICS.inc("fortress_fingerprint_total",
+                    browser="claimed" if _claims_browser(h) else "other",
+                    shape="inconsistent" if browser_inconsistent(h) else "ok")
+        return fp
+    except Exception:       # noqa: BLE001 - fingerprinting is best-effort; never break a request over it
+        return ""

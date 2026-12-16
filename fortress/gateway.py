@@ -9,12 +9,15 @@ import time
 from fastapi.responses import HTMLResponse
 from urllib.parse import urlsplit
 from .config import (ALLOWED_HOSTS, COOKIE_SECURE, FAIL_OPEN, GATEWAY_OPEN_PATHS, GATEWAY_SECRET, GATEWAY_TIMEOUT,
-    LOGIN_MAX_BODY, LOGIN_WINDOW, MAX_HEADER_BYTES, SEC, UPSTREAM_SOCKET, UPSTREAM_URL, WS_IDLE_TIMEOUT, WS_MAX_MESSAGE, WS_RATE_MAX, _PLAIN_PATH,
+    LOGIN_MAX_BODY, LOGIN_WINDOW, MAX_HEADER_BYTES, SEC, UPSTREAM_CA, UPSTREAM_CLIENT_CERT, UPSTREAM_CLIENT_KEY,
+    UPSTREAM_SOCKET, UPSTREAM_TLS_VERIFY, UPSTREAM_URL, WS_IDLE_TIMEOUT, WS_MAX_MESSAGE, WS_RATE_MAX, _PLAIN_PATH,
     log)
 from .observability import (gauge, upstream_down)
 from .helpers import (BAN_CACHE, SlidingCount, client_addr, client_ip, hostname, safe_strike)
 from .stores import StoreDown
 from . import login as _login
+from . import breach as _breach
+from . import fingerprint as _fingerprint
 
 class UpstreamBroke(Exception):
     """Your app's connection failed after its response had started: the client connection is just closed."""
@@ -73,6 +76,20 @@ class _UpstreamResponse:
         await self.pool.release(self.conn, reuse=self.done)
 
 
+def upstream_ssl_context():
+    """TLS context for connecting to an https/wss backend: verify it against UPSTREAM_CA (or the system trust
+    store), optionally present a client certificate for mutual TLS, and -- dev only, refused in production --
+    skip verification. Shared by the HTTP client and the WebSocket relay so both enforce the same policy."""
+    import ssl
+    ctx = ssl.create_default_context(cafile=UPSTREAM_CA or None)
+    if UPSTREAM_CLIENT_CERT:
+        ctx.load_cert_chain(UPSTREAM_CLIENT_CERT, keyfile=UPSTREAM_CLIENT_KEY or None)
+    if not UPSTREAM_TLS_VERIFY:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 class Upstream:
     """Small keep-alive HTTP/1.1 client for gateway mode (h11 over asyncio streams). It replaced httpx here:
     httpx's connection pool checked every pooled socket with a system call on each request, which capped
@@ -89,8 +106,7 @@ class Upstream:
 
     async def _open(self):
         if self.tls and self.ssl is None:
-            import ssl
-            self.ssl = ssl.create_default_context()
+            self.ssl = upstream_ssl_context()
         try:
             if self.uds:
                 r, w = await asyncio.wait_for(asyncio.open_unix_connection(self.uds, limit=1 << 20), 5)
@@ -247,6 +263,9 @@ def forward_headers(scope, ctx, drop=()):
             (b"x-fortress-verified", verified_value(ctx).encode())]
     # Always present ("none" for people): proxies that copy headers then never leave a gap a client could fill.
     out.append((b"x-fortress-crawler", (ctx.get("crawler") or "none").encode()))
+    fp = _fingerprint.observe(scope)        # JA4H request fingerprint, for your app / SIEM / WAF
+    if fp:
+        out.append((b"x-fortress-ja4h", fp.encode()))
     if GATEWAY_SECRET:
         out.append((b"x-fortress-auth", GATEWAY_SECRET.encode()))
     return out
@@ -275,13 +294,27 @@ async def proxy(scope, receive, send, reject, ctx):
         content = body()
 
     acct, sign_in = None, _login.is_login(scope["path"], scope["method"])
-    if sign_in:     # read the (small) sign-in form to learn the account, then forward exactly those bytes
+    register = _breach.is_register(scope["path"], scope["method"])
+    if sign_in or register:     # read the (small) form to inspect it, then forward exactly those bytes
         raw = b""
         if content is not None:
             async for chunk in content:
                 raw += chunk
                 if len(raw) > LOGIN_MAX_BODY:
                     return await reject(413, "Payload too large.")
+        ctype = next((v.decode("latin1") for k, v in hin if k == b"content-type"), "")
+        if register:
+            # Screen any password the visitor is SETTING before it reaches the app (NIST 800-63B). Refuse a
+            # breached or trivially weak one. Never touches the login/account path, so a store outage here does
+            # not matter -- the screen is independent of the security store.
+            try:
+                why = await _breach.check(raw, ctype, scope.get("query_string", b""), client_ip(scope),
+                                          scope["path"])
+            except Exception:       # noqa: BLE001 - screening must never 500 a registration
+                why = None
+            if why:
+                return await reject(422, "That password can't be used: %s. Please choose a different one." % why)
+    if sign_in:
         try:
             name = _login.account_name(raw, next((v.decode("latin1") for k, v in hin if k == b"content-type"), ""),
                                         scope.get("query_string", b""))
@@ -301,6 +334,8 @@ async def proxy(scope, receive, send, reject, ctx):
         if not ok:
             return await reject(429, "Too many failed sign-ins for this account. Try again later, or from a "
                                      "device that signed in to it before.", LOGIN_WINDOW)
+    if sign_in or register:
+        # The body was buffered to inspect it; forward exactly those bytes with a matching Content-Length.
         out = [(k, v) for k, v in out if k != b"content-length"] + [(b"content-length", str(len(raw)).encode())]
 
         async def once():
@@ -390,6 +425,8 @@ async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
     try:
         if UPSTREAM_SOCKET:
             up = await unix_connect(UPSTREAM_SOCKET, uri, **opts)
+        elif base.scheme == "https":
+            up = await connect(uri, proxy=None, ssl=upstream_ssl_context(), **opts)   # mutual TLS / private CA
         else:
             up = await connect(uri, proxy=None, **opts)
     except (OSError, asyncio.TimeoutError, WebSocketException) as e:

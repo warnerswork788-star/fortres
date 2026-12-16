@@ -265,6 +265,53 @@ def test_refuses_weak_secret_in_production():
     assert _import_with(SERVER_SECRET=_STRONG, **_PROD).returncode == 0     # strong secret starts
 
 
+# ---------------------------------------------------------------- key rotation (SERVER_SECRET_OLD)
+_ROT = """
+import os
+os.environ["ALLOWED_HOSTS"]="localhost"; os.environ["COOKIE_SECURE"]="false"
+os.environ["SERVER_SECRET"]=%r
+import fortress_app as F
+tok, _ = F.issue_session("UA", "1.2.3.4")           # issued under the primary key
+print("TOKEN", tok)
+"""
+_VERIFY = """
+import os
+os.environ["ALLOWED_HOSTS"]="localhost"; os.environ["COOKIE_SECURE"]="false"
+os.environ["SERVER_SECRET"]=%r
+os.environ["SERVER_SECRET_OLD"]=%r
+import fortress_app as F
+print("OK" if F.check_session(%r, "UA", "1.2.3.4", None) else "FAIL")
+"""
+_OLD = "old-secret-" + "AbCdEf90" * 4                 # 43 chars, strong
+_NEW = "new-secret-" + "Zq7xWv21" * 4
+
+
+def _run(src):
+    return subprocess.run([sys.executable, "-c", src], cwd=ROOT, capture_output=True, text=True,
+                          env=dict(os.environ)).stdout
+
+
+def test_rotation_old_cookie_still_verifies():
+    tok = [l[6:] for l in _run(_ROT % _OLD).splitlines() if l.startswith("TOKEN ")][0]
+    # after rotation: new primary, old key retired to SERVER_SECRET_OLD -> old cookie keeps working
+    assert "OK" in _run(_VERIFY % (_NEW, _OLD, tok))
+    # new cookies verify too (primary signs)
+    newtok = [l[6:] for l in _run(_ROT % _NEW).splitlines() if l.startswith("TOKEN ")][0]
+    assert "OK" in _run(_VERIFY % (_NEW, _OLD, newtok))
+
+
+def test_rotation_dropping_old_key_rejects_old_cookie():
+    tok = [l[6:] for l in _run(_ROT % _OLD).splitlines() if l.startswith("TOKEN ")][0]
+    # once the old key is gone from the keyring entirely, its cookies no longer verify
+    assert "FAIL" in _run(_VERIFY % (_NEW, "", tok))
+
+
+def test_rotation_refuses_short_retired_key():
+    p = _import_with(SERVER_SECRET=_STRONG, SERVER_SECRET_OLD="tooshort", ALLOWED_HOSTS="localhost",
+                     COOKIE_SECURE="false")
+    assert p.returncode != 0 and "SERVER_SECRET_OLD" in p.stderr
+
+
 def test_refuses_fail_open_in_production_without_ack():
     assert _import_with(SERVER_SECRET=_STRONG, FAIL_OPEN="true", **_PROD).returncode != 0
     assert _import_with(SERVER_SECRET=_STRONG, FAIL_OPEN="true", FAIL_OPEN_ACK="true", **_PROD).returncode == 0

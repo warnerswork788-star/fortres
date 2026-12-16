@@ -105,13 +105,11 @@ def _multipart_pairs(body, content_type):
     return pairs
 
 
-def account_name(body, content_type, query=b""):
-    """The account a sign-in request is for, from a form, JSON or multipart body AND the query string. None when
-    nothing names a login field (an unrecognised content type included). Raises MalformedLogin when the body is
-    declared as a known login format but cannot be parsed, or when more than one distinct account is named across
-    the body and the query (parameter pollution). The query is read because frameworks that merge query and body
-    parameters (Go's FormValue/ParseForm, Rails params, PHP $_REQUEST) would otherwise take the account from the
-    query while Fortress, reading only the body, counted nothing -- the distributed-guessing case the lock is for."""
+def _parse_pairs(body, content_type, query=b""):
+    """(key, value) string pairs from a form, JSON or multipart body AND the query string -- the exact, strict
+    parsing account_name judges on, factored out so the breached-password screen reads a request the same way
+    Fortress reads a sign-in (what we parse matches what a lenient backend parses). Raises MalformedLogin when a
+    declared known format cannot be parsed."""
     ctype = (content_type or "").split(";")[0].strip().lower()
     try:
         if ctype == "application/x-www-form-urlencoded":
@@ -134,6 +132,17 @@ def account_name(body, content_type, query=b""):
         raise
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise MalformedLogin("unparseable sign-in body") from None
+    return pairs
+
+
+def account_name(body, content_type, query=b""):
+    """The account a sign-in request is for, from a form, JSON or multipart body AND the query string. None when
+    nothing names a login field (an unrecognised content type included). Raises MalformedLogin when the body is
+    declared as a known login format but cannot be parsed, or when more than one distinct account is named across
+    the body and the query (parameter pollution). The query is read because frameworks that merge query and body
+    parameters (Go's FormValue/ParseForm, Rails params, PHP $_REQUEST) would otherwise take the account from the
+    query while Fortress, reading only the body, counted nothing -- the distributed-guessing case the lock is for."""
+    pairs = _parse_pairs(body, content_type, query)
     # Every distinct account the request could be read as (across all login fields, counting duplicates).
     seen = {field: None for field in LOGIN_FIELDS}
     candidates = set()
