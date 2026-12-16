@@ -6,15 +6,17 @@ import secrets
 import time
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, COOKIE_NAME, COOKIE_SECURE, EDGE, FAIL_OPEN,
-    GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, NOTES_PER_IP_HOUR, POW_BITS, SEC, SESSION_TTL, STRIKE_LIMIT, log)
+from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, ATTACK_SOFT, COOKIE_NAME, COOKIE_SECURE, EDGE,
+    FAIL_OPEN, GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, MFA_COOKIE_NAME, NOTES_PER_IP_HOUR, POW_BITS, SEC,
+    SESSION_TTL, STRIKE_LIMIT, TOTP_TTL, TOTP_TRY_MAX, log)
 from .observability import (METRICS)
 from .stores import (StoreDown, notes, store)
 from .networks import (HOSTING_BITS, owner_verdict)
-from .helpers import (sliding_incr, BadJSON, _eq, _h, _ua_hash, client_addr, client_ip, cookie_value, issue_session, pow_ok, read_json,
+from .helpers import (sliding_incr, BadJSON, _h, _h_valid, _ua_hash, client_addr, client_ip, cookie_value, issue_mfa, issue_session, pow_ok, read_json,
     safe_strike)
 from .gateway import (GATE_PAGE)
 from .middleware import (Fortress)
+from . import totp as _totp
 
 # redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
@@ -47,10 +49,18 @@ def _hosting_bits(scope):
 async def challenge(request: Request):
     ua = request.headers.get("user-agent", "")
     ts, rnd, d = int(time.time()), secrets.token_hex(8), POW_BITS
-    try:   # harder only when many SOLVED sessions were issued (never from challenge spam), max +3 bits (8x)
-        n = await sliding_incr("gm", 60, 0)     # sliding: the boost can't lapse at the start of each minute
+    try:   # adaptive: harder while the box is under pressure, max +3 bits (8x) so the verify bound stays valid.
+        # Two signals, whichever is higher: SOLVED sessions issued (mint flood), and recent strikes (an attack
+        # in progress). Both are sliding windows, so the boost can't lapse at the start of each minute, and the
+        # mint signal counts only issued sessions, never challenge spam.
+        n = await sliding_incr("gm", 60, 0)
+        s = await sliding_incr("gs", 60, 0)
+        boost = 0
         if n > GLOBAL_MINT_SOFT:
-            d += min(3, 1 + int(math.log2(n / GLOBAL_MINT_SOFT)))
+            boost = max(boost, 1 + int(math.log2(n / GLOBAL_MINT_SOFT)))
+        if s > ATTACK_SOFT:
+            boost = max(boost, 1 + int(math.log2(s / ATTACK_SOFT)))
+        d += min(3, boost)
     except StoreDown:
         pass
     if request.scope["state"].get("appeal"):
@@ -74,7 +84,7 @@ async def verify(request: Request):
             raise ValueError("bad fields")
         d = int(d_s)
         ok = (0 <= time.time() - int(ts_s) <= 120 and POW_BITS <= d <= POW_BITS + 3 + APPEAL_BITS + HOSTING_BITS
-              and _eq(sig, _h("ch", ts_s, rnd, d_s, _ua_hash(ua)))
+              and _h_valid(sig, "ch", ts_s, rnd, d_s, _ua_hash(ua))
               and pow_ok(ch, nonce, d))
     except Exception:
         ok = False
@@ -136,6 +146,43 @@ async def logout(request: Request):
         return JSONResponse({"detail": "Service unavailable."}, status_code=503)
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(COOKIE_NAME, path="/", secure=COOKIE_SECURE, httponly=True, samesite="strict")
+    return resp
+
+@app.post(SEC + "/totp")
+async def totp_verify(request: Request):
+    """Step up a verified session to MFA by submitting a valid TOTP code. The gate has already required a valid
+    session AND the CSRF header to reach here, so only a real same-origin browser gets this far. On success we
+    set a short-lived, session-bound MFA cookie; the code is entered once per step-up, not per request."""
+    if not _totp.enabled():
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    sid = request.scope["state"].get("sid")
+    if not sid:                 # no valid clearance: nothing to step up (the gate normally blocks this first)
+        return JSONResponse({"detail": "Clearance required."}, status_code=401)
+    ip = client_ip(request.scope)
+    try:   # cap code attempts per session so a stolen clearance cookie can't brute-force the 6 digits
+        if await sliding_incr("tf:" + sid, 300) > TOTP_TRY_MAX:
+            await safe_strike(ip, 3, "totp-bruteforce", SEC + "/totp", "s:" + sid)
+            return JSONResponse({"detail": "Too many attempts. Wait a few minutes."}, status_code=429)
+    except StoreDown:
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    try:
+        data = await read_json(request)
+        code = data.get("code", "")
+        if not isinstance(code, str) or len(code) > 16:
+            raise ValueError("bad code")
+    except Exception:
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    try:
+        ok = await _totp.verify(code)
+    except StoreDown:           # replay guard unavailable: never accept a code blind
+        log.error("TOTP refused: security store unavailable")
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    if not ok:
+        await safe_strike(ip, 2, "bad-totp", SEC + "/totp", "s:" + sid)
+        return JSONResponse({"detail": "Incorrect code."}, status_code=403)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(MFA_COOKIE_NAME, issue_mfa(sid, TOTP_TTL), max_age=TOTP_TTL, httponly=True,
+                    secure=COOKIE_SECURE, samesite="strict", path="/")
     return resp
 
 @app.get(SEC + "/csrf")
@@ -234,6 +281,42 @@ $("out").textContent=r.ok?(await r.json()).echo:"Error "+r.status;};
 </script></body></html>"""
 
 PAGE = PAGE.replace('"/security/', '"%s/' % SEC)
+
+# The second-factor step-up page (gateway mode): ensure a browser session (proof-of-work if needed, exactly like
+# the portal), then take a 6-digit code and POST it to SEC/totp. On success the MFA cookie is set and the page
+# reloads, which re-requests the protected path -- now allowed.
+TOTP_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Verification required</title>
+<style nonce="__N__">body{font-family:system-ui,sans-serif;max-width:24rem;margin:3rem auto;padding:0 1rem}
+input{font-size:1.4rem;letter-spacing:.3em;width:100%;padding:.5rem;box-sizing:border-box}
+button{margin-top:1rem;padding:.6rem 1rem}#st{color:#555}</style></head><body>
+<h1>Second factor</h1><p id="st">Verifying browser…</p>
+<div id="ap" hidden><p>Enter the 6-digit code from your authenticator app.</p>
+<input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="123456" aria-label="Authentication code">
+<button id="go">Verify</button><p id="err" role="alert"></p></div>
+<script nonce="__N__">
+const $=i=>document.getElementById(i);
+const lz=b=>{let n=0;for(const x of new Uint8Array(b)){if(x===0){n+=8;continue}return n+Math.clz32(x)-24}return n};
+async function solve(c,d){const e=new TextEncoder();
+for(let n=0;;n++){if(lz(await crypto.subtle.digest("SHA-256",e.encode(c+":"+n)))>=d)return String(n);}}
+let csrf="";
+async function start(){
+const t=await fetch("/security/csrf");
+if(t.ok){const j=await t.json();if(j.csrf){csrf=j.csrf;return;}}
+for(let i=0;i<3;i++){
+const c=await (await fetch("/security/challenge")).json();
+const r=await fetch("/security/verify",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty),env:{wd:navigator.webdriver===true,hl:/Headless/.test(navigator.userAgent)}})});
+const j=await r.json();if(r.ok){csrf=j.csrf;return;}if(!j.retry)throw 0;}
+throw 0;}
+start().then(()=>{$("st").textContent="";$("ap").hidden=false;$("code").focus();}).catch(()=>{$("st").textContent="Verification failed.";});
+$("go").onclick=async()=>{$("err").textContent="";
+const r=await fetch("/security/totp",{method:"POST",
+headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify({code:$("code").value.trim()})});
+if(r.ok){location.reload();}else{const j=await r.json().catch(()=>({}));$("err").textContent=j.detail||("Error "+r.status);}};
+</script></body></html>"""
+
+TOTP_PAGE = TOTP_PAGE.replace('"/security/', '"%s/' % SEC)
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):

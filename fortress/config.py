@@ -65,10 +65,36 @@ SECRET = _secret.encode("utf-8", "surrogatepass")
 # and SERVER_SECRET keys every session cookie and ban signature -- guess it and an attacker forges them. Warn (not
 # refuse: the operator set it deliberately, as with ALLOWED_HOSTS='*') so a weak secret can't pass unnoticed.
 _WEAK_SECRETS = {"changeme", "secret", "password", "please-change-me", "your-secret-here", "test", "0" * 32}
-if len(set(_secret)) < 8 or _secret.strip().lower() in _WEAK_SECRETS:
+
+def _looks_weak(s):
+    return len(set(s)) < 8 or s.strip().lower() in _WEAK_SECRETS
+
+if _looks_weak(_secret):
     log.warning("SERVER_SECRET looks weak (few distinct characters or a known placeholder). It keys every session "
                 "and ban signature; a guessable value lets an attacker forge them. Use 32+ random characters, e.g. "
                 "`python -c \"import secrets; print(secrets.token_urlsafe(48))\"`.")
+
+# Key rotation: SERVER_SECRET is always the PRIMARY -- everything is signed with it. SERVER_SECRET_OLD may list
+# one or more RETIRED secrets (comma-separated) that are no longer used to sign but are still accepted when
+# verifying session cookies and proof-of-work challenges. This lets a leaked or ageing secret be rotated out
+# with no downtime: set the new value in SERVER_SECRET, move the previous one into SERVER_SECRET_OLD, and
+# already-issued cookies keep working until they expire (SESSION_TTL); drop the old value once they have. A
+# retired key that is weak or short is still forgeable, so each is held to the same bar as the primary.
+_old_secrets = [x.strip() for x in os.getenv("SERVER_SECRET_OLD", "").split(",") if x.strip()]
+for _o in _old_secrets:
+    if len(_o) < 32:
+        sys.exit("Each SERVER_SECRET_OLD entry must be 32+ chars (a retired key can still forge cookies). "
+                 "Refusing to start.")
+    if _looks_weak(_o):
+        log.warning("A SERVER_SECRET_OLD entry looks weak. Retired keys still verify cookies and challenges; a "
+                    "guessable one lets an attacker forge them. Drop it as soon as its cookies have expired.")
+# Verification keyring: primary first, then retired keys, de-duplicated, order preserved. Signing always uses
+# SECRET (SECRETS[0]); verification tries each until one matches (constant-time per compare).
+SECRETS = []
+for _s in [_secret] + _old_secrets:
+    _b_s = _s.encode("utf-8", "surrogatepass")
+    if _b_s not in SECRETS:
+        SECRETS.append(_b_s)
 
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
@@ -114,6 +140,7 @@ BIND_IP = _flag("BIND_IP", False)
 TRUST_UNIX = _flag("TRUST_UNIX_SOCKET", False)
 GLOBAL_RATE_MAX = _int("GLOBAL_RATE_MAX", 500, 1)     # unauthenticated requests/sec, all IPs combined
 GLOBAL_MINT_SOFT = _int("GLOBAL_MINT_SOFT", 300, 1)   # sessions minted/min before PoW gets harder
+ATTACK_SOFT = _int("ATTACK_SOFT", 200, 1)             # strikes/min (attack pressure) before PoW gets harder
 SOFT_LIMIT = _int("SOFT_LIMIT", 30, 1)                # browser-forced hits/min before a short throttle
 SOFT_TTL = 60
 FORCED_RATE_MAX = _int("FORCED_RATE_MAX", 20, 1)      # per window, browser-forced requests only (own bucket)
@@ -245,6 +272,25 @@ GATEWAY_SECRET = os.getenv("GATEWAY_SECRET", "")
 UPSTREAM_SOCKET = os.getenv("UPSTREAM_UNIX_SOCKET", "").strip()
 if UPSTREAM_SOCKET and not GATEWAY:
     sys.exit("UPSTREAM_UNIX_SOCKET needs UPSTREAM_URL too (its host is sent as the Host header, e.g. http://app).")
+
+# mTLS to the backend (gateway mode, https upstream). The X-Fortress-Auth header proves a request came through
+# Fortress only to an app that is already reachable; mutual TLS proves it at the transport, so an app on a shared
+# network cannot be reached by anyone who does not hold a client certificate Fortress trusts. UPSTREAM_CLIENT_CERT
+# (+ _KEY) is the certificate Fortress presents; UPSTREAM_CA verifies the backend against a private CA. Turning
+# verification off is for development only and is refused in production.
+_UPSTREAM_TLS = GATEWAY and urlsplit(UPSTREAM_URL).scheme == "https"
+UPSTREAM_CA = os.getenv("UPSTREAM_CA", "").strip()
+UPSTREAM_CLIENT_CERT = os.getenv("UPSTREAM_CLIENT_CERT", "").strip()
+UPSTREAM_CLIENT_KEY = os.getenv("UPSTREAM_CLIENT_KEY", "").strip()
+UPSTREAM_TLS_VERIFY = _flag("UPSTREAM_TLS_VERIFY", True)
+for _label, _path in (("UPSTREAM_CA", UPSTREAM_CA), ("UPSTREAM_CLIENT_CERT", UPSTREAM_CLIENT_CERT),
+                      ("UPSTREAM_CLIENT_KEY", UPSTREAM_CLIENT_KEY)):
+    if _path and not os.path.isfile(_path):
+        sys.exit("%s is set to %r, which is not a readable file." % (_label, _path))
+if (UPSTREAM_CA or UPSTREAM_CLIENT_CERT or not UPSTREAM_TLS_VERIFY) and not _UPSTREAM_TLS:
+    sys.exit("UPSTREAM_CA / UPSTREAM_CLIENT_CERT / UPSTREAM_TLS_VERIFY apply only to an https UPSTREAM_URL.")
+if UPSTREAM_CLIENT_KEY and not UPSTREAM_CLIENT_CERT:
+    sys.exit("UPSTREAM_CLIENT_KEY needs UPSTREAM_CLIENT_CERT (the certificate that goes with the key).")
 # Search engines (verified by reverse + forward DNS, never by User-Agent alone) may read pages without the check.
 VERIFIED_CRAWLERS = _flag("VERIFIED_CRAWLERS", True)
 CRAWLER_DNS_MAX = _int("CRAWLER_DNS_MAX", 60, 0)          # DNS verifications per minute per process
@@ -334,6 +380,73 @@ LOGIN_ACCOUNT_MAX = _int("LOGIN_ACCOUNT_MAX", 10, 1)         # failures per acco
 LOGIN_VISITOR_MAX = _int("LOGIN_VISITOR_MAX", 20, 1)         # failures per visitor (any accounts) before a ban
 LOGIN_MAX_BODY = 65536                                       # sign-in forms are small; larger ones are refused
 
+# Breached-password screening (gateway mode). On a request that SETS a password (sign-up, change-password) to a
+# REGISTER_PATHS path, Fortress reads the password field and refuses to forward the request if the password is
+# known-breached or trivially weak -- NIST SP 800-63B's "screen new passwords against known-compromised lists".
+# Login is never screened (refusing a breached-but-real password there would lock the legitimate owner out).
+# k-anonymity: only the first 5 hex chars of the password's SHA-1 ever leave the box (the HIBP range API);
+# the password itself never does. A built-in common-password list catches the worst offenders with no network.
+BREACH_CHECK = _flag("BREACH_CHECK", False)
+REGISTER_PATHS = tuple(x.strip() for x in os.getenv("REGISTER_PATHS", "").split(",") if x.strip())
+for _p in REGISTER_PATHS:
+    if not _OPEN_RE.fullmatch(_p):
+        sys.exit("REGISTER_PATHS entries must be plain paths like /signup (got %r)." % _p)
+if REGISTER_PATHS and not BREACH_CHECK:
+    sys.exit("REGISTER_PATHS is set but BREACH_CHECK is off. Set BREACH_CHECK=true to screen passwords on those "
+             "paths, or unset REGISTER_PATHS.")
+if BREACH_CHECK and not REGISTER_PATHS:
+    sys.exit("BREACH_CHECK=true needs REGISTER_PATHS (the sign-up / change-password paths to screen).")
+if BREACH_CHECK and not GATEWAY:
+    sys.exit("BREACH_CHECK needs gateway mode (UPSTREAM_URL): Fortress must see the password-setting request.")
+PASSWORD_FIELDS = tuple(x.strip() for x in os.getenv(
+    "PASSWORD_FIELDS", "password,passwd,pass,new_password,newPassword,password1").split(",") if x.strip())
+BREACH_API = os.getenv("BREACH_API", "https://api.pwnedpasswords.com/range/").strip()
+if BREACH_CHECK and not (BREACH_API.startswith("https://") or BREACH_API.startswith("http://")):
+    sys.exit("BREACH_API must be an http(s) URL ending in the range path, e.g. https://api.pwnedpasswords.com/range/")
+BREACH_MIN_COUNT = _int("BREACH_MIN_COUNT", 1, 1)            # reject a password seen in >= this many breaches
+BREACH_MIN_LENGTH = _int("BREACH_MIN_LENGTH", 8, 1, 1024)   # NIST floor: refuse shorter new passwords
+BREACH_FAIL_OPEN = _flag("BREACH_FAIL_OPEN", True)          # HIBP unreachable -> allow (availability) vs refuse
+BREACH_TIMEOUT = _int("BREACH_TIMEOUT", 3, 1, 30)           # seconds to wait for the HIBP range API
+
+# Second factor at the gate (TOTP, RFC 6238). TOTP_SECRETS is a comma-separated list of base32 secrets (one per
+# authorised person, provisioned as an authenticator `otpauth://` URI). When set, a request to a TOTP_PATHS path
+# needs a valid 6-digit code on top of a valid browser session; Fortress then issues a short-lived, session-bound
+# MFA cookie so the code is entered once per step-up. Fortress keeps no user database -- the operator holds the
+# secrets. Enforced in gateway/forward-auth mode (Fortress must sit in the request path).
+TOTP_SECRETS = tuple(x.strip() for x in os.getenv("TOTP_SECRETS", "").split(",") if x.strip())
+TOTP_PATHS = tuple(x.strip() for x in os.getenv("TOTP_PATHS", "").split(",") if x.strip())
+for _p in TOTP_PATHS:
+    if not _OPEN_RE.fullmatch(_p):
+        sys.exit("TOTP_PATHS entries must be plain paths like /admin (got %r)." % _p)
+TOTP_DIGITS = _int("TOTP_DIGITS", 6, 6, 8)
+TOTP_STEP = _int("TOTP_STEP", 30, 10, 120)                  # seconds per code
+TOTP_TTL = _int("TOTP_TTL", 43200, 60)                      # how long an MFA step-up lasts (default 12h)
+TOTP_TRY_MAX = _int("TOTP_TRY_MAX", 10, 1)                  # code attempts per session before a short lockout
+if TOTP_SECRETS:
+    for _s in TOTP_SECRETS:
+        try:
+            __import__("base64").b32decode(_s.upper() + "=" * (-len(_s) % 8))
+        except Exception:
+            sys.exit("Each TOTP_SECRETS entry must be base32 (an authenticator secret). Refusing to start.")
+    if not EDGE:
+        sys.exit("TOTP_SECRETS needs gateway or forward-auth mode: Fortress must be in the request path to "
+                 "enforce the second factor.")
+    if not TOTP_PATHS:
+        sys.exit("TOTP_SECRETS is set but TOTP_PATHS is empty: name the paths that require the second factor, "
+                 "e.g. TOTP_PATHS=/admin,/settings (use '/' to protect everything behind the gate).")
+elif TOTP_PATHS:
+    sys.exit("TOTP_PATHS is set but TOTP_SECRETS is empty: add the authenticator secret(s) to enable the "
+             "second factor, or unset TOTP_PATHS.")
+MFA_COOKIE_NAME = "__Host-zt_mfa" if COOKIE_SECURE else "zt_mfa"
+
+# Tamper-evident audit log. When AUDIT_LOG is a writable path, every security event is also appended there as a
+# keyed hash-chained JSON line: each record carries the MAC of the one before it, so a line cannot be edited,
+# reordered or removed without breaking the chain -- detectable by `python -m tools.verify_audit`. The chain is
+# keyed with SERVER_SECRET, so an attacker who gains write access to the file still cannot forge a valid
+# continuation. The chain is per process (uvicorn workers each keep their own), so the path is suffixed with a
+# short instance id; point AUDIT_LOG at a directory's file and expect one file per worker.
+AUDIT_LOG = os.getenv("AUDIT_LOG", "").strip()
+
 # Production enforcement: the warnings above let a careless operator ship a bypass anyway. On a real,
 # internet-facing deployment (COOKIE_SECURE on and ALLOWED_HOSTS not purely local) the three dangerous
 # configs are REFUSED, not just warned -- each with an explicit, documented escape hatch so a deliberate
@@ -341,7 +454,7 @@ LOGIN_MAX_BODY = 65536                                       # sign-in forms are
 _local_only = bool(ALLOWED_HOSTS) and all(_is_local_host(h) for h in ALLOWED_HOSTS)
 PRODUCTION = COOKIE_SECURE and not _local_only
 if PRODUCTION:
-    if len(set(_secret)) < 8 or _secret.strip().lower() in _WEAK_SECRETS:
+    if _looks_weak(_secret):
         sys.exit("SERVER_SECRET is too weak for a production deployment (few distinct characters or a known "
                  "placeholder). It keys every session and ban signature. Refusing to start. Use 32+ random "
                  "characters: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
@@ -355,3 +468,8 @@ if PRODUCTION:
                  "Refusing to start. Set GATEWAY_SECRET (32+ random chars) and have your app reject requests "
                  "without a matching X-Fortress-Auth header; or, if the app is network-isolated, set "
                  "GATEWAY_NO_SECRET_ACK=true.")
+    if _UPSTREAM_TLS and not UPSTREAM_TLS_VERIFY and not _flag("UPSTREAM_TLS_VERIFY_ACK", False):
+        sys.exit("UPSTREAM_TLS_VERIFY=false in production: Fortress would not verify your backend's TLS "
+                 "certificate, so a machine-in-the-middle could impersonate the app. Refusing to start. Use a "
+                 "real certificate (UPSTREAM_CA for a private CA); only if you accept the risk, set "
+                 "UPSTREAM_TLS_VERIFY_ACK=true.")

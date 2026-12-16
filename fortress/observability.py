@@ -9,6 +9,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 from .config import (CTRL_ALL, FAIL_OPEN, UPSTREAM_URL, _int, log)
+from .audit import AUDIT
 
 METRICS_TOKEN = os.getenv("METRICS_TOKEN", "")
 if METRICS_TOKEN and len(METRICS_TOKEN) < 32:
@@ -174,5 +175,9 @@ def upstream_down(why):
 
 
 def security_event(kind, level, msg, *args, **fields):
-    """Log line with structured fields (LOG_FORMAT=json puts them under "event")."""
-    log.log(level, msg, *args, extra={"ev": dict(fields, type=kind)})
+    """Log line with structured fields (LOG_FORMAT=json puts them under "event"). When an audit log is
+    configured, the same event is appended to the tamper-evident hash chain."""
+    ev = dict(fields, type=kind)
+    log.log(level, msg, *args, extra={"ev": ev})
+    if AUDIT.enabled:
+        AUDIT.record(ev)

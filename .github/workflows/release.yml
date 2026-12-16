@@ -1,6 +1,7 @@
 # On a version tag (git tag v18 && git push origin v18): build the image, publish it to GitHub's container registry
 # with an SBOM and build provenance, sign it with Sigstore (keyless: the signature names this repository's workflow,
-# no key to steal), then verify the signature. Check an image yourself:
+# no key to steal), then verify the signature AND that the SLSA provenance and SBOM attestations are present and
+# signed by this workflow (a release that can't prove its own supply chain fails). Check an image yourself:
 #   cosign verify ghcr.io/OWNER/REPO@sha256:... \
 #     --certificate-identity-regexp '^https://github.com/OWNER/REPO/.github/workflows/release.yml@refs/tags/v' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
@@ -62,8 +63,21 @@ jobs:
         env:
           IMAGE: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
           ID: https://github.com/${{ github.workflow_ref }}
+          ISSUER: https://token.actions.githubusercontent.com
         run: |
           cosign sign --yes "$IMAGE"
+          # Verify the signature...
           cosign verify "$IMAGE" --certificate-identity "$ID" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
-          echo "Signed: $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+            --certificate-oidc-issuer "$ISSUER" > /dev/null
+          # ...and that the SLSA build provenance and SBOM attestations are present and signed by this workflow,
+          # so a release can never ship unsigned or without its supply-chain attestations (fail-closed release).
+          cosign verify-attestation "$IMAGE" --type slsaprovenance \
+            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/" \
+            --certificate-oidc-issuer "$ISSUER" > /dev/null
+          cosign verify-attestation "$IMAGE" --type spdxjson \
+            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/" \
+            --certificate-oidc-issuer "$ISSUER" > /dev/null
+          {
+            echo "Signed: \`$IMAGE\`"
+            echo "Verified: signature, SLSA provenance, SBOM (SPDX)."
+          } >> "$GITHUB_STEP_SUMMARY"

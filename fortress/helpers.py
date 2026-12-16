@@ -10,8 +10,8 @@ import posixpath
 import secrets
 import time
 from urllib.parse import unquote, unquote_plus, urlsplit
-from .config import (ALLOWED_HOSTS, BAN_TTL, BIND_IP, CLOUDFLARE, COOKIE_SECURE, SECRET, SESSION_TTL, STRIKE_LIMIT,
-    STRIKE_TTL, TRUSTED, TRUST_CLOUDFLARE, TRUST_UNIX, log)
+from .config import (ALLOWED_HOSTS, BAN_TTL, BIND_IP, CLOUDFLARE, COOKIE_SECURE, SECRET, SECRETS, SESSION_TTL,
+    STRIKE_LIMIT, STRIKE_TTL, TRUSTED, TRUST_CLOUDFLARE, TRUST_UNIX, log)
 from .observability import (ALERTS, METRICS, gauge, security_event)
 from .stores import (StoreDown, store)
 
@@ -20,10 +20,25 @@ def _b(x):
     inputs produce the same bytes (and so the same MAC)."""
     return str(x).encode("utf-8", "surrogatepass")
 
-def _h(*parts):
+def _mac(key, *parts):
     """HMAC over a length-prefixed encoding (length in BYTES), so field boundaries can never be shifted."""
     msg = b"".join(b"%d:%s" % (len(_b(x)), _b(x)) for x in parts)
-    return hmac.new(SECRET, msg, hashlib.sha256).hexdigest()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+def _h(*parts):
+    """Sign with the PRIMARY key (SECRETS[0] == SECRET). What we issue is always signed with the newest key."""
+    return _mac(SECRET, *parts)
+
+def _h_valid(sig, *parts):
+    """True if `sig` matches the MAC of `parts` under any key on the verification keyring (primary + retired).
+    Lets a session cookie or PoW challenge signed before a key rotation keep verifying until it expires.
+    Constant-time per compare; every key is tried (no early return) so the number of keys, not which one
+    matched, is all the timing can reveal -- and that is not secret."""
+    ok = False
+    for key in SECRETS:
+        if hmac.compare_digest(_b(sig), _b(_mac(key, *parts))):
+            ok = True
+    return ok
 
 def _eq(a, b):
     """Constant-time compare that never raises on non-ASCII input."""
@@ -216,6 +231,10 @@ async def strike(ip, weight, reason, path, who=None):
         return
     n = await store.incr("st:" + who, STRIKE_TTL, weight)
     METRICS.inc("fortress_strikes_total", reason=reason)
+    try:    # global strike rate per minute: feeds adaptive proof-of-work (harder while an attack is underway)
+        await store.incr("gs:%d" % (int(time.time()) // 60), 120, weight)
+    except StoreDown:
+        pass
     security_event("strike", logging.WARNING, "strike who=%s weight=%s total=%s reason=%s path=%.80r",
                    who, weight, n, reason, path, who=who, ip=ip, weight=weight, total=n, reason=reason,
                    path=path[:200])
@@ -323,12 +342,34 @@ def suspicious(text):
     return any(s in t for s in SUSPICIOUS)
 
 def _sess_sig(ua, ip, body):
+    """Sign a session body with the primary key (used when issuing)."""
     return _h("sess", _ua_hash(ua), ip if BIND_IP else "-", body)
+
+def _sess_valid(sig, ua, ip, body):
+    """Verify a session signature against the whole keyring (primary + retired), so a cookie issued before a
+    key rotation still verifies until it expires."""
+    return _h_valid(sig, "sess", _ua_hash(ua), ip if BIND_IP else "-", body)
 
 def issue_session(ua, ip):
     csrf = secrets.token_urlsafe(24)
     body = "%d.%s" % (int(time.time()) + SESSION_TTL, csrf)
     return "%s.%s" % (body, _sess_sig(ua, ip, body)), csrf
+
+def issue_mfa(sid, ttl):
+    """A short-lived second-factor token bound to one session. Signed over the session id, so it is useless with
+    any other session (a stolen MFA cookie can't be paired with a different clearance cookie)."""
+    exp = int(time.time()) + ttl
+    return "%d.%s" % (exp, _h("mfa", sid, exp))
+
+def mfa_ok(token, sid):
+    """True when `token` is a valid, unexpired MFA token for this exact session."""
+    try:
+        exp_s, sig = (token or "").split(".", 1)
+        if len(exp_s) > 20 or not exp_s.isascii() or not exp_s.isdigit() or int(exp_s) < time.time():
+            return False
+        return _h_valid(sig, "mfa", sid, exp_s)
+    except Exception:
+        return False
 
 def check_session(token, ua, ip, csrf_header):
     try:
@@ -338,7 +379,7 @@ def check_session(token, ua, ip, csrf_header):
         # is ~10 digits; 20 is ample.
         if len(exp_s) > 20 or not exp_s.isascii() or not exp_s.isdigit() or int(exp_s) < time.time():
             return False
-        if not _eq(sig, _sess_sig(ua, ip, "%s.%s" % (exp_s, csrf))):
+        if not _sess_valid(sig, ua, ip, "%s.%s" % (exp_s, csrf)):
             return False
         return csrf_header is None or (bool(csrf) and _eq(csrf, csrf_header))
     except Exception:

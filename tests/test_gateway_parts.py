@@ -37,6 +37,14 @@ def test_spoofable_and_own_headers_never_reach_your_app():
     assert h["x-fortress-crawler"] == "none"
 
 
+def test_ja4h_header_set_and_client_copy_stripped():
+    # the gate computes and forwards the JA4H fingerprint; a client-sent x-fortress-ja4h is dropped first
+    s = scope([(b"user-agent", b"Mozilla/5.0"), (b"accept", b"text/html"), (b"x-fortress-ja4h", b"spoofed")])
+    _, h = fwd(s)
+    assert "x-fortress-ja4h" in h and h["x-fortress-ja4h"] != "spoofed"
+    assert h["x-fortress-ja4h"].count("_") == 3                      # ja4h_a_b_c_d
+
+
 def test_underscore_header_aliases_are_dropped():
     # Backends that fold "_" to "-" (CGI/WSGI, PHP-FPM) would otherwise see the client's spoofed alias collide
     # with the real header the gate sets.
