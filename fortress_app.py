@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v27 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v28 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -18,6 +18,54 @@ POW_DIFFICULTY, SESSION_TTL, STORE_TIMEOUT, BIND_IP (tie sessions to client IP),
 (proxy talks to you over a unix socket), COOKIE_SECURE ("false" only for plain-HTTP dev),
 FAIL_OPEN (allow traffic if Redis is down; default closed), LOG_LEVEL, TRUST_CLOUDFLARE (default true),
 CLOUDFLARE_IPS (override Cloudflare's published ranges).
+v28 env: SERVER_SECRET_OLD (comma-separated retired signing keys, still accepted while rotating); ATTACK_SOFT
+(strikes/min before proof-of-work hardens); AUDIT_LOG (path for the tamper-evident hash-chained audit log);
+BREACH_CHECK + REGISTER_PATHS (+ PASSWORD_FIELDS, BREACH_API, BREACH_MIN_COUNT, BREACH_MIN_LENGTH,
+BREACH_FAIL_OPEN) for breached-password screening; TOTP_SECRETS + TOTP_PATHS (+ TOTP_DIGITS, TOTP_STEP, TOTP_TTL,
+TOTP_TRY_MAX) for the gate's TOTP second factor; UPSTREAM_CA / UPSTREAM_CLIENT_CERT / UPSTREAM_CLIENT_KEY /
+UPSTREAM_TLS_VERIFY for mutual TLS to the backend.
+
+v28: depth beyond the gate. The gate itself has held across ~1,700 attacks and repeated AI review; this round adds
+     controls for the surfaces a hardened gate does not cover on its own -- a leaked key, reused/breached
+     credentials, and after-the-fact tamper detection -- plus stronger assurance.
+  1. Signing-key rotation. SERVER_SECRET is still the one key everything is signed with, but SERVER_SECRET_OLD may
+     list retired keys that are still ACCEPTED when verifying session cookies and proof-of-work challenges. A
+     leaked or ageing secret can now be rotated with no downtime and no mass logout: set the new SERVER_SECRET,
+     move the old value into SERVER_SECRET_OLD, and already-issued cookies keep working until they expire; drop
+     the old value afterwards. Retired keys are held to the same strength bar as the primary.
+  2. Breached-password screening (opt-in, gateway mode). On a request that SETS a password to a REGISTER_PATHS
+     path (sign-up, change-password), Fortress refuses a known-breached or trivially weak password before it
+     reaches the app -- NIST SP 800-63B's "screen new passwords against compromised lists". A built-in common-
+     password list needs no network; the Have I Been Pwned range API is used via k-anonymity, so only the first
+     five hex chars of the password's SHA-1 ever leave the box. Login is never screened (that would lock out the
+     legitimate owner of a breached-but-real password).
+  3. Second factor at the gate (opt-in, TOTP, RFC 6238). With TOTP_SECRETS set, a request to a TOTP_PATHS path
+     needs a valid 6-digit authenticator code on top of a browser session; Fortress then sets a short-lived,
+     session-bound MFA cookie. This puts MFA in front of an app that has no MFA of its own. Codes are checked in
+     constant time, a +/-1 step window absorbs clock skew, and each accepted code is burned so it cannot be
+     replayed. (WebAuthn/passkeys are stronger but need a browser authenticator and attestation flow that cannot
+     be driven headless here; TOTP is the portable, testable baseline.)
+  4. Tamper-evident audit log (opt-in). With AUDIT_LOG set, every security event is also appended as a keyed,
+     hash-chained JSON line: each record carries the MAC of the one before it, keyed with SERVER_SECRET, so a
+     line cannot be edited, reordered, removed or forged without breaking the chain. `python -m tools.verify_audit
+     <file>` checks it (and exits non-zero on a break), so an attacker who gains write access to the logs still
+     cannot quietly rewrite history.
+  5. Adaptive proof-of-work. The difficulty boost that already responded to a session-mint flood now also responds
+     to attack pressure (recent strike rate, ATTACK_SOFT): challenges get harder, up to the existing +3-bit cap,
+     while an attack is underway and ease off when it stops -- so real visitors are taxed only during a flood.
+  6. JA4H request fingerprinting. Each forwarded request gets a JA4H fingerprint (the FoxIO standard) exposed to
+     your app as X-Fortress-JA4H and counted in metrics, so a SIEM/WAF/your app can correlate and act on the
+     request *shape* even when the User-Agent is spoofed. Fortress does not ban on it by default (UA-vs-shape
+     heuristics cause false positives); it computes, exposes and measures it.
+  7. Mutual TLS to the backend (opt-in, gateway mode, https upstream). UPSTREAM_CLIENT_CERT lets Fortress present
+     a client certificate so the backend can require mTLS and reject anyone who is not Fortress at the transport
+     layer -- defence in depth behind the X-Fortress-Auth header. UPSTREAM_CA verifies the backend against a
+     private CA. Disabling verification is refused in production.
+  8. Assurance. Property-based tests (Hypothesis) now cover the new parsers and the keyring/MFA tokens; the
+     release workflow additionally verifies the SLSA provenance and SBOM attestations at release time (a release
+     that cannot prove its own supply chain fails). New config is REFUSED, not just warned, where it would weaken
+     a production deployment (weak retired keys, TLS verification off). No change to the existing request path
+     unless you opt into these features.
 
 v27: deployment guardrails. Most real break-ins go around a gateway, not through it -- misconfiguration is the
      usual door -- so startup now flags the three configs that matter most: a long-but-low-entropy SERVER_SECRET
@@ -378,6 +426,24 @@ SECURITY NOTES (known limits, by design):
   - Sessions are stateless signed tokens (no server-side logout); keep SESSION_TTL short. Rotate
     SERVER_SECRET to invalidate every session at once.
   - Proof-of-work raises the cost of automation; it does not stop a determined, well-funded bot farm.
+  - Key rotation (SERVER_SECRET_OLD) keeps retired keys valid for verification. A retired key can still forge
+    cookies, so remove it as soon as the sessions it signed have expired (SESSION_TTL), and keep it as strong as
+    the primary. account_name hashing (login locks) uses only the primary key: a rotation resets the 30-day
+    "known places" memory, which only means a device may be asked to sign in again, never a weaker lock.
+  - Breached-password screening only sees passwords a visitor SETS on a REGISTER_PATHS path, and only what it can
+    parse the same way a lenient backend does; a body it cannot parse is forwarded (the app rejects it). It is a
+    screen on new passwords, not a check on every login, and with BREACH_FAIL_OPEN an HIBP outage lets sign-up
+    through. It does not replace your app's own password hashing and storage.
+  - The TOTP second factor is a gate-level step-up with operator-held secrets (no per-user enrolment/recovery/
+    rate-of-issue management): it is best for a fixed set of operators in front of an internal app, not a
+    consumer sign-up flow. A stolen, still-valid session cookie plus a stolen MFA cookie would still pass; keep
+    TOTP_TTL short. It is TOTP, not phishing-resistant WebAuthn.
+  - The audit hash chain is per process and detects tampering after the fact; it is not real-time prevention, and
+    an attacker who can delete the whole file (and its out-of-band copy) removes the evidence. Ship the lines off
+    the host (or append-only storage) for that. The chain key is derived from SERVER_SECRET, so verify a file
+    with the secret that was in force when it was written.
+  - The JA4H fingerprint is a signal for your app/SIEM, not an enforcement control here; do not treat its
+    presence as authentication.
 
 Security fixes in v8 (vs v7):
   1. Victim lock-out via hostile pages: a cross-site POST to /security/verify (text/plain, no CORS

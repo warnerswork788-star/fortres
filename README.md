@@ -386,6 +386,89 @@ Servlet filter in Jetty 12 (`PHASES=asgi,wsgi,express,go,php,ruby,java`). Every 
 session or from a foreign site; the WSGI, PHP, Rack and Servlet fixtures relay plain HTTP only, so only the check
 that a verified WebSocket works is skipped for them.
 
+## Extra hardening (opt-in)
+
+These controls are off until you turn them on, and (except key rotation) need gateway mode.
+
+### Screen out breached passwords on sign-up
+
+Stop people choosing a password that is already in a breach corpus (the one credential-stuffing walks in on).
+On a request that **sets** a password, Fortress refuses a known-breached or trivially weak one before your app
+sees it — NIST SP 800-63B's screening guidance.
+
+```bash
+BREACH_CHECK=true
+REGISTER_PATHS=/signup,/account/password     # where passwords are set/changed
+```
+
+A built-in common-password list works with no network. For the full corpus, Fortress queries Have I Been Pwned
+by **k-anonymity**: only the first five hex characters of the password's SHA-1 ever leave the box — the password
+itself never does. `BREACH_MIN_LENGTH` (8) sets a floor; `BREACH_FAIL_OPEN` (true) allows sign-up if HIBP is
+unreachable. **Login is never screened** (that would lock out the real owner of a breached-but-real password).
+
+### Add a second factor in front of your app (TOTP)
+
+Put MFA in front of an app that has none. With `TOTP_SECRETS` set, a request to a `TOTP_PATHS` path needs a valid
+6-digit authenticator code (RFC 6238) on top of a browser session; Fortress then sets a short-lived,
+session-bound MFA cookie, so the code is entered once per step-up, not per request.
+
+```bash
+TOTP_SECRETS=JBSWY3DPEHPK3PXP,...            # one base32 secret per authorised person (otpauth:// in any app)
+TOTP_PATHS=/admin,/settings                  # paths that require the second factor (use / for everything)
+```
+
+Codes are checked in constant time, a ±1 step window absorbs clock skew, and each accepted code is burned so it
+can't be replayed. Fortress keeps no user database — you hold the secrets. (WebAuthn/passkeys are stronger but
+need a browser authenticator flow; TOTP is the portable baseline.)
+
+### Rotate the signing key with no downtime
+
+`SERVER_SECRET` signs every session cookie and challenge. If it leaks or ages, rotate it without logging everyone
+out: set the new value, and keep the old one in `SERVER_SECRET_OLD` (comma-separated, more than one allowed) so
+cookies signed with it still verify until they expire. Drop the old value once they have.
+
+```bash
+SERVER_SECRET=<new 32+ random chars>
+SERVER_SECRET_OLD=<previous secret>          # still accepted for verification; never used to sign
+```
+
+### Mutual TLS to your backend
+
+The `X-Fortress-Auth` header proves a request came through Fortress only to an app that is already reachable.
+On a shared network, require **mTLS** as well so nothing but Fortress can even open a connection:
+
+```bash
+UPSTREAM_URL=https://app:8443
+UPSTREAM_CLIENT_CERT=/certs/fortress.crt     # the cert Fortress presents (UPSTREAM_CLIENT_KEY if separate)
+UPSTREAM_CA=/certs/ca.crt                     # verify the backend against your private CA
+```
+
+Turning verification off (`UPSTREAM_TLS_VERIFY=false`) is for development only and is refused in production.
+
+### Tamper-evident audit log
+
+```bash
+AUDIT_LOG=/var/log/fortress/audit            # per-worker file, keyed hash chain
+```
+
+Every security event is appended as a keyed, hash-chained JSON line (each record carries the MAC of the previous
+one, keyed with `SERVER_SECRET`). A line can't be edited, reordered, removed or forged without breaking the
+chain. Check a file with `python -m tools.verify_audit <file>` (non-zero exit on a break) — so someone who gains
+write access to the logs still can't quietly rewrite history.
+
+### Request fingerprints (JA4H)
+
+Every forwarded request gets a JA4H fingerprint (the FoxIO standard) exposed to your app as `X-Fortress-JA4H` and
+counted in `fortress_fingerprint_total`. It summarises the request *shape*, which differs between a real browser
+and an off-the-shelf tool even when the User-Agent is spoofed — useful for SIEM/WAF rules. Fortress doesn't ban
+on it (shape-vs-UA heuristics cause false positives); it computes, exposes and measures it.
+
+### Adaptive proof-of-work
+
+The browser check gets harder (up to +3 bits) while the box is under attack — driven by both the session-mint
+rate and the recent strike rate (`ATTACK_SOFT`) — and eases off when it stops, so real visitors are taxed only
+during a flood. On by default.
+
 ## Monitoring, alerts and admin
 
 | Setting | What it does |

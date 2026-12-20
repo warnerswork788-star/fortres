@@ -554,6 +554,21 @@ def test_solved_sessions_are_counted(monkeypatch):
     asyncio.run(F.store.delete(key))
 
 
+def test_attack_pressure_raises_difficulty(monkeypatch):
+    """Adaptive PoW: a burst of strikes this minute (an attack underway) makes new challenges harder, without
+    anyone having to mint sessions."""
+    from test_security import _clock
+    t = _clock(monkeypatch, (int(time.time()) // 60 + 7) * 60 + 1.0)
+    base = client().get("/security/challenge").json()["difficulty"]
+    key = "gs:%d" % int(t[0] // 60)
+    asyncio.run(F.store.incr(key, 120, F.ATTACK_SOFT * 4 + 1))     # ~2 doublings of pressure
+    try:
+        hard = client().get("/security/challenge").json()["difficulty"]
+        assert hard > base and hard <= base + 3
+    finally:
+        asyncio.run(F.store.delete(key))
+
+
 def test_logout_revocation_lasts_exactly_until_expiry(monkeypatch):
     c = client()
     csrf, _, _ = login(c)

@@ -128,3 +128,78 @@ def test_client_ip_with_cloudflare_headers(hops, cf, peer):
     assert _valid_identity(out)
     if peer == "8.8.8.8":
         assert out == "8.8.8.8"          # an untrusted peer can never choose its identity
+
+
+# ---------------------------------------------------------------- v28 additions
+from fortress import breach as _B        # noqa: E402
+from fortress import totp as _T          # noqa: E402
+from fortress import fingerprint as _FP  # noqa: E402
+from fortress import login as _L         # noqa: E402
+
+
+@given(anytext)
+def test_canon_is_idempotent(path):
+    once = F.canon(path)
+    assert F.canon(once) == once         # canonicalising a canonical path changes nothing
+
+
+@given(st.lists(anytext, min_size=1, max_size=4))
+def test_keyring_verify_matches_sign_and_rejects_forgeries(parts):
+    good = F._h(*parts)
+    assert F._h_valid(good, *parts)                       # a signature we made always verifies
+    assert not F._h_valid(good + "0", *parts)             # any altered signature never does
+    assert not F._h_valid("", *parts)
+
+
+@given(latin1, latin1)
+def test_mfa_token_round_trip(sid, other):
+    tok = F.issue_mfa(sid, 3600)
+    assert F.mfa_ok(tok, sid)
+    if other != sid:
+        assert not F.mfa_ok(tok, other)                   # bound to exactly one session
+
+
+@given(st.one_of(st.none(), anytext, st.integers()))
+def test_mfa_ok_never_crashes_on_garbage(tok):
+    assert F.mfa_ok(tok, "sid") in (True, False)
+
+
+@given(st.one_of(st.none(), anytext, st.integers(), st.booleans()))
+def test_totp_match_never_crashes(code):
+    # _match tolerates any input type and only ever returns None or a (index, timestep) tuple
+    out = _T._match(code, 1_700_000_000.0)
+    assert out is None or (isinstance(out, tuple) and len(out) == 2)
+
+
+@given(st.binary(max_size=500), st.sampled_from(["application/json", "application/x-www-form-urlencoded",
+                                                 "multipart/form-data", "text/plain", ""]))
+def test_breach_passwords_in_never_crashes(body, ctype):
+    out = _B.passwords_in(body, ctype)
+    assert isinstance(out, list) and all(isinstance(x, str) for x in out)
+
+
+@given(anytext)
+def test_breach_weak_reason_never_crashes(pw):
+    r = _B.weak_reason(pw)
+    assert r is None or isinstance(r, str)
+
+
+@given(st.binary(max_size=500), st.sampled_from(["application/json", "application/x-www-form-urlencoded",
+                                                 "multipart/form-data", ""]))
+def test_login_parse_pairs_only_raises_malformed(body, ctype):
+    try:
+        pairs = _L._parse_pairs(body, ctype)
+        assert isinstance(pairs, list)
+    except _L.MalformedLogin:
+        pass
+
+
+@given(st.lists(st.tuples(st.binary(min_size=1, max_size=20), st.binary(max_size=80)), max_size=20),
+       st.one_of(st.sampled_from(["GET", "POST", "PUT"]), anytext))
+def test_ja4h_always_well_formed_and_header_safe(headers, method):
+    scope = {"method": method, "http_version": "1.1", "headers": headers}
+    fp = _FP.ja4h(scope)
+    assert fp.count("_") == 3 and all(part for part in fp.split("_"))
+    # The fingerprint is set as an HTTP header value, so it must never carry control bytes from any input
+    # (Accept-Language / method are attacker-controlled): no CR, LF, NUL or other C0/C1/DEL characters.
+    assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in fp), repr(fp)
