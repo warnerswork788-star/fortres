@@ -51,10 +51,14 @@ def ja4h(scope):
             continue
         names.append(name)
         if name == "accept-language":
-            val = v.decode("latin1").strip().lower()
-            lang = (val[:4] + "0000")[:4] if val else "0000"
+            # Keep only safe characters: this ends up in an HTTP header value we set, so a raw byte from the
+            # client's Accept-Language (NUL, CR, LF, anything) must never pass through. JA4H uses the first four.
+            safe = [ch for ch in v.decode("latin1").lower() if ch.isascii() and (ch.isalnum() or ch == "-")]
+            lang = ("".join(safe[:4]) + "0000")[:4]
     count = min(len(names) + has_cookie + has_referer, 99)
-    a = "%s%s%s%s%02d%s" % ((method[:2].lower() or "xx"), ver, "c" if has_cookie else "n",
+    # Method is attacker-controlled in a raw scope too: restrict to ASCII letters (real methods are GET/POST/...).
+    meth = "".join(ch for ch in method[:2].lower() if ch.isascii() and ch.isalpha()) or "xx"
+    a = "%s%s%s%s%02d%s" % (meth, ver, "c" if has_cookie else "n",
                             "r" if has_referer else "n", count, lang)
     b = _sha12(",".join(names))
     if has_cookie:

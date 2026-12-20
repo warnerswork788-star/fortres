@@ -195,8 +195,11 @@ def test_login_parse_pairs_only_raises_malformed(body, ctype):
 
 
 @given(st.lists(st.tuples(st.binary(min_size=1, max_size=20), st.binary(max_size=80)), max_size=20),
-       st.sampled_from(["GET", "POST", "PUT"]))
-def test_ja4h_always_well_formed(headers, method):
+       st.one_of(st.sampled_from(["GET", "POST", "PUT"]), anytext))
+def test_ja4h_always_well_formed_and_header_safe(headers, method):
     scope = {"method": method, "http_version": "1.1", "headers": headers}
     fp = _FP.ja4h(scope)
     assert fp.count("_") == 3 and all(part for part in fp.split("_"))
+    # The fingerprint is set as an HTTP header value, so it must never carry control bytes from any input
+    # (Accept-Language / method are attacker-controlled): no CR, LF, NUL or other C0/C1/DEL characters.
+    assert not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in fp), repr(fp)
