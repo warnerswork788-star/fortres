@@ -1,6 +1,6 @@
 -r requirements.txt
 pytest==9.2.0
-hypothesis==6.170.27
-PyYAML==6.0.4
+hypothesis==6.177.1
+PyYAML==6.0.5
 gunicorn==27.0.1
 -r requirements-ai.txt
