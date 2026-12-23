@@ -32,7 +32,11 @@ PROTECTED_PREFIXES = ("ban:", "used:", "st:", "rev:", "acl:")   # bans, replay m
 
 
 class MemoryStore(StoreBase):
-    """Bounded in-process TTL store. Single worker only; use SqliteStore/RedisStore otherwise."""
+    """Bounded in-process TTL store. Single worker only; use SqliteStore/RedisStore otherwise.
+    No lock is needed and none is used: every method is a synchronous read-modify-write on self.d with NO await
+    between the read and the write (see add()/incr()/_evict()), and Fortress runs one asyncio event loop per
+    worker, so coroutines and the background refresh tasks never interleave mid-operation. (Cross-worker sharing
+    is exactly what SqliteStore/RedisStore are for.)"""
     MAX = 200000
     LOW = 180000          # purge down to here, so a purge happens at most once per 20k new keys
 

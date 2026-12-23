@@ -145,3 +145,55 @@ def test_gate_mfa_cookie_for_other_session_is_rejected(monkeypatch):
     cookie = ("%s=%s; %s=%s" % (F.COOKIE_NAME, tok, F.MFA_COOKIE_NAME, mfa_other)).encode()
     verdict, _ = _gate(monkeypatch, "/admin", cookie=cookie)
     assert verdict == ("totp",)
+
+
+# ---------------------------------------------------------------- MFA must beat every machine/network bypass
+def _gate_full(monkeypatch, path, cookie=b"", ctx_extra=None, headers_extra=None):
+    """Like _gate but lets a test set extra ctx (e.g. open=True) and headers (e.g. an API key)."""
+    monkeypatch.setattr(T, "_KEYS", [_KEY])
+    monkeypatch.setattr(T, "_PATHS", frozenset({"/admin"}))
+    monkeypatch.setattr(T, "_PROTECT_ALL", False)
+    mw = F.Fortress(lambda *a: None)
+    headers = {"user-agent": "pytest", "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate",
+               "accept": "text/html", "host": "127.0.0.1"}
+    headers.update(headers_extra or {})
+    if cookie:
+        headers["cookie"] = cookie.decode()
+    ctx = {"upstream": True, "open": False, "raw": path.encode(), "addr": "10.81.0.1"}
+    ctx.update(ctx_extra or {})
+    return asyncio.run(mw.gate("10.81.0.1", path, "GET", headers, set(), ctx))
+
+
+def test_mfa_not_bypassed_by_open_path(monkeypatch):
+    # even if the protected path is ALSO declared open, MFA is still required (no session here -> challenged)
+    verdict = _gate_full(monkeypatch, "/admin", ctx_extra={"open": True})
+    assert verdict != None  # noqa: E711 - must not be allowed straight through
+
+
+def test_mfa_not_bypassed_by_api_key(monkeypatch):
+    from fortress import apikeys
+    key = "fk_" + "a" * 40
+    monkeypatch.setattr(apikeys, "KEYS", {apikeys.key_hash(key): "billing"})
+    monkeypatch.setattr(apikeys, "PATHS", ())      # key valid on any path
+    verdict = _gate_full(monkeypatch, "/admin", headers_extra={"x-fortress-key": key, "sec-fetch-mode": ""})
+    # not handed to the API-client path (which would return 200-equivalent); forced through the MFA/clearance gate
+    assert verdict != None and verdict != ("x-fortress-verified",)  # noqa: E711
+
+
+def test_mfa_not_bypassed_by_allowlisted_ip(monkeypatch):
+    async def allow(addr):
+        return "allow"
+    monkeypatch.setattr(F.ACL, "match", allow)
+    verdict = _gate_full(monkeypatch, "/admin")
+    assert verdict != None  # noqa: E711 - allowlisted IP must still do MFA on a protected path
+
+
+def test_non_protected_path_still_allows_open_and_allowlist(monkeypatch):
+    # the override is scoped to TOTP paths only: a non-protected open path is unaffected
+    monkeypatch.setattr(T, "_KEYS", [_KEY])
+    monkeypatch.setattr(T, "_PATHS", frozenset({"/admin"}))
+    monkeypatch.setattr(T, "_PROTECT_ALL", False)
+    mw = F.Fortress(lambda *a: None)
+    headers = {"user-agent": "pytest", "sec-fetch-site": "same-origin", "host": "127.0.0.1"}
+    ctx = {"upstream": True, "open": True, "raw": b"/hook", "addr": "10.82.0.1"}
+    assert asyncio.run(mw.gate("10.82.0.1", "/hook", "POST", headers, set(), ctx)) is None

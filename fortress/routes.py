@@ -1,5 +1,6 @@
 """Fortress: routes. Part of the fortress package; see fortress_app.py for the documentation."""
 from __future__ import annotations
+import asyncio
 import math
 import re
 import secrets
@@ -7,8 +8,8 @@ import time
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, ATTACK_SOFT, COOKIE_NAME, COOKIE_SECURE, EDGE,
-    FAIL_OPEN, GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, MFA_COOKIE_NAME, NOTES_PER_IP_HOUR, POW_BITS, SEC,
-    SESSION_TTL, STRIKE_LIMIT, TOTP_TTL, TOTP_TRY_MAX, log)
+    FAIL_OPEN, GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, MFA_COOKIE_NAME, NOTES_PER_IP_HOUR, POW_BITS, READY, SEC,
+    SESSION_TTL, STORE_TIMEOUT, STRIKE_LIMIT, TOTP_TTL, TOTP_TRY_MAX, log)
 from .observability import (METRICS)
 from .stores import (StoreDown, notes, store)
 from .networks import (HOSTING_BITS, owner_verdict)
@@ -31,7 +32,31 @@ async def check_page(request: Request):
 
 @app.get(HEALTH)
 async def healthz():
+    """Liveness: the process is up and serving. Deliberately unconditional -- a dependency outage must not make
+    an orchestrator kill a healthy pod (that would turn a store blip into an outage). Use READY for routing."""
     return {"ok": True}
+
+
+_ready_cache = [0.0, True]        # [expiry, last result]; a 1s cache so probe floods can't become store floods
+
+
+@app.get(READY)
+async def readyz():
+    """Readiness: can this instance actually serve requests right now? Reports whether the security store is
+    reachable, so a load balancer / Kubernetes stops routing to an instance whose store is down (it would fail
+    closed with 503s) without killing it. The result is cached for 1 second, so frequent probes (many replicas)
+    or a flood do not turn into a store call per request -- READY is exempt from overload shedding by design."""
+    now = time.time()
+    if now >= _ready_cache[0]:
+        try:
+            await asyncio.wait_for(store.exists("__readyz__"), STORE_TIMEOUT)
+            _ready_cache[1] = True
+        except Exception:   # noqa: BLE001 - any store error/timeout means "not ready", never a 500
+            _ready_cache[1] = False
+        _ready_cache[0] = now + 1.0
+    if not _ready_cache[1]:
+        return JSONResponse({"ready": False, "store": "unavailable"}, status_code=503)
+    return {"ready": True}
 
 @app.get("/robots.txt", response_class=PlainTextResponse)
 async def robots():

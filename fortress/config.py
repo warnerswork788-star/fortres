@@ -253,10 +253,11 @@ HONEY_PREFIXES = ("/.env", "/.git", "/.svn", "/.aws", "/.ssh", "/.ds_store")
 # The gate's own endpoints. In gateway mode they move under /.fortress/ so they can't clash with your app.
 SEC = "/.fortress" if EDGE else "/security"
 HEALTH = SEC + "/healthz" if EDGE else "/healthz"
+READY = SEC + "/readyz" if EDGE else "/readyz"    # readiness (store reachable), vs HEALTH = liveness (process up)
 ADMIN_PATH = SEC + "/admin/"             # admin API: ADMIN_TOKEN + ADMIN_NETWORKS
 METRICS_PATH = SEC + "/metrics"           # served only with METRICS_TOKEN, to a scraper presenting it
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
-PUBLIC = _OWN | {HEALTH} | (set() if EDGE else {"/", "/robots.txt"})
+PUBLIC = _OWN | {HEALTH, READY} | (set() if EDGE else {"/", "/robots.txt"})
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
 APPEAL_PATHS = _OWN | (set() if EDGE else {"/", "/robots.txt"})
 ALLOWED_METHODS = {"GET", "POST", "HEAD"}

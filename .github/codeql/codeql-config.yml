@@ -1,13 +1,21 @@
 name: Fortress CodeQL config
 
-# Scan the code that actually ships and runs in production. The test/attack harness (tests/, attacks/) and the
-# dev tooling (tools/) are not deployed, and their findings (e.g. SHA-256 of a random test API key, 644/755 on a
-# non-secret envoy config a container reads) are correct in context -- scanning them only adds noise that hides
-# real findings in the gateway itself.
-paths:
-  - fortress
-  - fortress_app.py
-  - integrations
+# Scan the code that actually ships and runs in production (fortress/, fortress_app.py, integrations/). The
+# test/attack harness (tests/, attacks/) and the dev tooling (tools/, fuzz/) are not deployed, and their findings
+# (e.g. SHA-256 of a random test API key, 644/755 on a non-secret envoy config a container reads) are correct in
+# context -- scanning them only adds noise that hides real findings in the gateway itself.
+#
+# Expressed as paths-ignore (exclude the non-production trees) rather than paths (include specific entries): a
+# `paths:` list that names a FILE, e.g. fortress_app.py, makes the Python extractor's autobuilder walk that entry
+# as a directory and abort with NotADirectoryError (CodeQL 2.27.x, even with build-mode none). paths-ignore lists
+# only directories, so the extractor walks the repo root cleanly while fortress_app.py stays in scope.
+paths-ignore:
+  - tests
+  - attacks
+  - tools
+  - fuzz
+  - charts
+  - examples
 
 queries:
   - uses: security-extended

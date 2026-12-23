@@ -31,6 +31,10 @@ jobs:
         uses: github/codeql-action/init@339bb1ca08f93a092d91fdfb25de14f6508398fa  # v3.39.6
         with:
           languages: python
+          # Python needs no build step; build-mode: none extracts the source directly and skips the autobuilder,
+          # whose per-path setup choked on `fortress_app.py` (a file in the config's `paths:`) with
+          # NotADirectoryError and failed the whole analysis.
+          build-mode: none
           config-file: ./.github/codeql/codeql-config.yml
       - name: Analyze
         uses: github/codeql-action/analyze@339bb1ca08f93a092d91fdfb25de14f6508398fa  # v3.39.6

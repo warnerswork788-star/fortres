@@ -158,7 +158,11 @@ class Feeds:
     async def refresh(cls):
         import httpx
         changed = False
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True, max_redirects=3) as client:
+        # trust_env=False: ignore ambient HTTP(S)_PROXY/NO_PROXY so a stray environment variable can't silently
+        # redirect security-data fetches (matches Alerts). BLOCKLIST_URLS are operator-configured and the content
+        # must parse as an IP list (size-capped, with a "looks wrong" guard), so a hostile redirect to an internal
+        # address yields no usable data; still, keep redirects few.
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True, max_redirects=3, trust_env=False) as client:
             for url in URLS:
                 try:
                     nets = await cls.fetch(client, url)
