@@ -103,7 +103,11 @@ LOGIN_PATHS=/login            # where your sign-in form or API posts (comma-sepa
   byte for byte. Metrics: `fortress_login_total{result="failed"|"ok"}`; a locked account is logged as `login-locked`.
 | `WS_PER_SESSION` / `WS_PER_IP` | `8` / `32` | Open WebSockets per session / per address (per worker) |
 
-The gate's own endpoints live under `/.fortress/` (health check: `/.fortress/healthz`).
+The gate's own endpoints live under `/.fortress/`. **Liveness:** `/.fortress/healthz` is always `200` (the
+process is up) — use it for the liveness probe. **Readiness:** `/.fortress/readyz` returns `200` only when the
+security store is reachable, else `503` — point your Kubernetes readiness probe / load balancer at it so an
+instance whose store is down is drained from rotation without being killed. (Outside gateway mode the paths are
+`/healthz` and `/readyz`.)
 
 **WebSockets** work like pages: they need a verified session (or an open path), the page's Origin must be one
 of your names (stops cross-site WebSocket hijacking), and each connection is limited in message size, message

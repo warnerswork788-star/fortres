@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v28 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v29 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -24,6 +24,40 @@ BREACH_CHECK + REGISTER_PATHS (+ PASSWORD_FIELDS, BREACH_API, BREACH_MIN_COUNT, 
 BREACH_FAIL_OPEN) for breached-password screening; TOTP_SECRETS + TOTP_PATHS (+ TOTP_DIGITS, TOTP_STEP, TOTP_TTL,
 TOTP_TRY_MAX) for the gate's TOTP second factor; UPSTREAM_CA / UPSTREAM_CLIENT_CERT / UPSTREAM_CLIENT_KEY /
 UPSTREAM_TLS_VERIFY for mutual TLS to the backend.
+
+v29: review follow-ups (judging an external improvement list). Most items were already handled or deliberate and
+     left as-is -- MemoryStore needs no lock (single asyncio loop, no await inside any read-modify-write; now
+     stated in its docstring); the import-time fail-fast and the globals() re-export are intentional; the demo
+     routes are already unreachable in gateway/forward-auth mode; _strip_own_cookie's ';' split is correct per
+     RFC 6265. Three were worth acting on:
+  1. Readiness vs liveness: /healthz stays unconditional liveness; a new /readyz (/.fortress/readyz in edge mode)
+     returns 200 only when the security store answers within STORE_TIMEOUT, else 503, so a load balancer /
+     Kubernetes can drain an instance whose store is down without killing a healthy process. Both skip the
+     overload bucket like /healthz did.
+  2. Block-list fetches (feeds) now use trust_env=False, matching the alert webhook, so an ambient HTTP(S)_PROXY
+     can't silently redirect security-data fetches. (SSRF here was already low: BLOCKLIST_URLS are operator-set,
+     the response must parse as an IP list, is size-capped, and a "looks wrong" guard rejects junk.)
+  3. A compatibility test now FAILS (not skips) if GuardedH11Protocol's slowloris guard is inactive for the
+     pinned uvicorn -- the connection tests only skipped in that case, which could hide a silent protection-off
+     regression on a uvicorn/h11 bump. The worst-case multi-replica ban/revocation window is now documented.
+     No change to the request path.
+  4. CI: the two long-standing red checks are fixed. CodeQL's config now uses paths-ignore instead of a paths
+     include list (plus build-mode none): a paths entry that named the FILE fortress_app.py made the Python
+     extractor's autobuilder walk it as a directory and abort with NotADirectoryError on every run, including on
+     main; listing only directories to ignore fixes it while keeping fortress_app.py in scope. The kind-istio job
+     installs Istio's Helm charts from the official GitHub release tarball (pinned by digest) instead of the
+     release GCS bucket that rate-limits runner IPs. Both are CI-only; no change to Fortress itself.
+  5. Full-codebase security audit (ultrathink pass + a live break-in against the gateway). The gate held on every
+     vector; two hardening fixes to the v28 additions, both found by reasoning, confirmed by a live attack:
+     - MFA precedence. A TOTP-protected path (TOTP_PATHS) is now ALWAYS held to the second factor: it is never
+       treated as an open path, never reachable with an API key, and never skipped for an allowlisted IP. Before,
+       an operator who also listed such a path as open / under an API key (or left API_KEY_PATHS empty) could
+       reach it without MFA. A live gateway with /admin set as TOTP-protected AND open AND API-key-reachable now
+       refuses every no-second-factor path (verified end to end).
+     - Audit chain survives key rotation. The tamper-evident log's MAC is now verified against the whole signing
+       keyring, so rotating SERVER_SECRET (moving the old value to SERVER_SECRET_OLD) no longer makes already-
+       written audit entries fail to verify; records are still signed with the primary key.
+     Also: /readyz caches its store probe for 1 second so a probe flood can't become a store call per request.
 
 v28: depth beyond the gate. The gate itself has held across ~1,700 attacks and repeated AI review; this round adds
      controls for the surfaces a hardened gate does not cover on its own -- a leaked key, reused/breached
@@ -440,10 +474,23 @@ SECURITY NOTES (known limits, by design):
     TOTP_TTL short. It is TOTP, not phishing-resistant WebAuthn.
   - The audit hash chain is per process and detects tampering after the fact; it is not real-time prevention, and
     an attacker who can delete the whole file (and its out-of-band copy) removes the evidence. Ship the lines off
-    the host (or append-only storage) for that. The chain key is derived from SERVER_SECRET, so verify a file
-    with the secret that was in force when it was written.
+    the host (or append-only storage) for that. The chain key is derived from the signing keyring and verified
+    against all of it, so rotating SERVER_SECRET keeps old entries verifiable while the old value stays in
+    SERVER_SECRET_OLD; once a key is dropped entirely, the segment it signed can no longer be verified.
+  - A TOTP-protected path (TOTP_PATHS) always requires the second factor: it is never served as an open path,
+    with an API key, or to an allowlisted IP. So do not expect machine clients (API keys, webhooks) to reach a
+    path you put under TOTP -- MFA is for people. Put automated access on separate, non-TOTP paths.
   - The JA4H fingerprint is a signal for your app/SIEM, not an enforcement control here; do not treat its
     presence as authentication.
+  - Across several workers/replicas, a ban or revocation is not instant everywhere. Each worker keeps a 30 s
+    in-process BAN_CACHE and re-reads the admin allow/block lists every ~5 s, so the worst-case window between
+    a ban (or list change) and every worker enforcing it is about those intervals; the shared store (SqliteStore
+    one host, RedisStore many) is still the source of truth, so a worker with no cached copy checks it directly.
+    Replay protection and strike/ban COUNTERS live in the store, so they are consistent across workers at once;
+    only the local caches lag. Size SESSION_TTL and BAN_TTL with that window in mind.
+  - /healthz is liveness (the process is up) and always 200 -- do not gate it on dependencies, or a store blip
+    makes an orchestrator kill healthy pods. /readyz is readiness: 200 only when the security store answers
+    within STORE_TIMEOUT, else 503, so a load balancer drains an instance whose store is down without killing it.
 
 Security fixes in v8 (vs v7):
   1. Victim lock-out via hostile pages: a cross-site POST to /security/verify (text/plain, no CORS

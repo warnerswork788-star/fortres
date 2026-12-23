@@ -62,6 +62,22 @@ def test_forged_append_without_key_fails(tmp_path):
     assert not ok and count == 3
 
 
+def test_chain_verifies_across_key_rotation(tmp_path, monkeypatch):
+    import hashlib
+    import hmac
+    p = _write(tmp_path / "audit.log", 4)          # written under the current primary audit key (_KEYS[0])
+    assert A.verify_file(p)[0]
+    # simulate a SERVER_SECRET rotation: a NEW primary key, the OLD one retired but still on the keyring.
+    old = A._KEYS[0]
+    new = hmac.new(b"a-new-server-secret-wwwwwwwwwwwwwwww", b"fortress-audit-chain-v1", hashlib.sha256).digest()
+    monkeypatch.setattr(A, "_KEYS", [new, old])
+    ok, count, _ = A.verify_file(p)
+    assert ok and count == 4                        # old entries still verify (old key retained)
+    # drop the old key entirely -> its segment can no longer be verified
+    monkeypatch.setattr(A, "_KEYS", [new])
+    assert not A.verify_file(p)[0]
+
+
 def test_disabled_when_no_path():
     a = A.Audit("")
     assert not a.enabled

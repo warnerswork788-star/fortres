@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
     COOKIE_NAME, CTRL, FAIL_OPEN, FORCED_RATE_MAX, FORWARD_AUTH, GATEWAY, GATEWAY_MAX_BODY, GATEWAY_METHODS,
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
-    METRICS_PATH, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, SEC,
+    METRICS_PATH, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT,
     TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, store_down)
@@ -82,6 +82,14 @@ class Fortress:
         # Gateway: everything outside the gate's own endpoints is forwarded to your app.
         upstream = ctx.get("upstream", False)
         open_path = ctx.get("open", False)
+        # A TOTP-protected path ALWAYS needs the second factor. It is never treated as open, never reachable with
+        # an API key, and never skipped for an allowlisted IP: those are machine/network bypasses, while MFA is a
+        # per-person human factor. Forcing open_path off here (and gating the API-key / allowlist shortcuts on
+        # `not mfa_path` below) routes the request through the normal session + MFA check, so the requirement
+        # can't be dodged by also listing the path as open, under an API key, or from an allowlisted address.
+        mfa_path = upstream and _totp.enabled() and _totp.required(path)
+        if mfa_path:
+            open_path = False
         nav = method in ("GET", "HEAD") and (h.get("sec-fetch-mode") == "navigate" or (
             "sec-fetch-mode" not in h and "text/html" in h.get("accept", "")))
         body_max = GATEWAY_MAX_BODY if upstream else MAX_BODY
@@ -122,12 +130,12 @@ class Fortress:
             return 403, "Access denied."
         if acl != "allow" and owner_verdict(exact) == "block":     # BLOCK_ASNS
             return 403, "Access denied."
-        if acl == "allow" and (upstream or path in PUBLIC):
+        if acl == "allow" and (upstream or path in PUBLIC) and not mfa_path:
             ctx["allowlisted"] = True
             return None
         # Apps and scripts (API_KEYS): their own identity, limits and bans instead of the browser check. A hostile
         # page can't add this header to a cross-site request without the browser asking your site first (CORS).
-        if upstream and apikeys.KEYS and not forced and apikeys.HEADER in h:
+        if upstream and apikeys.KEYS and not forced and apikeys.HEADER in h and not mfa_path:
             return await self.api_client(h[apikeys.HEADER], ip, path, h, ctx, now, S)
         # Banned session: always refused. Banned IP without a session: only the appeal paths, so a visitor banned
         # by mistake (e.g. framed by a hostile page in an old browser) can recover by solving a harder PoW.
@@ -137,7 +145,7 @@ class Fortress:
             return 403, "Access denied."
 
         # 2. ONE store round trip for everything this request needs
-        public = (path in PUBLIC and path != HEALTH) or open_path or (upstream and not sid)
+        public = (path in PUBLIC and path not in (HEALTH, READY)) or open_path or (upstream and not sid)
         W = RATE_LIMIT_WINDOW
         b = int(now // W)
         if forced:                      # hostile pages burn only their own small bucket, never the visitor's
@@ -195,7 +203,7 @@ class Fortress:
             # anonymous counters so a logged-out cookie can't skip the network ban, the per-network rate limit or
             # the overload share. One extra round trip, only for the rare revoked cookie.
             rkey, rmax = "rl", RATE_LIMIT_MAX
-            public = (path in PUBLIC and path != HEALTH) or open_path or upstream
+            public = (path in PUBLIC and path not in (HEALTH, READY)) or open_path or upstream
             ops2, ix2 = [], {}
 
             def add2(name, op):

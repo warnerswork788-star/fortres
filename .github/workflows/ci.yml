@@ -169,10 +169,8 @@ jobs:
       TRAEFIK_RBAC_SHA256: 01e592c73d42c225351fe41b40162fc77ec5239773e7d7be81d40bba08f65f27
       TRAEFIK_GATEWAY_RBAC_SHA256: 902f7c693f7b0328e9ef8455f30990e6222a1691bb53bde0e28b18abde41f5f9
       GATEWAY_API: v1.4.0               # the version Traefik v3.6 is built against
-      ISTIO: 1.30.9                     # Helm charts checked against the digests in Istio's chart index
-      ISTIO_BASE_SHA256: 126d1089721879cf1e374ec6064c30afd625a44b7ab9a6bced6819a91cb61763
-      ISTIO_ISTIOD_SHA256: f69f9a534f5ceee98fefda0442e73ea349099a5868433c993717bd612f680709
-      ISTIO_GATEWAY_SHA256: a24a4bafa1cc59ad93fe6650afa36deffa534eda06b1331da861d757637be2b3
+      ISTIO: 1.30.9                     # Helm charts come from the GitHub release tarball, pinned by its digest
+      ISTIO_SHA256: 4d0ca08331086dc55a1bd3206b1103cd8202a64254f499c9242576b09241e517
       ENVOY_GATEWAY: v1.10.0            # its Helm chart (with the Gateway API CRDs), checked by sha256
       ENVOY_GATEWAY_SHA256: 0f72c9050c33dbaab39b865e8cb5ed77f263720b22368eda4ce687077649e659
       CONTROLLER: ${{ matrix.controller }}
@@ -228,28 +226,22 @@ jobs:
           fi
           kind load docker-image fortres:ci echo:ci
           if [ "$CONTROLLER" = istio ]; then
-            # Charts come from ci/istio-charts/ when vendored (no network needed, so a chart-bucket outage can't
-            # break CI); otherwise they are fetched from the release bucket (dl retries transient failures). Either
-            # way the three tarballs are checked against the pinned digests below, so the source can't change them.
-            if [ -f ci/istio-charts/base-$ISTIO.tgz ]; then
-              echo "istio charts: vendored (ci/istio-charts)"
-              cp ci/istio-charts/base-$ISTIO.tgz ci/istio-charts/istiod-$ISTIO.tgz ci/istio-charts/gateway-$ISTIO.tgz .
-            else
-              echo "istio charts: release bucket"
-              for c in base istiod gateway; do
-                dl curl -fsSLO https://istio-release.storage.googleapis.com/charts/$c-$ISTIO.tgz
-              done
-            fi
-            printf '%s  %s\n' "$ISTIO_BASE_SHA256" base-$ISTIO.tgz "$ISTIO_ISTIOD_SHA256" istiod-$ISTIO.tgz \
-              "$ISTIO_GATEWAY_SHA256" gateway-$ISTIO.tgz | sha256sum -c
+            # Istio's Helm charts (base, istiod, gateway) ship inside the official release tarball on GitHub, an
+            # always-reachable host -- so CI no longer depends on the release GCS bucket (which blocked runners).
+            # The whole tarball is pinned by digest, so its contents can't change under us; dl retries transient
+            # network failures.
+            dl curl -fsSLo istio.tgz https://github.com/istio/istio/releases/download/$ISTIO/istio-$ISTIO-linux-amd64.tar.gz
+            echo "$ISTIO_SHA256  istio.tgz" | sha256sum -c
+            tar xzf istio.tgz
+            CHARTS=istio-$ISTIO/manifests/charts
             # attacks/kind_istio.yaml: istiod values, gateway values, the Gateway (three YAML documents)
             awk 'BEGIN{n=0} /^---$/{n++; next} {print > ("istio-part" n ".yaml")}' attacks/kind_istio.yaml
             mv istio-part0.yaml istiod-values.yaml && mv istio-part1.yaml gateway-values.yaml
             mv istio-part2.yaml istio-gateway.yaml
-            helm install istio-base base-$ISTIO.tgz -n istio-system --create-namespace --wait
-            helm install istiod istiod-$ISTIO.tgz -n istio-system -f istiod-values.yaml --wait --timeout 300s
+            helm install istio-base "$CHARTS/base" -n istio-system --create-namespace --wait
+            helm install istiod "$CHARTS/istio-control/istio-discovery" -n istio-system -f istiod-values.yaml --wait --timeout 300s
             kubectl create namespace istio-ingress
-            helm install istio-ingress gateway-$ISTIO.tgz -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
+            helm install istio-ingress "$CHARTS/gateway" -n istio-ingress -f gateway-values.yaml --wait --timeout 300s
           elif [ "$CONTROLLER" = envoy-gateway ]; then
             dl helm pull oci://docker.io/envoyproxy/gateway-helm --version $ENVOY_GATEWAY
             echo "$ENVOY_GATEWAY_SHA256  gateway-helm-$ENVOY_GATEWAY.tgz" | sha256sum -c

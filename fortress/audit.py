@@ -23,11 +23,14 @@ import secrets
 import threading
 import time
 
-from .config import AUDIT_LOG, SECRET, log
+from .config import AUDIT_LOG, SECRETS, log
 
 _ZERO = "0" * 64
-# A dedicated chain key, derived from the server secret so the audit key is not the raw signing key.
-_KEY = hmac.new(SECRET, b"fortress-audit-chain-v1", hashlib.sha256).digest()
+# Dedicated chain keys, one derived from each key on the signing keyring (so the audit key is never the raw
+# signing key). Records are SIGNED with the primary (_KEYS[0]); verification TRIES EVERY key, so an audit log
+# keeps verifying across a SERVER_SECRET rotation -- a retired key still in SERVER_SECRET_OLD can still verify
+# the segment it wrote. (Once a key is dropped entirely, its segment is no longer verifiable, by design.)
+_KEYS = [hmac.new(k, b"fortress-audit-chain-v1", hashlib.sha256).digest() for k in SECRETS]
 
 
 def _canon(seq, ts, instance, event):
@@ -36,8 +39,23 @@ def _canon(seq, ts, instance, event):
                       sort_keys=True, separators=(",", ":"), default=str).encode("utf-8", "surrogatepass")
 
 
+def _mac_with(key, prev, seq, ts, instance, event):
+    return hmac.new(key, prev.encode("ascii") + _canon(seq, ts, instance, event), hashlib.sha256).hexdigest()
+
+
 def mac(prev, seq, ts, instance, event):
-    return hmac.new(_KEY, prev.encode("ascii") + _canon(seq, ts, instance, event), hashlib.sha256).hexdigest()
+    """Sign a record with the primary audit key (the newest)."""
+    return _mac_with(_KEYS[0], prev, seq, ts, instance, event)
+
+
+def mac_verify(expected, prev, seq, ts, instance, event):
+    """True if `expected` matches this record's MAC under ANY key on the keyring (keyring-aware verification,
+    so a rotation does not invalidate already-written audit entries). Constant-time per compare."""
+    ok = False
+    for key in _KEYS:
+        if hmac.compare_digest(str(expected), _mac_with(key, prev, seq, ts, instance, event)):
+            ok = True
+    return ok
 
 
 class Audit:
@@ -103,9 +121,9 @@ def verify_file(path):
                                      "removed or reordered)" % lineno
                 if rec["seq"] != n:
                     return False, n, "line %d has seq %r, expected %d" % (lineno, rec["seq"], n)
-                expect = mac(rec["prev"], rec["seq"], rec["ts"], rec["instance"], rec["event"])
-                if not hmac.compare_digest(expect, str(rec["mac"])):
-                    return False, n, "line %d mac does not verify (record was tampered with)" % lineno
+                if not mac_verify(rec["mac"], rec["prev"], rec["seq"], rec["ts"], rec["instance"], rec["event"]):
+                    return False, n, "line %d mac does not verify (record was tampered with, or its signing " \
+                                     "key is no longer in SERVER_SECRET / SERVER_SECRET_OLD)" % lineno
                 prev, n = rec["mac"], n + 1
     except OSError as e:
         return False, n, "cannot read %s (%s)" % (path, e)
