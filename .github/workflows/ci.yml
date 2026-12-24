@@ -109,6 +109,12 @@ jobs:
           cd "$RUNNER_TEMP"
           python "$GITHUB_WORKSPACE/fuzz/fuzz_requests.py" -dict="$GITHUB_WORKSPACE/fuzz/fortress.dict" \
             -max_total_time=600 -print_final_stats=1 corpus || { for f in crash-*; do echo "== $f"; xxd "$f"; done; exit 1; }
+      - name: Coverage-guided fuzzing of the parsers and crypto helpers (5 minutes)
+        run: |
+          mkdir -p "$RUNNER_TEMP/pcorpus"
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/fuzz/fuzz_parsers.py" -max_total_time=300 -print_final_stats=1 pcorpus \
+            || { for f in crash-*; do echo "== $f"; xxd "$f"; done; exit 1; }
 
   attacks:
     runs-on: ubuntu-24.04
