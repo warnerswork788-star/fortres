@@ -110,10 +110,14 @@ v28: depth beyond the gate. The gate itself has held across ~1,700 attacks and r
      layer -- defence in depth behind the X-Fortress-Auth header. UPSTREAM_CA verifies the backend against a
      private CA. Disabling verification is refused in production.
   8. Assurance. Property-based tests (Hypothesis) now cover the new parsers and the keyring/MFA tokens; the
-     release workflow additionally verifies the SLSA provenance and SBOM attestations at release time (a release
-     that cannot prove its own supply chain fails). New config is REFUSED, not just warned, where it would weaken
-     a production deployment (weak retired keys, TLS verification off). No change to the existing request path
-     unless you opt into these features.
+     release image ships with an SBOM and SLSA provenance attached (buildkit) and is cosign-signed (its keyless
+     signature verified at release). New config is REFUSED, not just warned, where it would weaken a production
+     deployment (weak retired keys, TLS verification off). No change to the existing request path unless you opt
+     into these features.
+     (v30 fix: the v28 release step mistakenly ran `cosign verify-attestation` on the buildkit SBOM/provenance,
+     which are OCI in-toto attestations, not cosign-signed ones -- so it failed the first time a release was cut
+     from it. The step now signs and verifies the image signature; the SBOM/provenance remain attached and are
+     inspected with `docker buildx imagetools inspect` / `cosign download attestation`.)
 
 v27: deployment guardrails. Most real break-ins go around a gateway, not through it -- misconfiguration is the
      usual door -- so startup now flags the three configs that matter most: a long-but-low-entropy SERVER_SECRET
