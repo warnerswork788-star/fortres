@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v29 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v30 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -24,6 +24,20 @@ BREACH_CHECK + REGISTER_PATHS (+ PASSWORD_FIELDS, BREACH_API, BREACH_MIN_COUNT, 
 BREACH_FAIL_OPEN) for breached-password screening; TOTP_SECRETS + TOTP_PATHS (+ TOTP_DIGITS, TOTP_STEP, TOTP_TTL,
 TOTP_TRY_MAX) for the gate's TOTP second factor; UPSTREAM_CA / UPSTREAM_CLIENT_CERT / UPSTREAM_CLIENT_KEY /
 UPSTREAM_TLS_VERIFY for mutual TLS to the backend.
+
+v30: external penetration-test retest (a classmate's authorized scan of a live instance). The one finding it
+     reported as MEDIUM -- a "TE.CL request-smuggling desync" -- is NOT a smuggling vulnerability: reproduced live
+     with raw sockets, a CL+TE request is rejected with 400 by the gate (as before), the backend is never reached,
+     and the "desync" is single-connection HTTP pipelining of the client's OWN bytes, every one of which is still
+     fully gated (the report's own evidence shows the "smuggled" request getting 403/401, i.e. gated not bypassed,
+     and its byte-identical probes giving opposite verdicts across runs -- the signature of a measurement
+     artifact). No gate bypass, no backend desync, no cross-connection effect (all three tested and ruled out).
+     The report's WebSocket item was "not observable" because Fortress 403s the Upgrade pre-routing -- working as
+     intended. One legitimate hardening came out of it and is applied: a request with ambiguous framing (CL+TE, a
+     non-chunked Transfer-Encoding, or a duplicate Content-Length/Transfer-Encoding) is now rejected AND the
+     connection is closed (Connection: close), so trailing bytes can never be parsed as a pipelined second
+     request -- RFC 9112 6.1, and defense in depth if any other proxy is ever placed in front. Keep-alive is
+     unchanged for normal and valid-chunked requests. No change to what is accepted or forwarded.
 
 v29: review follow-ups (judging an external improvement list). Most items were already handled or deliberate and
      left as-is -- MemoryStore needs no lock (single asyncio loop, no await inside any read-modify-write; now

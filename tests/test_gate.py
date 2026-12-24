@@ -94,6 +94,24 @@ def test_duplicate_headers_and_control_characters():
     assert code(gate(new_ip(), path="/a\x00b")) == 400
 
 
+def test_framing_ambiguity_flags_connection_close():
+    """A framing-ambiguous request (CL+TE, non-chunked TE, duplicate CL/TE) is rejected AND the connection is
+    flagged to close, so no bytes after it are ever parsed as a pipelined second request on the same socket."""
+    for h, dup in [({"transfer-encoding": "chunked", "content-length": "0"}, ()),   # CL + TE
+                   ({"transfer-encoding": "gzip"}, ()),                              # non-chunked TE
+                   ({}, {"content-length"}),                                         # duplicate Content-Length
+                   ({}, {"transfer-encoding"})]:                                     # duplicate Transfer-Encoding
+        ctx = {}
+        assert code(gate(new_ip(), h=h, dup=dup, ctx=ctx)) == 400
+        assert ctx.get("close") is True, (h, dup)
+    # keep-alive is preserved otherwise: a normal request, a valid chunked request, and an ordinary (non-framing)
+    # 400 must NOT force the connection closed.
+    for h, want in [({}, None), ({"transfer-encoding": "chunked"}, None), ({"host": "evil.example"}, 400)]:
+        ctx = {}
+        assert code(gate(new_ip(), h=h, ctx=ctx)) == want
+        assert not ctx.get("close"), h
+
+
 @pytest.mark.parametrize("upstream", [False, True])
 def test_methods(upstream):
     for m in ("GET", "HEAD"):

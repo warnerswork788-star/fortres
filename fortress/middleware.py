@@ -98,9 +98,19 @@ class Fortress:
         if ALLOWED_HOSTS and hostname(h.get("host", "")) not in ALLOWED_HOSTS:
             return 400, "Bad request."
         if dup & NO_DUPLICATES or CTRL.search(path):
+            # Duplicate Content-Length / Transfer-Encoding is a framing ambiguity: close the connection on reject
+            # (see the Transfer-Encoding check below) so no trailing bytes are ever parsed as a second request.
+            if dup & {"transfer-encoding", "content-length"}:
+                ctx["close"] = True
             return 400, "Bad request."
         te = h.get("transfer-encoding")
         if te is not None and (te.strip().lower() != "chunked" or "content-length" in h):
+            # CL+TE together (or a non-chunked TE) is the classic request-smuggling signal. Reject AND close the
+            # connection (ctx["close"]): the body framing was ambiguous, so any bytes after it must NOT be parsed
+            # as a pipelined next request on this keep-alive connection (RFC 9112 6.1). Fortress is the edge
+            # parser and never forwards such a request, so this can't desync the backend; closing also removes
+            # the ambiguity entirely if any other proxy is ever placed in front.
+            ctx["close"] = True
             return 400, "Bad request."          # CL+TE together is the classic request-smuggling signal
         # Request shape is checked BEFORE any counter moves: a form/text-plain POST that a hostile page can send
         # without CORS (even from browsers with no Sec-Fetch headers) is refused here at zero cost to the visitor.
@@ -557,10 +567,14 @@ class Fortress:
                         headers[k] = v
             await send(msg)
 
-        async def reject(status, detail, retry=None):
-            hdrs = {"Retry-After": str(retry)} if retry else None
+        async def reject(status, detail, retry=None, close=False):
+            hdrs = {}
+            if retry:
+                hdrs["Retry-After"] = str(retry)
+            if close:                 # framing-ambiguous request: tell uvicorn to close so no leftover is pipelined
+                hdrs["Connection"] = "close"
             try:
-                await JSONResponse({"detail": detail}, status_code=status, headers=hdrs)(scope, receive, send_w)
+                await JSONResponse({"detail": detail}, status_code=status, headers=hdrs or None)(scope, receive, send_w)
             except Exception:       # the server already answered/closed a malformed connection: nothing to send,
                 log.debug("client connection already closed")   # and no traceback per request (log flooding)
 
@@ -627,7 +641,7 @@ class Fortress:
             body = TOTP_PAGE.replace("__N__", scope["state"]["nonce"])
             return await HTMLResponse(body, status_code=401)(scope, receive, send_w)
         if verdict:
-            return await reject(*verdict)
+            return await reject(*verdict, close=ctx.get("close", False))
         scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
         scope["state"]["appeal"] = bool(ctx.get("appeal"))
 
