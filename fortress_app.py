@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v30 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v31 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -24,6 +24,23 @@ BREACH_CHECK + REGISTER_PATHS (+ PASSWORD_FIELDS, BREACH_API, BREACH_MIN_COUNT, 
 BREACH_FAIL_OPEN) for breached-password screening; TOTP_SECRETS + TOTP_PATHS (+ TOTP_DIGITS, TOTP_STEP, TOTP_TTL,
 TOTP_TRY_MAX) for the gate's TOTP second factor; UPSTREAM_CA / UPSTREAM_CLIENT_CERT / UPSTREAM_CLIENT_KEY /
 UPSTREAM_TLS_VERIFY for mutual TLS to the backend.
+
+v31: deep-span testing (test where the existing suites hadn't looked). Audited every regex for ReDoS (clean --
+     all anchored char-classes, no backtracking) and worst-case parser timing within input bounds (clean). Then
+     attacked the one under-tested direction -- the BACKEND -> Fortress path -- with a scriptable malicious/buggy
+     upstream, which found two real bugs in gateway mode, both now fixed with regression tests:
+  1. Connection-pool poisoning. A backend that sent extra bytes after its response (an overrun, a pipelined
+     second response, or a CL/TE response desync) had its keep-alive connection pooled with those bytes still on
+     the wire -- so the NEXT request on that pooled connection was served the stale/leftover bytes as its
+     response (cross-request, potentially cross-client, corruption). Fix: Upstream.release no longer pools a
+     connection that has h11 trailing_data; such a connection is dropped.
+  2. Response-side CL/TE hang. A backend response carrying BOTH Content-Length and Transfer-Encoding (a desync
+     signal, or a buggy app) had its hop-by-hop Transfer-Encoding stripped but kept the stale Content-Length, so
+     the client waited forever for bytes that never came. Fix: when the backend response was chunked, drop its
+     Content-Length too (RFC 9112: TE supersedes CL); the ASGI server re-frames the body.
+     Both only affect gateway mode and the backend direction; the gate's request-side handling is unchanged
+     (attack suite 570/0). A new coverage-guided parser fuzz target was also added earlier this round; the
+     >100M-execution campaign across it and the request fuzzer found no product bug.
 
 v30: external penetration-test retest (a classmate's authorized scan of a live instance). The one finding it
      reported as MEDIUM -- a "TE.CL request-smuggling desync" -- is NOT a smuggling vulnerability: reproduced live

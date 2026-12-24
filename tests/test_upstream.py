@@ -76,6 +76,29 @@ def test_normal_request_and_keepalive_reuse():
     run_with_app(app, test)
 
 
+def test_overrun_backend_does_not_poison_the_pool():
+    """A backend that sends a valid response PLUS extra bytes (an overrun / pipelined second response, or a
+    CL/TE desync) must NOT have its connection pooled: the leftover bytes would otherwise be served to the NEXT
+    request as its response -- cross-request poisoning. The next request must get its own clean response from a
+    fresh connection."""
+    async def app(r, w, n):
+        await _read_head(r)
+        if n == 1:
+            # valid response, then a leftover second full response left on the wire
+            w.write(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nfirst")
+            w.write(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nPOISON")
+        else:
+            w.write(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nclean")
+        await w.drain()
+
+    async def test(pool, count):
+        assert await get(pool) == (200, b"first")
+        # the poisoned connection must have been dropped, so this opens a NEW connection and gets "clean"
+        assert await get(pool) == (200, b"clean")
+        assert count[0] == 2 and free_slots(pool) == pool.MAX       # overrun conn not pooled; no slot leaked
+    run_with_app(app, test)
+
+
 def test_app_not_listening_is_an_upstream_error():
     async def main():
         s = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
