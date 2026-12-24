@@ -96,6 +96,16 @@ for _s in [_secret] + _old_secrets:
     if _b_s not in SECRETS:
         SECRETS.append(_b_s)
 
+# Multi-tenancy (Gate 1) -- OFF by default. When MULTI_TENANT is unset, nothing below changes: there is one
+# implicit tenant (the process globals) and every stored key and signature is exactly as it was. When on, each
+# request is resolved to a tenant by its validated Host (see fortress/tenancy.py) and isolated from every other
+# tenant in BOTH the store (key namespace t:<id>:...) and the crypto (that tenant's own signing keyring), so one
+# tenant's bans, limits, sessions and challenges can never touch -- or be forged for -- another's.
+MULTI_TENANT = _flag("MULTI_TENANT", False)
+TENANTS_FILE = os.getenv("TENANTS_FILE", "").strip()
+if MULTI_TENANT and not TENANTS_FILE:
+    sys.exit("MULTI_TENANT=1 requires TENANTS_FILE (a JSON list of tenants).")
+
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
 UPSTREAM_URL = os.getenv("UPSTREAM_URL", "").strip()

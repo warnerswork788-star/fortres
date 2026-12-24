@@ -422,14 +422,29 @@ class NotesDB(_Sqlite):
 
 
 class Guarded:
-    """Wrap a store so every backend error becomes StoreDown."""
+    """Wrap a store so every backend error becomes StoreDown -- and, in multi-tenant mode, so every key is
+    namespaced to the tenant bound on the current request. The namespacing lives at this single choke point, so
+    every call site (bans, limits, sessions, challenges, ACLs, ...) is isolated with no change of its own; when
+    no tenant is bound (single-tenant, the default) the prefix is "" and keys are untouched."""
+    _KEYED = frozenset(("incr", "get", "set", "exists", "add", "delete", "scan"))
+
     def __init__(self, inner):
         self.i = inner
 
     def __getattr__(self, name):
         fn = getattr(self.i, name)
+        keyed = name in self._KEYED
+        multi = name == "multi"
 
         async def call(*a, **k):
+            if (keyed or multi) and a:
+                from . import tenancy
+                p = tenancy.prefix()
+                if p:
+                    if multi:
+                        a = ([(op[0], p + op[1]) + tuple(op[2:]) for op in a[0]],) + a[1:]
+                    else:
+                        a = (p + a[0],) + a[1:]
             try:        # a hung store must not hold requests (and connections) open: fail closed, fast
                 return await asyncio.wait_for(fn(*a, **k), STORE_TIMEOUT)
             except Exception as e:
