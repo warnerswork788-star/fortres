@@ -40,6 +40,14 @@ v32: multi-tenancy foundation (Gate 1 of the path to paid/subscription use; see 
      proven by tests/test_tenancy.py; the live Host->tenant routing + per-tenant upstream selection in the
      middleware/gateway, plus the control plane and billing, are the next increments and remain gated behind Gate 0
      (independent audit + production soak) before any paid launch.
+     [routing] Live Host->tenant routing now wired: in multi-tenant mode the middleware resolves each HTTP and
+     WebSocket request to a tenant by its validated Host and binds it for the whole request (store namespace +
+     signing key), refusing unknown hosts (404) before any gate work; tenant hostnames are unioned into the Host
+     allowlist. The gateway keeps one keep-alive pool per backend and forwards each request to the bound tenant's
+     own upstream_url (never sharing connections across tenants), falling back to the global UPSTREAM_URL for a
+     tenant that sets none. Proven end to end by tests/test_tenant_routing.py (two tenants, two backends: each
+     host reaches its own backend, unknown host -> 404, and tenant A's session is rejected on tenant B over the
+     wire). Still off by default; full suite 807 passed, attack suite 570/0.
 
 v31: deep-span testing (test where the existing suites hadn't looked). Audited every regex for ReDoS (clean --
      all anchored char-classes, no backtracking) and worst-case parser timing within input bounds (clean). Then
