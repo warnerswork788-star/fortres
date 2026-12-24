@@ -179,6 +179,17 @@ def test_request_and_answer_rewritten(monkeypatch):
     assert b"".join(m.get("body", b"") for m in sent[1:]) == b"ok" and sent[-1]["more_body"] is False
 
 
+def test_chunked_response_drops_backend_content_length(monkeypatch):
+    # A backend that sends BOTH Content-Length and Transfer-Encoding (a response desync / smuggling shape, or
+    # just a buggy app): Transfer-Encoding wins and is hop-by-hop (stripped), so the stale Content-Length must be
+    # dropped too -- forwarding it would make the client wait for bytes that never come (a hang). RFC 9112.
+    ans = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
+    _, sent, refused = run_proxy(monkeypatch, scope(), answer=ans, ctx={"sid": "s1"})
+    h = dict((k.decode().lower(), v.decode()) for k, v in sent[0]["headers"])
+    assert refused == [] and "content-length" not in h and "transfer-encoding" not in h
+    assert b"".join(m.get("body", b"") for m in sent[1:]) == b""        # dechunked empty body, no hang
+
+
 def test_no_query_no_question_mark_and_hsts_with_secure_cookies(monkeypatch):
     monkeypatch.setattr(G, "COOKIE_SECURE", True)
     seen, sent, _ = run_proxy(monkeypatch, scope(), answer=b"HTTP/1.1 204 No Content\r\nx-frame-options: DENY\r\n\r\n")

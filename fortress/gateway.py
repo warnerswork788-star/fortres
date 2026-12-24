@@ -132,7 +132,12 @@ class Upstream:
     async def release(self, conn, reuse):
         try:
             h11c = conn[0]
-            if reuse and h11c.our_state is h11.DONE and h11c.their_state is h11.DONE:
+            # Only pool a connection that finished cleanly AND has NO leftover bytes. A backend that sent extra
+            # bytes after its response (an overrun, a pipelined second response, or a CL/TE desync) leaves
+            # trailing_data; reusing such a socket would hand those stale bytes to the NEXT request as its
+            # response -- cross-request poisoning. When that happens, drop the connection instead of pooling it.
+            if (reuse and h11c.our_state is h11.DONE and h11c.their_state is h11.DONE
+                    and not h11c.trailing_data[0]):
                 h11c.start_next_cycle()
                 conn[3] = time.monotonic()
                 self.idle.append(conn)
@@ -359,9 +364,16 @@ async def proxy(scope, receive, send, reject, ctx):
     try:
         headers = []
         seen = set()
+        # If the backend response was chunked, Transfer-Encoding (hop-by-hop) is stripped below and the body is
+        # re-framed by the ASGI server. Its Content-Length must then be dropped too: keeping it would (a) hand the
+        # client a length that no longer matches the re-framed body, and (b) if the backend sent CL+TE together
+        # (a response desync / smuggling signal), forward the bogus smuggling length. RFC 9112: TE supersedes CL.
+        had_te = any(k.decode("latin1").lower() == "transfer-encoding" for k, _ in resp.headers)
         for k, v in resp.headers:
             name = k.decode("latin1").lower()
             if name in _STRIP_RESP:
+                continue
+            if name == "content-length" and had_te:
                 continue
             if name == "set-cookie" and v.decode("latin1").split("=", 1)[0].strip().lower() in _COOKIE_NAMES:
                 continue
