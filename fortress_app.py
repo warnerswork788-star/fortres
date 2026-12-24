@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v31 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v32 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -24,6 +24,22 @@ BREACH_CHECK + REGISTER_PATHS (+ PASSWORD_FIELDS, BREACH_API, BREACH_MIN_COUNT, 
 BREACH_FAIL_OPEN) for breached-password screening; TOTP_SECRETS + TOTP_PATHS (+ TOTP_DIGITS, TOTP_STEP, TOTP_TTL,
 TOTP_TRY_MAX) for the gate's TOTP second factor; UPSTREAM_CA / UPSTREAM_CLIENT_CERT / UPSTREAM_CLIENT_KEY /
 UPSTREAM_TLS_VERIFY for mutual TLS to the backend.
+
+v32: multi-tenancy foundation (Gate 1 of the path to paid/subscription use; see docs/GATE0.md). OFF by default --
+     with MULTI_TENANT unset nothing changes, there is one implicit tenant and every stored key and signature is
+     exactly as before (full suite byte-for-byte unchanged, attack suite 570/0). When MULTI_TENANT=1 + TENANTS_FILE
+     (a JSON table of tenants: id, hostnames, optional upstream_url, a 32+ char signing secret and optional retired
+     keys), each request is resolved to a tenant by its validated Host and isolated from every other tenant in TWO
+     independent layers, both at a single choke point so no call site changes:
+       - STORE: every key is namespaced t:<id>:... (stores.Guarded), so one tenant's bans/limits/sessions/
+         challenges/login-lockouts are invisible and untouchable to another;
+       - CRYPTO: every cookie/session/challenge/MFA MAC is keyed to that tenant's own keyring (helpers._h/_h_valid),
+         so a token minted for one tenant is cryptographically invalid for any other -- isolation in depth.
+     New module fortress/tenancy.py (Tenant, Registry with strict validation that refuses duplicate ids/hostnames,
+     weak/short secrets and malformed upstreams; a contextvar bound per request). This is the isolation core and is
+     proven by tests/test_tenancy.py; the live Host->tenant routing + per-tenant upstream selection in the
+     middleware/gateway, plus the control plane and billing, are the next increments and remain gated behind Gate 0
+     (independent audit + production soak) before any paid launch.
 
 v31: deep-span testing (test where the existing suites hadn't looked). Audited every regex for ReDoS (clean --
      all anchored char-classes, no backtracking) and worst-case parser timing within input bounds (clean). Then

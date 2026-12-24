@@ -14,6 +14,7 @@ from .config import (ALLOWED_HOSTS, BAN_TTL, BIND_IP, CLOUDFLARE, COOKIE_SECURE,
     STRIKE_LIMIT, STRIKE_TTL, TRUSTED, TRUST_CLOUDFLARE, TRUST_UNIX, log)
 from .observability import (ALERTS, METRICS, gauge, security_event)
 from .stores import (StoreDown, store)
+from . import tenancy
 
 def _b(x):
     """Lossless text->bytes. 'ignore' would silently drop lone surrogates and let two different
@@ -26,16 +27,21 @@ def _mac(key, *parts):
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 def _h(*parts):
-    """Sign with the PRIMARY key (SECRETS[0] == SECRET). What we issue is always signed with the newest key."""
-    return _mac(SECRET, *parts)
+    """Sign with the PRIMARY key. In multi-tenant mode that is the active tenant's own newest key, so every
+    cookie / session / challenge is cryptographically bound to its tenant; unbound (single-tenant) it is the
+    process SECRET (== SECRETS[0]). What we issue is always signed with the newest key."""
+    ks = tenancy.secrets()
+    return _mac(ks[0] if ks else SECRET, *parts)
 
 def _h_valid(sig, *parts):
-    """True if `sig` matches the MAC of `parts` under any key on the verification keyring (primary + retired).
-    Lets a session cookie or PoW challenge signed before a key rotation keep verifying until it expires.
-    Constant-time per compare; every key is tried (no early return) so the number of keys, not which one
-    matched, is all the timing can reveal -- and that is not secret."""
+    """True if `sig` matches the MAC of `parts` under any key on the active verification keyring. In multi-tenant
+    mode that is the active tenant's keyring (primary + retired) ONLY -- a token minted for another tenant can
+    never verify here, even if its stored key somehow collided. Unbound it is the process keyring (SECRETS).
+    Lets a cookie or PoW challenge signed before a key rotation keep verifying until it expires. Constant-time
+    per compare; every key is tried (no early return) so the number of keys, not which one matched, is all the
+    timing can reveal -- and that is not secret."""
     ok = False
-    for key in SECRETS:
+    for key in (tenancy.secrets() or SECRETS):
         if hmac.compare_digest(_b(sig), _b(_mac(key, *parts))):
             ok = True
     return ok

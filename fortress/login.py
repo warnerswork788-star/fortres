@@ -20,6 +20,7 @@ from urllib.parse import parse_qs
 from .config import (LOGIN_ACCOUNT_MAX, LOGIN_FAIL_STATUS, LOGIN_FIELDS, LOGIN_PATHS,
                      LOGIN_VISITOR_MAX, LOGIN_WINDOW, SECRET, STRIKE_LIMIT, log)
 from .helpers import canon, safe_strike, sliding_incr
+from . import tenancy
 from .observability import METRICS, security_event
 from .stores import StoreDown, store
 
@@ -159,8 +160,11 @@ def account_name(body, content_type, query=b""):
 
 
 def account_key(name):
-    """Account names never reach the store in clear: a keyed hash, useless without SERVER_SECRET."""
-    return hmac.new(SECRET, b"login-account\x00" + name.encode("utf-8", "surrogatepass"),
+    """Account names never reach the store in clear: a keyed hash, useless without the signing secret. In
+    multi-tenant mode the active tenant's key is used (and the store entry is tenant-namespaced besides), so the
+    same account name under two tenants is neither equal nor linkable."""
+    ks = tenancy.secrets()
+    return hmac.new(ks[0] if ks else SECRET, b"login-account\x00" + name.encode("utf-8", "surrogatepass"),
                     hashlib.sha256).hexdigest()[:32]
 
 
