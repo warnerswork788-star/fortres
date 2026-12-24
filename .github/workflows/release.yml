@@ -1,7 +1,6 @@
 # On a version tag (git tag v18 && git push origin v18): build the image, publish it to GitHub's container registry
-# with an SBOM and build provenance, sign it with Sigstore (keyless: the signature names this repository's workflow,
-# no key to steal), then verify the signature AND that the SLSA provenance and SBOM attestations are present and
-# signed by this workflow (a release that can't prove its own supply chain fails). Check an image yourself:
+# with an SBOM and build provenance (buildkit in-toto attestations), sign the image with Sigstore (keyless: the
+# signature names this repository's workflow, no key to steal), then verify that signature. Check an image yourself:
 #   cosign verify ghcr.io/OWNER/REPO@sha256:... \
 #     --certificate-identity-regexp '^https://github.com/OWNER/REPO/.github/workflows/release.yml@refs/tags/v' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
@@ -66,18 +65,14 @@ jobs:
           ISSUER: https://token.actions.githubusercontent.com
         run: |
           cosign sign --yes "$IMAGE"
-          # Verify the signature...
+          # Verify the signature (keyless: the certificate names this repo's release workflow). The SBOM and SLSA
+          # provenance are attached to the image by the build step above (sbom: true, provenance: mode=max) as
+          # buildkit in-toto attestations -- NOT cosign-signed attestations, so they are inspected with
+          # `docker buildx imagetools inspect` / `cosign download attestation`, not `cosign verify-attestation`.
           cosign verify "$IMAGE" --certificate-identity "$ID" \
-            --certificate-oidc-issuer "$ISSUER" > /dev/null
-          # ...and that the SLSA build provenance and SBOM attestations are present and signed by this workflow,
-          # so a release can never ship unsigned or without its supply-chain attestations (fail-closed release).
-          cosign verify-attestation "$IMAGE" --type slsaprovenance \
-            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/" \
-            --certificate-oidc-issuer "$ISSUER" > /dev/null
-          cosign verify-attestation "$IMAGE" --type spdxjson \
-            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/" \
             --certificate-oidc-issuer "$ISSUER" > /dev/null
           {
             echo "Signed: \`$IMAGE\`"
-            echo "Verified: signature, SLSA provenance, SBOM (SPDX)."
+            echo "Verified: keyless signature (identity \`$ID\`)."
+            echo "Attached by the build: SBOM + SLSA provenance (buildkit in-toto attestations)."
           } >> "$GITHUB_STEP_SUMMARY"
