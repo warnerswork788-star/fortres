@@ -48,9 +48,11 @@ def one(data):
     code = fdp.ConsumeUnicodeNoSurrogates(fdp.ConsumeIntInRange(0, 16))
     method = METHODS[fdp.ConsumeIntInRange(0, len(METHODS) - 1)]
 
-    # --- canon: idempotent, absolute, never escapes above root ---
+    # --- canon: always absolute, never carries a literal traversal escape. (canon is a deliberate bounded 2x
+    # decoder -- a proxy decodes once, the app once -- NOT a fixpoint, so it is intentionally not idempotent:
+    # a literal %25 must survive; see test_gate.py canon("/a%252525") == "/a%25".) ---
     c = H.canon(txt)
-    assert c.startswith("/") and "/../" not in c + "/" and H.canon(c) == c, ("canon", txt, c)
+    assert c.startswith("/") and "/../" not in c + "/" and not c.endswith("/.."), ("canon", txt, c)
 
     # --- session / MFA tokens: a value we did not sign must NEVER verify ---
     assert H.check_session(txt, ua, "1.2.3.4", None) is False, ("check_session forged", txt)

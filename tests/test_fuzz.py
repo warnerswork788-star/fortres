@@ -138,9 +138,13 @@ from fortress import login as _L         # noqa: E402
 
 
 @given(anytext)
-def test_canon_is_idempotent(path):
-    once = F.canon(path)
-    assert F.canon(once) == once         # canonicalising a canonical path changes nothing
+def test_canon_output_is_safe(path):
+    # canon() is deliberately a BOUNDED decoder (it unquotes exactly twice: a proxy decodes once, the app once),
+    # NOT a fixpoint -- so a literal %25 survives and canon is intentionally not idempotent (see
+    # test_gate.py: canon("/a%252525") == "/a%25"). The security invariants are that the classification path is
+    # always absolute and can never carry a literal traversal escape, whatever the input.
+    c = F.canon(path)
+    assert c.startswith("/") and "/../" not in c + "/" and not c.endswith("/..")
 
 
 @given(st.lists(anytext, min_size=1, max_size=4))
