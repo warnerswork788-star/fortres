@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fortress control plane</title>
+<!-- Local operator tool. Static, no dependencies, no CDN. It calls the Fortress ADMIN API from YOUR browser
+     with an admin token you paste in; nothing is stored or sent anywhere else. Open it from disk
+     (file://.../index.html) on a trusted machine. Do NOT host it publicly or embed a token in it. The admin API
+     is reachable only from ADMIN_NETWORKS, so run this from within that network. -->
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; }
+  fieldset { border: 1px solid #8884; border-radius: 8px; margin-bottom: 1rem; }
+  label { display: inline-block; min-width: 7rem; }
+  input, select, button { font: inherit; padding: .35rem .5rem; margin: .2rem 0; }
+  input[type=text], input[type=password] { width: 22rem; max-width: 100%; }
+  table { border-collapse: collapse; width: 100%; margin-top: .5rem; }
+  th, td { border: 1px solid #8884; padding: .4rem .6rem; text-align: left; }
+  th { background: #8881; }
+  .muted { color: #888; } .err { color: #c0392b; white-space: pre-wrap; } .ok { color: #2e7d32; }
+  .note { background: #f1c40f22; border: 1px solid #f1c40f88; border-radius: 8px; padding: .6rem .8rem; }
+  code { background: #8882; padding: 0 .25rem; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>Fortress — control plane</h1>
+<p class="note"><b>Local operator tool.</b> Runs entirely in your browser; your token is never stored or sent
+anywhere but the Fortress admin API you point it at. Use it from inside <code>ADMIN_NETWORKS</code> on a trusted
+machine. Read-only views here; changes (onboard/remove tenants) go through the admin API directly.</p>
+
+<fieldset>
+  <legend>Connection</legend>
+  <div><label for="base">Fortress URL</label><input id="base" type="text" placeholder="https://gateway.example.com"></div>
+  <div><label for="prefix">Admin prefix</label><input id="prefix" type="text" value="/.fortress/admin/"></div>
+  <div><label for="token">Admin token</label><input id="token" type="password" placeholder="Bearer token (ADMIN_TOKEN)"></div>
+  <div>
+    <button id="btn-tenants">Load tenants</button>
+    <label for="period" style="min-width:auto; margin-left:1rem;">Usage period</label>
+    <select id="period"><option value="month">month</option><option value="day">day</option></select>
+    <button id="btn-usage">Load usage</button>
+  </div>
+  <div id="status" class="muted"></div>
+</fieldset>
+
+<div id="out"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function conn() {
+  const base = $("base").value.trim().replace(/\/+$/, "");
+  const prefix = $("prefix").value.trim();
+  const token = $("token").value.trim();
+  if (!base || !token) throw new Error("Enter the Fortress URL and an admin token first.");
+  return { base, prefix, token };
+}
+
+async function call(path) {
+  const { base, prefix, token } = conn();
+  const r = await fetch(base + prefix + path, { headers: { "authorization": "Bearer " + token } });
+  const text = await r.text();
+  let body; try { body = JSON.parse(text); } catch { body = text; }
+  if (!r.ok) throw new Error("HTTP " + r.status + "\n" + (typeof body === "string" ? body : JSON.stringify(body, null, 2)));
+  return body;
+}
+
+function status(msg, cls) { const s = $("status"); s.className = cls || "muted"; s.textContent = msg; }
+
+function table(headers, rows) {
+  const h = "<tr>" + headers.map((x) => "<th>" + esc(x) + "</th>").join("") + "</tr>";
+  const b = rows.map((r) => "<tr>" + r.map((c) => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("");
+  return "<table>" + h + b + "</table>";
+}
+
+$("btn-tenants").onclick = async () => {
+  try {
+    status("Loading tenants…");
+    const data = await call("tenants");
+    const ts = (data.tenants || []);
+    $("out").innerHTML = "<h2>Tenants (" + ts.length + ")" +
+      (data.multi_tenant ? "" : " — multi-tenant OFF") + "</h2>" +
+      table(["id", "hostnames", "upstream", "plan", "quota/day"],
+        ts.map((t) => [t.id, (t.hostnames || []).join(", "), t.upstream_url || "(default)",
+          (t.policy && t.policy.plan) || "", (t.policy && t.policy.quota_day) || ""]));
+    status("Loaded " + ts.length + " tenant(s). Secrets are never returned.", "ok");
+  } catch (e) { $("out").innerHTML = ""; status(e.message, "err"); }
+};
+
+$("btn-usage").onclick = async () => {
+  try {
+    const period = $("period").value;
+    status("Loading " + period + " usage…");
+    const data = await call("usage?period=" + encodeURIComponent(period));
+    const u = data.usage || {};
+    const rows = Object.keys(u).sort().map((k) => [k, u[k]]);
+    $("out").innerHTML = "<h2>Usage — " + esc(data.period || period) + "</h2>" +
+      table(["tenant", "requests"], rows);
+    status("Loaded usage for " + rows.length + " tenant(s).", "ok");
+  } catch (e) { $("out").innerHTML = ""; status(e.message, "err"); }
+};
+</script>
+</body>
+</html>
