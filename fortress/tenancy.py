@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -42,6 +43,18 @@ class Tenant:
     @property
     def prefix(self) -> str:
         return "t:" + self.id + ":"
+
+    def to_dict(self, include_secrets=False):
+        """JSON view. Secrets are NEVER included unless asked (persistence only) -- the control-plane readout must
+        not leak signing keys."""
+        d = {"id": self.id, "hostnames": sorted(self.hostnames), "upstream_url": self.upstream_url,
+             "policy": self.policy}
+        if include_secrets:
+            ss = [s.decode("utf-8", "surrogatepass") for s in self.secrets]
+            d["secret"] = ss[0]
+            if ss[1:]:
+                d["secret_old"] = ss[1:]
+        return d
 
 
 _ID_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
@@ -63,6 +76,36 @@ def _secrets_of(entry, where):
     return tuple(out)
 
 
+def _build_tenant(entry, where):
+    """Validate ONE tenant entry and return a Tenant. Uniqueness of id and hostnames is the caller's job (so this
+    is reused by both the startup parse and the runtime control plane). Raises ValueError on any malformed field.
+    """
+    if not isinstance(entry, dict):
+        raise ValueError("%s is not an object" % where)
+    tid = entry.get("id", "")
+    if not isinstance(tid, str) or not tid or not set(tid) <= _ID_OK or len(tid) > 64:
+        raise ValueError("%s: 'id' must be 1-64 chars of [A-Za-z0-9_-]" % where)
+    hosts = entry.get("hostnames", [])
+    if not isinstance(hosts, list) or not hosts:
+        raise ValueError("tenant %s: 'hostnames' must be a non-empty list" % tid)
+    norm = set()
+    for h in hosts:
+        if not isinstance(h, str) or not h.strip():
+            raise ValueError("tenant %s: bad hostname" % tid)
+        norm.add(h.strip().lower().rstrip("."))
+    up = (entry.get("upstream_url") or "").strip()
+    if up:
+        u = urlsplit(up)
+        if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment \
+                or u.username or u.password or "\\" in up:
+            raise ValueError("tenant %s: upstream_url must look like http://app:3000" % tid)
+    policy = entry.get("policy", {}) or {}
+    if not isinstance(policy, dict):
+        raise ValueError("tenant %s: 'policy' must be an object" % tid)
+    return Tenant(id=tid, hostnames=frozenset(norm), upstream_url=up,
+                  secrets=_secrets_of(entry, "tenant %s" % tid), policy=policy)
+
+
 def _parse(raw):
     """Parse + validate the tenants document into {id: Tenant} and {hostname: Tenant}. Raises ValueError on any
     malformed, duplicate or ambiguous entry -- a misconfigured tenant table must stop startup, never silently
@@ -72,37 +115,14 @@ def _parse(raw):
         raise ValueError("TENANTS_FILE must be a non-empty JSON array of tenant objects")
     by_id, by_host = {}, {}
     for i, entry in enumerate(data):
-        if not isinstance(entry, dict):
-            raise ValueError("tenant #%d is not an object" % i)
-        tid = entry.get("id", "")
-        if not isinstance(tid, str) or not tid or not set(tid) <= _ID_OK or len(tid) > 64:
-            raise ValueError("tenant #%d: 'id' must be 1-64 chars of [A-Za-z0-9_-]" % i)
-        if tid in by_id:
-            raise ValueError("duplicate tenant id %r" % tid)
-        hosts = entry.get("hostnames", [])
-        if not isinstance(hosts, list) or not hosts:
-            raise ValueError("tenant %s: 'hostnames' must be a non-empty list" % tid)
-        norm = set()
-        for h in hosts:
-            if not isinstance(h, str) or not h.strip():
-                raise ValueError("tenant %s: bad hostname" % tid)
-            hn = h.strip().lower().rstrip(".")
+        t = _build_tenant(entry, "tenant #%d" % i)
+        if t.id in by_id:
+            raise ValueError("duplicate tenant id %r" % t.id)
+        for hn in t.hostnames:
             if hn in by_host:
-                raise ValueError("hostname %r is claimed by two tenants (%s, %s)" % (hn, by_host[hn].id, tid))
-            norm.add(hn)
-        up = (entry.get("upstream_url") or "").strip()
-        if up:
-            u = urlsplit(up)
-            if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment \
-                    or u.username or u.password or "\\" in up:
-                raise ValueError("tenant %s: upstream_url must look like http://app:3000" % tid)
-        policy = entry.get("policy", {}) or {}
-        if not isinstance(policy, dict):
-            raise ValueError("tenant %s: 'policy' must be an object" % tid)
-        t = Tenant(id=tid, hostnames=frozenset(norm), upstream_url=up,
-                   secrets=_secrets_of(entry, "tenant %s" % tid), policy=policy)
-        by_id[tid] = t
-        for hn in norm:
+                raise ValueError("hostname %r is claimed by two tenants (%s, %s)" % (hn, by_host[hn].id, t.id))
+        by_id[t.id] = t
+        for hn in t.hostnames:
             by_host[hn] = t
     return by_id, by_host
 
@@ -128,6 +148,46 @@ class Registry:
     @property
     def tenants(self):
         return tuple(self._by_id.values())
+
+    def upsert(self, entry):
+        """Add or replace a tenant at runtime (control plane). Validates `entry`, then swaps in new id/host maps
+        so the gate routes to it immediately. Raises ValueError and changes NOTHING if the entry is invalid or a
+        hostname already belongs to a DIFFERENT tenant. No await between validation and swap, so a concurrent
+        resolve() on the event loop always sees a consistent table."""
+        t = _build_tenant(entry, "tenant %r" % entry.get("id", ""))
+        for hn in t.hostnames:
+            owner = self._by_host.get(hn)
+            if owner is not None and owner.id != t.id:
+                raise ValueError("hostname %r is already used by tenant %s" % (hn, owner.id))
+        new_id = dict(self._by_id)
+        new_id[t.id] = t
+        new_host = {h: tt for h, tt in self._by_host.items() if tt.id != t.id}   # drop this id's old hostnames
+        for hn in t.hostnames:
+            new_host[hn] = t
+        self._by_id, self._by_host = new_id, new_host
+        ALLOWED_HOSTS.update(t.hostnames)
+        return t
+
+    def remove(self, tid):
+        """Remove a tenant at runtime; returns the removed Tenant or None. Its hostnames stop resolving and leave
+        the Host allowlist."""
+        t = self._by_id.get(tid)
+        if t is None:
+            return None
+        self._by_id = {k: v for k, v in self._by_id.items() if k != tid}
+        self._by_host = {h: tt for h, tt in self._by_host.items() if tt.id != tid}
+        for hn in t.hostnames:
+            ALLOWED_HOSTS.discard(hn)
+        return t
+
+    def save(self, path):
+        """Persist the current tenants (WITH secrets) to `path` atomically, so a restart reloads this same table.
+        Written via a temp file + rename so a crash mid-write can't leave a half-written tenants file."""
+        data = [t.to_dict(include_secrets=True) for t in self._by_id.values()]
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
 
 
 def _load():

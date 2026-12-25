@@ -56,6 +56,16 @@ v32: multi-tenancy foundation (Gate 1 of the path to paid/subscription use; see 
      (a meter/invoice job polls it with the admin token); no billing SDK or key lives in the gate. New module
      fortress/metering.py; proven by tests/test_metering.py (per-tenant isolation, quota 429 end to end over the
      wire, fail-open on store down, off when no tenant bound, snapshot export). Full suite 813 passed, 570/0.
+     [control-plane] Runtime tenant onboarding + readout behind the existing admin token + ADMIN_NETWORKS (no new
+     public surface; admin is dispatched before tenant binding, so it runs globally). The registry gained loop-safe
+     upsert/remove (rebuild the host map and ALLOWED_HOSTS with no await between validate and swap) and atomic
+     persistence to TENANTS_FILE (temp + rename). Admin API: GET <ADMIN_PATH>tenants (every tenant, NEVER secrets),
+     POST <ADMIN_PATH>tenant (create/update, validated, persisted -- routes immediately), POST
+     <ADMIN_PATH>tenant-remove. Proven by tests/test_control_plane.py end to end: onboard a tenant at runtime and
+     it routes to its backend at once, a hostname already owned by another tenant is refused, remove stops it
+     routing (unknown host -> 404), the tenants file is kept in step, and the readout never leaks a secret. Full
+     suite 818 passed, attack suite 570/0. Remaining before any paid launch: a Gate-1 re-audit of the multi-tenancy
+     boundary, and Gate 0 (independent audit + production soak) with the legal/ops layers.
 
 v31: deep-span testing (test where the existing suites hadn't looked). Audited every regex for ReDoS (clean --
      all anchored char-classes, no backtracking) and worst-case parser timing within input bounds (clean). Then
