@@ -28,10 +28,11 @@ jobs:
         shell: bash
         run: |
           python -m venv venv
-          if [ -f venv/bin/pip ]; then PIP=venv/bin/pip; PY=venv/bin/python; else PIP="venv/Scripts/pip"; PY="venv/Scripts/python"; fi
+          if [ -f venv/bin/python ]; then PY=venv/bin/python; else PY="venv/Scripts/python"; fi
           echo "PY=$PY" >> "$GITHUB_ENV"
-          "$PIP" install -q --upgrade pip
-          "$PIP" install -q -r requirements.txt
+          # use `python -m pip` (not the pip executable) so pip can upgrade itself on Windows too
+          "$PY" -m pip install -q --upgrade pip
+          "$PY" -m pip install -q -r requirements.txt
       - name: Boot with the slowloris guard + health-check
         shell: bash
         env:

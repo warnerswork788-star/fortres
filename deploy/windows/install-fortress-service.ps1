@@ -14,8 +14,9 @@ New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
 Copy-Item "$src\fortress" "$Prefix\fortress" -Recurse -Force
 Copy-Item "$src\fortress_app.py","$src\requirements.txt" $Prefix -Force
 python -m venv "$Prefix\venv"
-& "$Prefix\venv\Scripts\pip.exe" install --upgrade pip
-& "$Prefix\venv\Scripts\pip.exe" install -r "$Prefix\requirements.txt"
+# use `python -m pip` so pip can upgrade itself on Windows (the pip.exe can't replace itself while running)
+& "$Prefix\venv\Scripts\python.exe" -m pip install --upgrade pip
+& "$Prefix\venv\Scripts\python.exe" -m pip install -r "$Prefix\requirements.txt"
 
 $uvicorn = "$Prefix\venv\Scripts\uvicorn.exe"
 $args = "fortress_app:app --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port $Port --no-proxy-headers --no-server-header --timeout-keep-alive 5 --ws-max-size 1048576"

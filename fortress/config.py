@@ -281,6 +281,10 @@ GATEWAY_TIMEOUT = _int("GATEWAY_TIMEOUT", 60, 1, 3600)
 GATEWAY_SECRET = os.getenv("GATEWAY_SECRET", "")
 # Your app on a unix socket can't be reached from any network at all: nobody can go around the gate.
 UPSTREAM_SOCKET = os.getenv("UPSTREAM_UNIX_SOCKET", "").strip()
+if UPSTREAM_SOCKET and not hasattr(socket, "AF_UNIX"):
+    # Unix-domain sockets don't exist on this platform (e.g. Windows). Fail clearly at startup instead of an
+    # AttributeError on the first proxied request. Everything else runs cross-platform; use a TCP UPSTREAM_URL.
+    sys.exit("UPSTREAM_UNIX_SOCKET needs Unix-domain sockets, which this platform lacks. Use a TCP UPSTREAM_URL.")
 if UPSTREAM_SOCKET and not GATEWAY:
     sys.exit("UPSTREAM_UNIX_SOCKET needs UPSTREAM_URL too (its host is sent as the Host header, e.g. http://app).")
 
