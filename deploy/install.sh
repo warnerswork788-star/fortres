@@ -26,8 +26,8 @@ install_common() {
   # copy the program (entry + package + requirements); skip VCS and local junk
   cp -R "$SRC/fortress" "$SRC/fortress_app.py" "$SRC/requirements.txt" "$PREFIX/"
   "$PYTHON" -m venv "$PREFIX/venv"
-  "$PREFIX/venv/bin/pip" install -q --upgrade pip
-  "$PREFIX/venv/bin/pip" install -q -r "$PREFIX/requirements.txt"
+  "$PREFIX/venv/bin/python" -m pip install -q --upgrade pip
+  "$PREFIX/venv/bin/python" -m pip install -q -r "$PREFIX/requirements.txt"
   say "dependencies installed"
 }
 
