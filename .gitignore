@@ -16,3 +16,8 @@ integrations/java/target/
 *.gem
 ai-review/
 ai-attack/
+
+# Generated single-file bundles / full-source dumps (deliverables, not source -- regenerate on demand)
+FORTRESS_ALL_CODE.txt
+fortress_full_program.py
+fortress_standalone.py
