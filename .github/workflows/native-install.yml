@@ -1,0 +1,79 @@
+# Exercise the NATIVE (non-container) install paths on each OS, so deploy/ and packaging/ are tested, not just
+# written. Boots the gateway from a venv with the slowloris guard and health-checks it on Linux, macOS and
+# Windows; validates the systemd unit, launchd plist, Homebrew formula and the Windows service script. These jobs
+# are advisory (not in the required set); the container image + Helm chart stay the gating artifacts. Building
+# real .deb/.rpm stays on-platform (packaging/*/README.md) and is not attempted here.
+name: native-install
+on:
+  push: {branches: [main]}
+  pull_request:
+    paths: ["deploy/**", "packaging/**", "fortress/**", "fortress_app.py", "requirements.txt", ".github/workflows/native-install.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  boot-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Create venv + install (the native install's core)
+        shell: bash
+        run: |
+          python -m venv venv
+          if [ -f venv/bin/pip ]; then PIP=venv/bin/pip; PY=venv/bin/python; else PIP="venv/Scripts/pip"; PY="venv/Scripts/python"; fi
+          echo "PY=$PY" >> "$GITHUB_ENV"
+          "$PIP" install -q --upgrade pip
+          "$PIP" install -q -r requirements.txt
+      - name: Boot with the slowloris guard + health-check
+        shell: bash
+        env:
+          SERVER_SECRET: ci-native-install-secret-0123456789abc
+          ALLOWED_HOSTS: 127.0.0.1
+          COOKIE_SECURE: "false"
+          STORE: memory
+          PORT: "8099"
+        run: |
+          export FORTRESS_DATA_DIR="$(mktemp -d)"
+          "$PY" -m uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol \
+            --host 127.0.0.1 --port 8099 --no-proxy-headers --no-server-header &
+          UP=$!
+          ok=0
+          for i in $(seq 1 60); do
+            code=$(curl -fsS -H "Host: 127.0.0.1" "http://127.0.0.1:8099/healthz" -o /dev/null -w '%{http_code}' || true)
+            if [ "$code" = "200" ]; then ok=1; break; fi
+            sleep 0.5
+          done
+          ready=$(curl -fsS -H "Host: 127.0.0.1" "http://127.0.0.1:8099/readyz" -o /dev/null -w '%{http_code}' || true)
+          kill $UP 2>/dev/null || true
+          echo "healthz=$code readyz=$ready"
+          [ "$ok" = 1 ] || { echo "gateway did not come up healthy"; exit 1; }
+
+  validate-packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      - name: Installer + plist + formula + unit are well-formed
+        run: |
+          bash -n deploy/install.sh
+          python -c "import xml.dom.minidom as m; m.parse('deploy/launchd/com.fortress.gateway.plist'); print('launchd plist OK')"
+          ruby -c packaging/homebrew/fortress.rb
+          # make systemd-analyze happy about the ExecStart path, then verify the unit parses
+          sudo mkdir -p /opt/fortress/venv/bin
+          printf '#!/bin/sh\n' | sudo tee /opt/fortress/venv/bin/uvicorn >/dev/null
+          sudo chmod +x /opt/fortress/venv/bin/uvicorn
+          sudo useradd --system --no-create-home fortress 2>/dev/null || true
+          systemd-analyze verify deploy/systemd/fortress.service && echo "systemd unit OK"
+      - name: PowerShell service script parses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [void][ScriptBlock]::Create((Get-Content -Raw deploy/windows/install-fortress-service.ps1))
+          Write-Host "windows service script OK"

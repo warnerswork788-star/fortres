@@ -266,8 +266,15 @@ def test_network_owners(gz):
             f.write(rows)
     else:
         open(path, "w").write(rows)
+    dd = tempfile.mkdtemp()
     env = dict(os.environ, ASN_DB=path, BLOCK_ASNS="AS64502", HOSTING_ASNS="64500", HOSTING_BITS="2",
-               FORTRESS_DATA_DIR=tempfile.mkdtemp())
+               FORTRESS_DATA_DIR=dd,
+               # This test checks the HOSTING_BITS offset, not adaptive PoW. Pin the adaptive thresholds sky-high
+               # and give the probe its own store, so a loaded/shared suite run can't push the global mint/strike
+               # boost >= 2 (which would make the "easy" home challenge coincidentally pass the hosting check and
+               # flip easy_from_hosting from 403 to 200). Keeps the assertion deterministic.
+               GLOBAL_MINT_SOFT="100000000", ATTACK_SOFT="100000000",
+               STORE_PATH=os.path.join(dd, "probe-state.db"))
     env.pop("UPSTREAM_URL", None)
     p = subprocess.run([sys.executable, "-c", ASN_PROBE], cwd=ROOT, env=env, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr[-1500:]
