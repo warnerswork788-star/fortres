@@ -1,0 +1,69 @@
+# Self-improvement, with a human in the loop. On a schedule, run the project's own quality/security scanners and,
+# if they surface anything, OPEN AN ISSUE for a maintainer to review. It never edits code, never pushes, never
+# merges -- the program proposes, a person decides. (Autonomous self-modification of a security gateway is a
+# deliberate non-goal; see docs/SELF_HEALING.md.)
+name: self-improve
+on:
+  schedule:
+    - cron: "17 7 * * 1"          # weekly, Monday 07:17 UTC (jittered minute)
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write                    # the ONLY write it has: to file a review request. No code/push/merge rights.
+
+concurrency:
+  group: self-improve
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Install
+        run: |
+          python -m pip install -U pip
+          pip install -r requirements-dev.txt || true
+          pip install pip-audit bandit ruff
+      - name: Scan (advisory; never fails the job)
+        id: scan
+        run: |
+          set +e
+          : > findings.md
+          echo "## Dependency vulnerabilities (pip-audit)" >> findings.md
+          pip-audit -r requirements.lock --desc 2>&1 | tail -n 60 >> findings.md || true
+          echo "" >> findings.md
+          echo "## Static security (bandit, high severity)" >> findings.md
+          bandit -q -r fortress -lll 2>&1 | tail -n 40 >> findings.md || true
+          echo "" >> findings.md
+          echo "## Lint (ruff)" >> findings.md
+          ruff check fortress billing 2>&1 | tail -n 40 >> findings.md || true
+          # A crude "is there anything to look at" signal: vulnerabilities found, or bandit/ruff issues.
+          if grep -qiE "vulnerabilit|Issue:|[1-9][0-9]* error" findings.md; then
+            echo "has_findings=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_findings=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open a review request (only if findings)
+        if: steps.scan.outputs.has_findings == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Automated weekly self-improvement scan found items for a maintainer to review."
+            echo "**Nothing has been changed** — this is a proposal, not an applied fix. Review, then act manually."
+            echo ""
+            cat findings.md
+          } > body.md
+          title="self-improve: weekly scan found items to review ($(date -u +%Y-%m-%d))"
+          # avoid piling up duplicates: reuse an open issue with the same label if one exists
+          existing=$(gh issue list --label self-improve --state open --json number --jq '.[0].number' 2>/dev/null)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file body.md
+          else
+            gh label create self-improve --description "Automated improvement proposals (human-reviewed)" --color ededed 2>/dev/null || true
+            gh issue create --title "$title" --label self-improve --body-file body.md
+          fi

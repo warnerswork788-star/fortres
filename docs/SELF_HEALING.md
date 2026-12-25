@@ -1,0 +1,59 @@
+# Self-healing and self-improvement — what Fortress does on its own (and what it deliberately won't)
+
+Fortress is built to **recover from trouble by itself at runtime** and to **surface its own improvements for a
+human to approve**. It does **not** rewrite its own running code or auto-apply unreviewed changes — that is a
+deliberate non-goal, explained at the end.
+
+## 1. Runtime self-healing (automatic, bounded, already on)
+- **Fails closed, then recovers.** If the store (Redis/SQLite) hangs or errors, requests get a fast 503 instead
+  of slipping through unjudged (unless you set `FAIL_OPEN`); when the store comes back, normal service resumes
+  with no restart. Store calls are time-bounded so a wedged store can't hold connections open.
+- **Connection-pool repair.** The gateway's keep-alive pool drops any connection that went stale or left
+  leftover bytes, opening a fresh one — so a flaky backend or a mid-stream failure can't poison later requests.
+- **Threat-feed resilience.** Block lists refresh in the background on a schedule; a download or parse that fails
+  keeps the last-good copy (and a saved cache across restarts) instead of dropping protection.
+- **Adaptive proof-of-work.** The browser-check difficulty rises automatically under load/attack and relaxes when
+  things calm down — the gate tunes its own cost without intervention.
+- **Overload shedding.** Under a flood the gate sheds load (configurable ceilings) rather than falling over, and
+  recovers when pressure drops.
+
+## 2. Self-diagnosis + orchestrator-driven restart (the safe "self-repair")
+The industry-safe way for a service to "repair itself" is to **report its health and let the orchestrator recycle
+it** — not to restart itself from inside (which risks restart storms turning a blip into an outage).
+- **`GET <ADMIN_PATH>selfcheck`** (admin-token + `ADMIN_NETWORKS`) actively probes the store and reports each
+  component's health (`store`, `signing_keys`, `gateway_mode`, `multi_tenant`, `tenants`, `blocklist_networks`),
+  returning **200** when healthy and **503** when a core component is down. Point monitoring at it.
+- **`GET <READY>`** (`/readyz`) is store-probed and cached; wire it to your **readiness** probe so a copy with a
+  dead store is taken out of rotation and returned when it recovers.
+- **`GET <HEALTH>`** (`/healthz`) is intentionally shallow; wire it to **liveness** so a transient store blip does
+  **not** kill a healthy pod. Kubernetes/systemd/Docker then restart only a genuinely dead process.
+- **Weekly patched-image rebuild** (`.github/workflows/rebuild.yml`) rebuilds and republishes the image with the
+  latest base-image and dependency security fixes, so deployments that track it self-update their CVEs.
+
+Recommended Kubernetes probes (the Helm chart wires these):
+```
+livenessProbe:  { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 10, failureThreshold: 6 }
+readinessProbe: { httpGet: { path: /readyz,  port: 8000 }, periodSeconds: 5,  failureThreshold: 3 }
+```
+
+## 3. Self-improvement — with a human in the loop
+`.github/workflows/self-improve.yml` runs weekly (and on demand): it runs the project's own scanners
+(`pip-audit` for vulnerable dependencies, `bandit` for static security, `ruff` for lint) and, **if anything turns
+up, opens/updates a GitHub issue labelled `self-improve`** for a maintainer to review. It has only `issues:write`
+permission — it **never edits code, pushes, or merges**. The program proposes; a person decides and acts. This
+sits alongside the existing CI (unit + attack suite + mutation + coverage-guided fuzzing) that already catches
+regressions on every change.
+
+## 4. What Fortress deliberately will NOT do
+**No autonomous self-modification.** Fortress will not rewrite its own running code, fetch-and-apply code changes
+unattended, or auto-deploy "improvements" without human review. For a security gateway this is a feature, not a
+limitation:
+- A gate that can change itself is a gate an attacker — or a malformed input, or a buggy heuristic — can change.
+  Self-modification would be the single most valuable thing to compromise.
+- Every change must stay on the audited path: human review → CI (tests, attack suite, mutation, fuzz) → **signed**
+  release. Autonomous edits would break that chain and the audit trail the whole design depends on.
+- "It improved itself" is not something you can hand an auditor or a customer. Reviewed, signed, test-gated
+  changes are.
+
+So Fortress heals itself at runtime and tells you how to make it better — but a human, and the signed pipeline,
+stay in the loop for anything that changes the code.

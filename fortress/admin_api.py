@@ -6,7 +6,7 @@ import logging
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, MULTI_TENANT, TENANTS_FILE)
+from .config import (ADMIN_PATH, GATEWAY, MULTI_TENANT, SECRETS, TENANTS_FILE)
 from .observability import (ALERTS, security_event)
 from . import tenancy
 from .stores import (StoreDown, store)
@@ -32,7 +32,9 @@ async def admin(scope, receive, send, admin_ip):
        POST block  {"cidr": "...", "ttl": seconds (0 or absent = until removed)}
        POST allow  {"cidr": "...", "ttl": ...}
        POST remove {"list": "block"|"allow", "cidr": "..."}
-       GET  usage[?period=day|month]      -> per-tenant request counts (multi-tenant billing export)"""
+       GET  usage[?period=day|month]      -> per-tenant request counts (multi-tenant billing export)
+       GET  selfcheck                     -> component health self-diagnosis (200 healthy / 503 degraded)
+       GET  tenants                        -> list tenants (no secrets); POST tenant / tenant-remove to manage"""
     action, method = scope["path"][len(ADMIN_PATH):], scope["method"]
 
     async def reply(status, body):
@@ -63,6 +65,28 @@ async def admin(scope, receive, send, admin_ip):
             return await reply(200, {"bans": bans, "blocked": lists["block"], "allowed": lists["allow"],
                                      "static_blocked": [str(n) for n in BLOCK_IPS],
                                      "static_allowed": [str(n) for n in ALLOW_IPS]})
+        if action == "selfcheck" and method == "GET":
+            # Self-diagnosis: actively probe the moving parts so an operator/monitor (or a liveness check) can see
+            # health and auto-recover (restart via the orchestrator) BEFORE users notice. Read-only; it changes
+            # nothing. 200 when healthy, 503 when a core component is down.
+            comp = {}
+            try:
+                await store.set("__selfcheck__", 5)
+                comp["store"] = "ok" if await store.exists("__selfcheck__") else "degraded"
+                await store.delete("__selfcheck__")
+            except StoreDown:
+                comp["store"] = "down"
+            comp["signing_keys"] = len(SECRETS)
+            comp["gateway_mode"] = GATEWAY
+            comp["multi_tenant"] = MULTI_TENANT
+            comp["tenants"] = len(tenancy.registry.tenants)
+            try:
+                from .feeds import Feeds
+                comp["blocklist_networks"] = sum(len(v) for v in getattr(Feeds, "lists", {}).values())
+            except Exception:   # noqa: BLE001 - diagnostics must never raise
+                comp["blocklist_networks"] = None
+            healthy = comp["store"] == "ok" and comp["signing_keys"] >= 1
+            return await reply(200 if healthy else 503, {"ok": healthy, "components": comp})
         if action == "tenants" and method == "GET":
             # Control-plane readout: every tenant, WITHOUT secrets. The dashboard is a separate client of this.
             return await reply(200, {"multi_tenant": MULTI_TENANT,
