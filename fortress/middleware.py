@@ -30,6 +30,7 @@ from .admin_api import (_in_nets, admin)
 from . import apikeys
 from .networks import NET_RATE_MAX, NET_SESSION_MAX, network_of, owner_verdict
 from . import tenancy
+from . import metering
 
 ENVOY_PREFIX = SEC + "/auth"            # Envoy's ext_authz path_prefix: /.fortress/auth + the visitor's path
 # Set by GuardedH11Protocol when it serves a connection; without it the first request logs a slowloris warning.
@@ -667,6 +668,16 @@ class Fortress:
                 return await reject(*verdict, close=ctx.get("close", False))
             scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
             scope["state"]["appeal"] = bool(ctx.get("appeal"))
+
+            # Per-tenant metering + quota (multi-tenant only). Count this admitted request for the bound tenant
+            # and, if its plan sets a daily cap, refuse once the cap is passed -- for that tenant alone, until the
+            # day rolls over. count_request fails open (a store outage returns 0), so metering never takes the
+            # gate down; single-tenant, current() is None and this whole block is skipped.
+            if MULTI_TENANT and ctx.get("upstream") and tenancy.current() is not None:
+                _n = await metering.count_request()
+                _q = metering.quota_day()
+                if _q and _n > _q:
+                    return await reject(429, "This tenant has reached its request quota. Try again later.", 3600)
 
             total = 0
             body_done = False

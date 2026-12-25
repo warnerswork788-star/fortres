@@ -48,6 +48,14 @@ v32: multi-tenancy foundation (Gate 1 of the path to paid/subscription use; see 
      tenant that sets none. Proven end to end by tests/test_tenant_routing.py (two tenants, two backends: each
      host reaches its own backend, unknown host -> 404, and tenant A's session is rejected on tenant B over the
      wire). Still off by default; full suite 807 passed, attack suite 570/0.
+     [metering] Per-tenant usage metering + quota (multi-tenant only). Each request forwarded to a tenant's
+     backend is counted in that tenant's own namespaced store (day + month buckets: meter:req:...); if the
+     tenant's plan sets policy.quota_day, the gate answers 429 for that tenant alone once the daily cap is passed,
+     until the day rolls over. Counting fails open (a store outage never blocks a request). The admin API gains
+     `GET <ADMIN_PATH>usage[?period=day|month]` returning per-tenant request counts -- the billing-pipeline hook
+     (a meter/invoice job polls it with the admin token); no billing SDK or key lives in the gate. New module
+     fortress/metering.py; proven by tests/test_metering.py (per-tenant isolation, quota 429 end to end over the
+     wire, fail-open on store down, off when no tenant bound, snapshot export). Full suite 813 passed, 570/0.
 
 v31: deep-span testing (test where the existing suites hadn't looked). Audited every regex for ReDoS (clean --
      all anchored char-classes, no backtracking) and worst-case parser timing within input bounds (clean). Then

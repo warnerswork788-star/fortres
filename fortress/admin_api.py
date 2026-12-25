@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import re
+from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
 from .config import (ADMIN_PATH)
 from .observability import (ALERTS, security_event)
@@ -29,7 +30,8 @@ async def admin(scope, receive, send, admin_ip):
        POST unban  {"who": ip | "net:<range>" | "k:<API key name>" | "s:<session id>"}
        POST block  {"cidr": "...", "ttl": seconds (0 or absent = until removed)}
        POST allow  {"cidr": "...", "ttl": ...}
-       POST remove {"list": "block"|"allow", "cidr": "..."}"""
+       POST remove {"list": "block"|"allow", "cidr": "..."}
+       GET  usage[?period=day|month]      -> per-tenant request counts (multi-tenant billing export)"""
     action, method = scope["path"][len(ADMIN_PATH):], scope["method"]
 
     async def reply(status, body):
@@ -60,6 +62,13 @@ async def admin(scope, receive, send, admin_ip):
             return await reply(200, {"bans": bans, "blocked": lists["block"], "allowed": lists["allow"],
                                      "static_blocked": [str(n) for n in BLOCK_IPS],
                                      "static_allowed": [str(n) for n in ALLOW_IPS]})
+        if action == "usage" and method == "GET":
+            # Billing export: per-tenant request counts for the current day or month. A billing pipeline polls
+            # this with the admin token and meters/invoices from it -- no billing SDK or key lives in the gate.
+            from . import metering, tenancy
+            want = parse_qs(scope.get("query_string", b"").decode("latin1")).get("period", ["month"])[0]
+            period = want if want in ("day", "month") else "month"
+            return await reply(200, {"period": period, "usage": await metering.snapshot(tenancy.registry, period)})
         if method != "POST":
             return await reply(405, {"detail": "Method not allowed."})
         if action == "unban":
