@@ -198,3 +198,44 @@ def test_multi_tenant_loads_file():
     out = _run({"MULTI_TENANT": "1", "TENANTS_FILE": f})
     assert out.returncode == 0, out.stderr
     assert "N 2" in out.stdout and "R acme" in out.stdout
+
+
+# ---- runtime mutation + serialization (control plane) ------------------------------------------------------
+def test_to_dict_hides_secrets_unless_asked():
+    t = _reg().get("globex")
+    pub = t.to_dict()
+    assert "secret" not in pub and "secret_old" not in pub
+    assert pub["id"] == "globex" and "globex.example.com" in pub["hostnames"]
+    full = t.to_dict(include_secrets=True)
+    assert full["secret"] == "globex-primary-secret-key-0123456789"
+    assert full["secret_old"] == ["globex-retired-secret-key-0123456789"]
+
+
+def test_upsert_and_remove_change_resolution():
+    r = _reg()
+    assert r.resolve("new.example.com") is None
+    r.upsert({"id": "newco", "hostnames": ["new.example.com"], "secret": "newco-signing-secret-0123456789abc"})
+    assert r.resolve("new.example.com").id == "newco"
+    # updating the same id can change its hostnames; the old one stops resolving
+    r.upsert({"id": "newco", "hostnames": ["moved.example.com"], "secret": "newco-signing-secret-0123456789abc"})
+    assert r.resolve("new.example.com") is None and r.resolve("moved.example.com").id == "newco"
+    assert r.remove("newco").id == "newco"
+    assert r.resolve("moved.example.com") is None and r.remove("newco") is None
+
+
+def test_upsert_rejects_a_hostname_owned_by_another_tenant():
+    r = _reg()
+    with pytest.raises(ValueError, match="already used"):
+        r.upsert({"id": "x", "hostnames": ["acme.example.com"], "secret": "x-signing-secret-0123456789abcdef"})
+    assert r.get("x") is None and r.resolve("acme.example.com").id == "acme"   # unchanged
+
+
+def test_save_round_trips_through_parse(tmp_path):
+    r = _reg()
+    r.upsert({"id": "zz", "hostnames": ["zz.example.com"], "secret": "zz-signing-secret-0123456789abcdef",
+              "policy": {"quota_day": 10}})
+    p = str(tmp_path / "t.json")
+    r.save(p)
+    by_id, _ = tenancy._parse(open(p).read())
+    assert set(by_id) == {"acme", "globex", "zz"}
+    assert by_id["zz"].policy == {"quota_day": 10}

@@ -6,8 +6,9 @@ import logging
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH)
+from .config import (ADMIN_PATH, MULTI_TENANT, TENANTS_FILE)
 from .observability import (ALERTS, security_event)
+from . import tenancy
 from .stores import (StoreDown, store)
 from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, _too_broad)
 from .helpers import (BAN_CACHE, normalize_ip)
@@ -62,10 +63,14 @@ async def admin(scope, receive, send, admin_ip):
             return await reply(200, {"bans": bans, "blocked": lists["block"], "allowed": lists["allow"],
                                      "static_blocked": [str(n) for n in BLOCK_IPS],
                                      "static_allowed": [str(n) for n in ALLOW_IPS]})
+        if action == "tenants" and method == "GET":
+            # Control-plane readout: every tenant, WITHOUT secrets. The dashboard is a separate client of this.
+            return await reply(200, {"multi_tenant": MULTI_TENANT,
+                                     "tenants": [t.to_dict() for t in tenancy.registry.tenants]})
         if action == "usage" and method == "GET":
             # Billing export: per-tenant request counts for the current day or month. A billing pipeline polls
             # this with the admin token and meters/invoices from it -- no billing SDK or key lives in the gate.
-            from . import metering, tenancy
+            from . import metering
             want = parse_qs(scope.get("query_string", b"").decode("latin1")).get("period", ["month"])[0]
             period = want if want in ("day", "month") else "month"
             return await reply(200, {"period": period, "usage": await metering.snapshot(tenancy.registry, period)})
@@ -115,6 +120,22 @@ async def admin(scope, receive, send, admin_ip):
                 done = "%s %s%s" % ("blocked" if kind == "block" else "allowlisted", net,
                                     " for %d s" % ttl if ttl else "")
             ACL.loaded = 0                     # this instance applies the change at once; others within seconds
+        elif action in ("tenant", "tenant-remove"):
+            if not MULTI_TENANT:
+                return await reply(400, {"detail": "Multi-tenancy is not enabled (set MULTI_TENANT=1)."})
+            if action == "tenant":
+                try:                           # the POST body IS the tenant entry (id, hostnames, secret, ...)
+                    t = tenancy.registry.upsert(data)
+                except ValueError as e:
+                    return await reply(400, {"detail": str(e)})
+                tenancy.registry.save(TENANTS_FILE)
+                done = "upserted tenant %s" % t.id
+            else:
+                tid = str(data.get("id", ""))
+                if tenancy.registry.remove(tid) is None:
+                    return await reply(404, {"detail": "No such tenant."})
+                tenancy.registry.save(TENANTS_FILE)
+                done = "removed tenant %s" % tid
         else:
             return await reply(404, {"detail": "Unknown admin action."})
     except StoreDown:
