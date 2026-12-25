@@ -1,0 +1,33 @@
+# Fortress gateway as a Linux service. Install (see deploy/install.sh for the automated path):
+#   sudo cp deploy/systemd/fortress.service /etc/systemd/system/
+#   sudo cp deploy/systemd/fortress.env.example /etc/fortress/fortress.env   # then edit + chmod 600
+#   sudo systemctl daemon-reload && sudo systemctl enable --now fortress
+[Unit]
+Description=Fortress security gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=fortress
+Group=fortress
+EnvironmentFile=/etc/fortress/fortress.env
+WorkingDirectory=/opt/fortress
+# the slowloris guard (GuardedH11Protocol) is always on; PORT/LIMIT_CONCURRENCY come from the env file
+ExecStart=/opt/fortress/venv/bin/uvicorn fortress_app:app \
+    --http fortress_app:GuardedH11Protocol --host 0.0.0.0 --port ${PORT} \
+    --no-proxy-headers --no-server-header --timeout-keep-alive 5 --ws-max-size 1048576
+Restart=always
+RestartSec=2
+# self-repair: systemd restarts a crashed/wedged process; readiness/liveness are /readyz and /healthz.
+# hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/fortress
+Environment=FORTRESS_DATA_DIR=/var/lib/fortress
+
+[Install]
+WantedBy=multi-user.target

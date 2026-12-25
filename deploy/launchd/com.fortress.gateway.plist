@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- macOS launchd service for the Fortress gateway. deploy/install.sh substitutes @PREFIX@ and installs this to
+     ~/Library/LaunchAgents/. Edit EnvironmentVariables with real secrets, then: launchctl load -w <plist>.
+     For a system-wide LaunchDaemon, place it in /Library/LaunchDaemons and run launchctl as root. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.fortress.gateway</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@PREFIX@/venv/bin/uvicorn</string>
+    <string>fortress_app:app</string>
+    <string>--http</string><string>fortress_app:GuardedH11Protocol</string>
+    <string>--host</string><string>0.0.0.0</string>
+    <string>--port</string><string>8000</string>
+    <string>--no-proxy-headers</string><string>--no-server-header</string>
+    <string>--timeout-keep-alive</string><string>5</string>
+    <string>--ws-max-size</string><string>1048576</string>
+  </array>
+  <key>WorkingDirectory</key><string>@PREFIX@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FORTRESS_DATA_DIR</key><string>@PREFIX@/data</string>
+    <key>SERVER_SECRET</key><string>replace-with-32+-random-chars</string>
+    <key>GATEWAY_SECRET</key><string>replace-with-32+-random-chars</string>
+    <key>ALLOWED_HOSTS</key><string>example.com</string>
+    <key>UPSTREAM_URL</key><string>http://127.0.0.1:3000</string>
+  </dict>
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/tmp/fortress.log</string>
+  <key>StandardErrorPath</key><string>/tmp/fortress.err</string>
+</dict>
+</plist>

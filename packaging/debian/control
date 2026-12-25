@@ -1,0 +1,15 @@
+Source: fortress
+Section: net
+Priority: optional
+Maintainer: Fortress maintainers <security@example.com>
+Build-Depends: debhelper-compat (= 13), python3 (>= 3.11), python3-venv
+Standards-Version: 4.6.2
+Homepage: https://github.com/warnerswork788-star/fortres
+
+Package: fortress
+Architecture: all
+Depends: ${misc:Depends}, python3 (>= 3.11), python3-venv
+Description: Hardened HTTP security gateway (reverse-proxy / forward-auth)
+ Fortress sits in front of a web app and forwards only requests that pass its
+ zero-trust checks (challenge, session, rate/ban, threat intel, smuggling
+ defenses). Installs a venv under /opt/fortress and a systemd service.
