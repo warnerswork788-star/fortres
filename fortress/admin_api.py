@@ -3,10 +3,11 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, GATEWAY, MULTI_TENANT, SECRETS, TENANTS_FILE)
+from .config import (ADMIN_PATH, AUDIT_LOG, GATEWAY, MULTI_TENANT, SECRETS, TENANTS_FILE, TOTP_PATHS)
 from .observability import (ALERTS, security_event)
 from . import tenancy
 from .stores import (StoreDown, store)
@@ -85,7 +86,26 @@ async def admin(scope, receive, send, admin_ip):
                 comp["blocklist_networks"] = sum(len(v) for v in getattr(Feeds, "lists", {}).values())
             except Exception:   # noqa: BLE001 - diagnostics must never raise
                 comp["blocklist_networks"] = None
-            healthy = comp["store"] == "ok" and comp["signing_keys"] >= 1
+            # newer subsystems:
+            comp["mfa_totp"] = "on" if TOTP_PATHS else "off"
+            comp["audit_log"] = "on" if AUDIT_LOG else "off"
+            comp["metering"] = "on" if MULTI_TENANT else "off"            # per-tenant usage/quota (multi-tenant)
+            # control plane: can tenant changes be persisted? A read-only tenants file (onboarding-by-API turned
+            # off on purpose, e.g. a :ro mount) is a valid MODE, not a fault; a MISSING file means the registry
+            # lost its backing store -> degraded.
+            if MULTI_TENANT:
+                comp["control_plane"] = ("writable" if os.access(TENANTS_FILE, os.W_OK)
+                                         else "readonly" if os.path.exists(TENANTS_FILE) else "missing")
+            # configured backends in gateway mode: the default upstream + distinct per-tenant upstreams
+            try:
+                tenant_ups = {t.upstream_url for t in tenancy.registry.tenants if t.upstream_url}
+                comp["upstreams"] = (1 if GATEWAY else 0) + len(tenant_ups)
+            except Exception:   # noqa: BLE001
+                comp["upstreams"] = None
+            # core-down conditions only (so a transient feed/backend issue doesn't flap liveness): the store and
+            # at least one signing key must be present, and the multi-tenant table must not have lost its file.
+            healthy = (comp["store"] == "ok" and comp["signing_keys"] >= 1
+                       and comp.get("control_plane") != "missing")
             return await reply(200 if healthy else 503, {"ok": healthy, "components": comp})
         if action == "tenants" and method == "GET":
             # Control-plane readout: every tenant, WITHOUT secrets. The dashboard is a separate client of this.

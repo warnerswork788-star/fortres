@@ -21,8 +21,16 @@ deliberate non-goal, explained at the end.
 The industry-safe way for a service to "repair itself" is to **report its health and let the orchestrator recycle
 it** — not to restart itself from inside (which risks restart storms turning a blip into an outage).
 - **`GET <ADMIN_PATH>selfcheck`** (admin-token + `ADMIN_NETWORKS`) actively probes the store and reports each
-  component's health (`store`, `signing_keys`, `gateway_mode`, `multi_tenant`, `tenants`, `blocklist_networks`),
-  returning **200** when healthy and **503** when a core component is down. Point monitoring at it.
+  subsystem's health, returning **200** when healthy and **503** when a core component is down. Point monitoring
+  at it. It covers the whole current feature set:
+  - `store` (live round-trip), `signing_keys` (keyring size), `gateway_mode`, `blocklist_networks`;
+  - `multi_tenant`, `tenants` (count), and `control_plane` — `writable` / `readonly` (onboarding-by-API turned
+    off on purpose, e.g. a read-only tenants mount — a valid mode) / `missing` (the registry lost its backing
+    file → degraded);
+  - `metering` (per-tenant usage/quota, on in multi-tenant mode), `upstreams` (configured backends: the default
+    plus distinct per-tenant upstreams), `mfa_totp`, `audit_log`.
+  Only `store` down, no signing key, or a `missing` tenants file flip it to 503, so a transient feed/backend
+  blip doesn't flap liveness.
 - **`GET <READY>`** (`/readyz`) is store-probed and cached; wire it to your **readiness** probe so a copy with a
   dead store is taken out of rotation and returned when it recovers.
 - **`GET <HEALTH>`** (`/healthz`) is intentionally shallow; wire it to **liveness** so a transient store blip does
