@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
     COOKIE_NAME, CTRL, FAIL_OPEN, FORCED_RATE_MAX, FORWARD_AUTH, GATEWAY, GATEWAY_MAX_BODY, GATEWAY_METHODS,
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
-    METRICS_PATH, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
+    METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT,
     TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, store_down)
@@ -29,6 +29,7 @@ from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_op
 from .admin_api import (_in_nets, admin)
 from . import apikeys
 from .networks import NET_RATE_MAX, NET_SESSION_MAX, network_of, owner_verdict
+from . import tenancy
 
 ENVOY_PREFIX = SEC + "/auth"            # Envoy's ext_authz path_prefix: /.fortress/auth + the visitor's path
 # Set by GuardedH11Protocol when it serves a connection; without it the first request logs a slowloris warning.
@@ -499,46 +500,57 @@ class Fortress:
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
         if not raw_path.startswith(b"/") or scope["path"].startswith(SEC + "/"):
             return await deny()
-        ctx, ip = {"upstream": True}, "unknown"
-        try:
-            ctx["addr"] = client_addr(scope)
-            ip = client_ip(scope)
-            h, dup = parse_headers(scope)
-            h["x-query"] = scope.get("query_string", b"").decode("latin1")
-            ctx["open"] = _is_open(scope["path"], raw_path)
-            ctx["raw"] = raw_path
-            verdict = await self.gate(ip, scope["path"], "GET", h, dup, ctx)
-        except StoreDown:
-            store_down()
-            verdict = (503, "Service unavailable.")
-        except Exception:
-            log.exception("gate error (websocket)")
-            verdict = (400, "Bad request.")
-        record_verdict(verdict[0] if verdict else None)
-        if verdict or ctx.get("crawler"):
-            return await deny()
-        if foreign_ws_origin(h, ctx):
-            log.info("websocket from foreign origin refused ip=%s", ip)
-            return await deny()
-        sid = ctx.get("sid")
-        keys = ["ip:" + ip] + (["s:" + sid] if sid else [])
-        if _ws_open["ip:" + ip] >= WS_PER_IP or (sid and _ws_open["s:" + sid] >= WS_PER_SESSION):
-            return await deny(1013)
-        deadline = time.time() + SESSION_TTL
-        if sid:
-            try:
-                deadline = int((cookie_value(h.get("cookie", ""), COOKIE_NAME) or "0").split(".", 1)[0])
-            except ValueError:
+        _ttok = None
+        if MULTI_TENANT:
+            _thost = next((v.decode("latin1", "replace") for k, v in scope["headers"] if k == b"host"), "")
+            _tenant = tenancy.registry.resolve(_thost)
+            if _tenant is None:
                 return await deny()
-        for k in keys:
-            _ws_open[k] += 1
+            _ttok = tenancy.use(_tenant)
         try:
-            await ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny)
-        finally:
+            ctx, ip = {"upstream": True}, "unknown"
+            try:
+                ctx["addr"] = client_addr(scope)
+                ip = client_ip(scope)
+                h, dup = parse_headers(scope)
+                h["x-query"] = scope.get("query_string", b"").decode("latin1")
+                ctx["open"] = _is_open(scope["path"], raw_path)
+                ctx["raw"] = raw_path
+                verdict = await self.gate(ip, scope["path"], "GET", h, dup, ctx)
+            except StoreDown:
+                store_down()
+                verdict = (503, "Service unavailable.")
+            except Exception:
+                log.exception("gate error (websocket)")
+                verdict = (400, "Bad request.")
+            record_verdict(verdict[0] if verdict else None)
+            if verdict or ctx.get("crawler"):
+                return await deny()
+            if foreign_ws_origin(h, ctx):
+                log.info("websocket from foreign origin refused ip=%s", ip)
+                return await deny()
+            sid = ctx.get("sid")
+            keys = ["ip:" + ip] + (["s:" + sid] if sid else [])
+            if _ws_open["ip:" + ip] >= WS_PER_IP or (sid and _ws_open["s:" + sid] >= WS_PER_SESSION):
+                return await deny(1013)
+            deadline = time.time() + SESSION_TTL
+            if sid:
+                try:
+                    deadline = int((cookie_value(h.get("cookie", ""), COOKIE_NAME) or "0").split(".", 1)[0])
+                except ValueError:
+                    return await deny()
             for k in keys:
-                _ws_open[k] -= 1
-                if _ws_open[k] <= 0:
-                    del _ws_open[k]
+                _ws_open[k] += 1
+            try:
+                await ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny)
+            finally:
+                for k in keys:
+                    _ws_open[k] -= 1
+                    if _ws_open[k] <= 0:
+                        del _ws_open[k]
+        finally:
+            if _ttok is not None:
+                tenancy.reset(_ttok)
 
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
@@ -614,72 +626,86 @@ class Fortress:
                 return await self.forward_auth(scope, send_w)
             if not scope["path"].startswith(SEC + "/"):
                 return await reject(404, "Not found.")     # your proxy serves your app; Fortress only judges
-        ctx = {}
-        if GATEWAY:
-            p = scope["path"]
-            ctx["upstream"] = not p.startswith(SEC + "/")
-            ctx["open"] = ctx["upstream"] and _is_open(p, raw_path)
-            ctx["raw"] = raw_path
-        ip = "unknown"
-        try:      # identity + header parsing inside the guard too: a parsing bug must never skip the gate
-            ctx["addr"] = client_addr(scope)
-            ip = client_ip(scope)
-            h, dup = parse_headers(scope)
-            h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
-            verdict = await self.gate(ip, scope["path"], scope["method"], h, dup, ctx)
-        except StoreDown:
-            store_down()
-            verdict = (503, "Service unavailable.")  # reached only when FAIL_OPEN is off
-        except Exception:                   # a bug or malformed input must NEVER skip the gate
-            log.exception("gate error")
-            verdict = (400, "Bad request.")
-        record_verdict(verdict[0] if verdict else None)
-        if verdict and verdict[0] == "challenge":
-            return await gate_page(scope, send_w)
-        if verdict and verdict[0] == "totp":
-            from .routes import TOTP_PAGE
-            body = TOTP_PAGE.replace("__N__", scope["state"]["nonce"])
-            return await HTMLResponse(body, status_code=401)(scope, receive, send_w)
-        if verdict:
-            return await reject(*verdict, close=ctx.get("close", False))
-        scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
-        scope["state"]["appeal"] = bool(ctx.get("appeal"))
-
-        total = 0
-        body_done = False
-
-        async def limited_receive():
-            nonlocal total, body_done
-            if body_done:      # body fully read: later receive() calls just wait for disconnect, untimed
-                return await receive()
-            try:   # a client that declares a body and then stalls must not hold a worker forever
-                msg = await asyncio.wait_for(receive(), BODY_TIMEOUT)
-            except asyncio.TimeoutError:
-                raise SlowBody from None
-            if msg["type"] == "http.request":
-                total += len(msg.get("body", b""))
-                if total > (GATEWAY_MAX_BODY if ctx.get("upstream") else MAX_BODY):
-                    raise TooLarge
-                body_done = not msg.get("more_body", False)
-            else:
-                body_done = True
-            return msg
-
+        # Multi-tenant routing: resolve THIS request's tenant from its Host and bind it for the whole request, so
+        # every store key and signature below is namespaced + keyed to that tenant. An unknown host is refused
+        # here, before any gate work runs. Off (single-tenant): no binding and nothing below changes.
+        _ttok = None
+        if MULTI_TENANT:
+            _thost = next((v.decode("latin1", "replace") for k, v in scope["headers"] if k == b"host"), "")
+            _tenant = tenancy.registry.resolve(_thost)
+            if _tenant is None:
+                return await reject(404, "Unknown host.")
+            _ttok = tenancy.use(_tenant)
         try:
-            if ctx.get("upstream"):
-                await proxy(scope, limited_receive, send_w, reject, ctx)
-            else:
-                await self.app(scope, limited_receive, send_w)
-        except UpstreamBroke:
-            log.warning("upstream connection failed mid-response")
-        except TooLarge:
-            if not started:
-                await reject(413, "Payload too large.")
-        except SlowBody:
-            log.warning("slow request body from %s", ip)
-            if not started:
-                await reject(408, "Request timeout.")
-        except Exception:
-            log.exception("unhandled error")
-            if not started:
-                await reject(500, "Internal error.")
+            ctx = {}
+            if GATEWAY:
+                p = scope["path"]
+                ctx["upstream"] = not p.startswith(SEC + "/")
+                ctx["open"] = ctx["upstream"] and _is_open(p, raw_path)
+                ctx["raw"] = raw_path
+            ip = "unknown"
+            try:      # identity + header parsing inside the guard too: a parsing bug must never skip the gate
+                ctx["addr"] = client_addr(scope)
+                ip = client_ip(scope)
+                h, dup = parse_headers(scope)
+                h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
+                verdict = await self.gate(ip, scope["path"], scope["method"], h, dup, ctx)
+            except StoreDown:
+                store_down()
+                verdict = (503, "Service unavailable.")  # reached only when FAIL_OPEN is off
+            except Exception:                   # a bug or malformed input must NEVER skip the gate
+                log.exception("gate error")
+                verdict = (400, "Bad request.")
+            record_verdict(verdict[0] if verdict else None)
+            if verdict and verdict[0] == "challenge":
+                return await gate_page(scope, send_w)
+            if verdict and verdict[0] == "totp":
+                from .routes import TOTP_PAGE
+                body = TOTP_PAGE.replace("__N__", scope["state"]["nonce"])
+                return await HTMLResponse(body, status_code=401)(scope, receive, send_w)
+            if verdict:
+                return await reject(*verdict, close=ctx.get("close", False))
+            scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
+            scope["state"]["appeal"] = bool(ctx.get("appeal"))
+
+            total = 0
+            body_done = False
+
+            async def limited_receive():
+                nonlocal total, body_done
+                if body_done:      # body fully read: later receive() calls just wait for disconnect, untimed
+                    return await receive()
+                try:   # a client that declares a body and then stalls must not hold a worker forever
+                    msg = await asyncio.wait_for(receive(), BODY_TIMEOUT)
+                except asyncio.TimeoutError:
+                    raise SlowBody from None
+                if msg["type"] == "http.request":
+                    total += len(msg.get("body", b""))
+                    if total > (GATEWAY_MAX_BODY if ctx.get("upstream") else MAX_BODY):
+                        raise TooLarge
+                    body_done = not msg.get("more_body", False)
+                else:
+                    body_done = True
+                return msg
+
+            try:
+                if ctx.get("upstream"):
+                    await proxy(scope, limited_receive, send_w, reject, ctx)
+                else:
+                    await self.app(scope, limited_receive, send_w)
+            except UpstreamBroke:
+                log.warning("upstream connection failed mid-response")
+            except TooLarge:
+                if not started:
+                    await reject(413, "Payload too large.")
+            except SlowBody:
+                log.warning("slow request body from %s", ip)
+                if not started:
+                    await reject(408, "Request timeout.")
+            except Exception:
+                log.exception("unhandled error")
+                if not started:
+                    await reject(500, "Internal error.")
+        finally:
+            if _ttok is not None:
+                tenancy.reset(_ttok)

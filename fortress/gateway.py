@@ -15,6 +15,7 @@ from .config import (ALLOWED_HOSTS, COOKIE_SECURE, FAIL_OPEN, GATEWAY_OPEN_PATHS
 from .observability import (gauge, upstream_down)
 from .helpers import (BAN_CACHE, SlidingCount, client_addr, client_ip, hostname, safe_strike)
 from .stores import StoreDown
+from . import tenancy
 from . import login as _login
 from . import breach as _breach
 from . import fingerprint as _fingerprint
@@ -213,7 +214,29 @@ class _Stale(Exception):
     pass
 
 
-_upstream = None
+_upstream = None        # the default (no-tenant / UPSTREAM_URL) keep-alive pool, created lazily
+_pools = {}             # per-tenant backends: tenant.upstream_url -> its own Upstream pool, created lazily
+
+def _active_upstream():
+    """(url, uds) for THIS request's backend: the bound tenant's own upstream_url when set, else the global
+    UPSTREAM_URL/UPSTREAM_SOCKET. A tenant with no upstream_url falls back to the global default."""
+    t = tenancy.current()
+    if t is not None and t.upstream_url:
+        return t.upstream_url, None
+    return UPSTREAM_URL, UPSTREAM_SOCKET
+
+def _active_upstream_pool():
+    """The Upstream pool for THIS request's backend. The default backend keeps using the module-level _upstream;
+    each tenant backend gets its own pool so connections are never shared across tenants."""
+    global _upstream
+    t = tenancy.current()
+    if t is not None and t.upstream_url:
+        p = _pools.get(t.upstream_url)
+        if p is None:
+            p = _pools[t.upstream_url] = Upstream(t.upstream_url, None)
+        return p
+    _upstream = _upstream or Upstream(UPSTREAM_URL, UPSTREAM_SOCKET)
+    return _upstream
 
 def _strip_own_cookie(value):
     """Your app never sees the gate's session cookie (no token leaks into its logs)."""
@@ -347,12 +370,11 @@ async def proxy(scope, receive, send, reject, ctx):
             yield raw
         content = once() if raw else None
 
-    global _upstream
-    _upstream = _upstream or Upstream(UPSTREAM_URL, UPSTREAM_SOCKET)
+    up = _active_upstream_pool()
     target = scope.get("raw_path") or scope["path"].encode()
     qs = scope.get("query_string", b"")
     try:
-        resp = await _upstream.request(scope["method"].encode(), target + (b"?" + qs if qs else b""), out, content)
+        resp = await up.request(scope["method"].encode(), target + (b"?" + qs if qs else b""), out, content)
     except UpstreamError as e:
         upstream_down(e.why)
         return await (reject(504, "Upstream timed out.") if e.timeout else reject(502, "Upstream unavailable."))
@@ -426,7 +448,8 @@ async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
     """Relay one gated WebSocket to your app, enforcing size, rate, idle-time, session-expiry and ban limits."""
     from websockets.asyncio.client import connect, unix_connect
     from websockets.exceptions import WebSocketException
-    base = urlsplit(UPSTREAM_URL)
+    _url, _uds = _active_upstream()
+    base = urlsplit(_url)
     raw = (base.path.rstrip("/").encode() + (scope.get("raw_path") or scope["path"].encode())).decode("latin1")
     qs = scope.get("query_string", b"").decode("latin1")
     uri = "%s://%s%s%s" % ("wss" if base.scheme == "https" else "ws", base.netloc, raw, "?" + qs if qs else "")
@@ -435,8 +458,8 @@ async def ws_relay(scope, receive, send, ctx, ip, sid, deadline, deny):
                 subprotocols=scope.get("subprotocols") or None, max_size=WS_MAX_MESSAGE, open_timeout=5,
                 ping_interval=20, ping_timeout=20, close_timeout=5)
     try:
-        if UPSTREAM_SOCKET:
-            up = await unix_connect(UPSTREAM_SOCKET, uri, **opts)
+        if _uds:
+            up = await unix_connect(_uds, uri, **opts)
         elif base.scheme == "https":
             up = await connect(uri, proxy=None, ssl=upstream_ssl_context(), **opts)   # mutual TLS / private CA
         else:

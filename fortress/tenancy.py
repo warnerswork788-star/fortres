@@ -27,7 +27,7 @@ import json
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .config import MULTI_TENANT, TENANTS_FILE, _looks_weak, log
+from .config import ALLOWED_HOSTS, MULTI_TENANT, TENANTS_FILE, _looks_weak, log
 
 
 @dataclass(frozen=True)
@@ -135,6 +135,10 @@ def _load():
         return Registry({}, {})
     with open(TENANTS_FILE, encoding="utf-8") as f:
         by_id, by_host = _parse(f.read())
+    # Every tenant hostname is a valid Host for the gate. Update ALLOWED_HOSTS in place so the gate's existing
+    # Host check (middleware.gate) accepts exactly these names -- and, if the operator left Host validation off
+    # ('*' -> empty set), multi-tenant now turns it on, since routing REQUIRES an exact, known Host.
+    ALLOWED_HOSTS.update(by_host.keys())
     log.info("multi-tenant: loaded %d tenant(s), %d hostname(s)", len(by_id), len(by_host))
     return Registry(by_id, by_host)
 
