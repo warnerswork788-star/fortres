@@ -1,0 +1,54 @@
+# Multi-tenant, fail-closed deployment for the Gate 0.2 soak (see docs/SOAK_PLAN.md). Shape it like production:
+# shared Redis store, the slowloris guard (the image's default command), MULTI_TENANT on, two sample backends.
+# Front port 8000 with real TLS (your load balancer / Caddy / nginx) -- COOKIE_SECURE is true, so the gate
+# expects HTTPS. Point the soak harness at that HTTPS endpoint.
+#
+#   cd deploy/soak
+#   cp tenants.example.json tenants.json           # edit hostnames + per-tenant secrets (32+ chars each)
+#   SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") \
+#   GATEWAY_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") \
+#   ADMIN_TOKEN=$(python -c "import secrets;print(secrets.token_hex(32))") \
+#     docker compose up -d --build
+#
+# Then run the harness against your TLS endpoint (see docs/SOAK_PLAN.md):
+#   python ../../attacks/soak.py --url https://<your-endpoint> --seconds 1209600 --concurrency <N> --max-5xx 0
+services:
+  fortress:
+    build: ../..
+    ports:
+      - "127.0.0.1:8000:8000"          # put your HTTPS terminator in front of this; never expose plain 8000
+    environment:
+      SERVER_SECRET: ${SERVER_SECRET:?set SERVER_SECRET}       # 32+ random chars (root keyring)
+      GATEWAY_SECRET: ${GATEWAY_SECRET:?set GATEWAY_SECRET}    # 32+ random chars; backends check X-Fortress-Auth
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN}             # 32+ chars; control-plane / admin API
+      MULTI_TENANT: "1"
+      TENANTS_FILE: /data/tenants.json                         # mounted below; hostnames union into ALLOWED_HOSTS
+      UPSTREAM_URL: http://backend1:80                         # default backend (tenants override per host)
+      STORE: redis
+      REDIS_URL: redis://redis:6379/0
+      COOKIE_SECURE: "true"                                    # real HTTPS in front (see note above)
+      # ADMIN_NETWORKS defaults to private ranges; restrict to your admin network for a real deployment.
+    volumes:
+      - ./tenants.json:/data/tenants.json:ro
+      - fortress-data:/data
+    restart: unless-stopped
+    depends_on: [redis, backend1, backend2]
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]   # soak state is ephemeral
+    expose: ["6379"]
+    restart: unless-stopped
+
+  backend1:
+    image: nginxdemos/hello        # stand-in for tenant A's app; replace with a representative backend
+    expose: ["80"]
+    restart: unless-stopped
+
+  backend2:
+    image: nginxdemos/hello        # stand-in for tenant B's app
+    expose: ["80"]
+    restart: unless-stopped
+
+volumes:
+  fortress-data:
