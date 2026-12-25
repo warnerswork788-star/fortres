@@ -1,0 +1,16 @@
+[
+  {
+    "id": "tenant-a",
+    "hostnames": ["a.example.com"],
+    "upstream_url": "http://backend1:80",
+    "secret": "REPLACE-with-32+-random-chars-for-tenant-a",
+    "policy": {"plan": "pro", "quota_day": 1000000}
+  },
+  {
+    "id": "tenant-b",
+    "hostnames": ["b.example.com"],
+    "upstream_url": "http://backend2:80",
+    "secret": "REPLACE-with-32+-random-chars-for-tenant-b",
+    "policy": {"plan": "free", "quota_day": 100000}
+  }
+]
