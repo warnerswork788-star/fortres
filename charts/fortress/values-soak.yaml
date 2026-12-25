@@ -1,0 +1,43 @@
+# Helm values tuned for the Gate 0.2 soak (see docs/SOAK_PLAN.md). Overlay on the chart's defaults:
+#   helm install fortress-soak charts/fortress -f charts/fortress/values-soak.yaml \
+#     --set secrets.serverSecret=$(openssl rand -hex 32) --set secrets.gatewaySecret=$(openssl rand -hex 24) \
+#     --set secrets.adminToken=$(openssl rand -hex 32) --set secrets.metricsToken=$(openssl rand -hex 32) \
+#     --set secrets.redisUrl='rediss://:PASS@your-redis:6379/0' \
+#     --set fortress.allowedHosts=soak.example.com --set ingress.host=soak.example.com \
+#     --set ingress.app.service=your-sample-backend --set ingress.app.port=80
+#
+# This represents the production shape the soak must prove: several replicas sharing one Redis store (so bans and
+# limits are consistent across copies), real resource limits, metrics on for observation, and a disruption budget.
+
+replicaCount: 3                 # prove bans/limits/sessions stay consistent across workers under load
+
+fortress:
+  store: redis                  # REQUIRED with replicaCount > 1; set secrets.redisUrl (managed/persistent Redis)
+  logFormat: json
+
+secrets:
+  # provide at install time (CLI --set or an existingSecret); never commit real secrets:
+  #   serverSecret, gatewaySecret, adminToken, metricsToken (32+ chars each), redisUrl.
+  metricsToken: ""              # set it -> /.fortress/metrics is scrapeable for the soak dashboards
+  adminToken: ""                # set it -> control-plane / usage readout during the soak
+
+# Give each replica a real, bounded footprint so the soak surfaces leaks and sizing, not noise.
+resources:
+  requests: {cpu: 500m, memory: 256Mi}
+  limits: {cpu: "2", memory: 512Mi}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2               # a node drain during the soak must not drop the service
+
+networkPolicy:
+  enabled: true
+  prometheusNamespace: monitoring   # let your Prometheus scrape metrics during the run (adjust to your cluster)
+
+# Multi-tenant soak: the chart has no built-in tenant-file mount. To soak multi-tenancy, mount a tenants file
+# (a Secret) into the pods and point TENANTS_FILE at it, e.g. via fortress.extraEnv + a volume you add, or use
+# the deploy/soak/ docker-compose template instead. Keep COOKIE handling behind real TLS (the ingress TLS).
+# fortress:
+#   extraEnv:
+#     - {name: MULTI_TENANT, value: "1"}
+#     - {name: TENANTS_FILE, value: /tenants/tenants.json}

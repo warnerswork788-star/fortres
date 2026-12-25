@@ -1,0 +1,23 @@
+# Usage -> billing sync (oneshot; driven by fortress-billing.timer). Install into /etc/systemd/system/, put the
+# repo at /opt/fortress with a venv, and secrets in /etc/fortress/billing.env (see fortress-billing.env.example).
+#   systemctl daemon-reload && systemctl enable --now fortress-billing.timer
+[Unit]
+Description=Fortress usage -> billing sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=fortress
+EnvironmentFile=/etc/fortress/billing.env
+WorkingDirectory=/opt/fortress
+# action=set makes re-runs idempotent, so a missed/overlapping run never double-bills.
+ExecStart=/opt/fortress/venv/bin/python -m billing.usage_sync \
+    --url ${FORTRESS_URL} --map /etc/fortress/tenant_map.json --period month
+# hardening: the sync only needs network + the env file; lock everything else down.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
