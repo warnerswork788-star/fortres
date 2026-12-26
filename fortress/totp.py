@@ -10,8 +10,9 @@ This is pure RFC 6238: HMAC-SHA1 over the counter (time // step), the dynamic-tr
 No network. Codes are compared in constant time, a +/-1 step window absorbs clock skew, and each accepted
 (secret, timestep) is burned in the store so a code cannot be replayed inside its validity window.
 
-WebAuthn / passkeys are a stronger second factor but need a browser authenticator and an attestation exchange
-that cannot be driven headless here; TOTP is the portable, testable baseline. See fortress_app.py SECURITY NOTES.
+WebAuthn / passkeys are a stronger, phishing-resistant second factor and are now also available (see
+fortress/webauthn.py, enabled by WEBAUTHN_RP_ID); both issue the same session-bound MFA cookie, so they are
+interchangeable. TOTP remains the zero-dependency, universally portable baseline. See fortress_app.py SECURITY NOTES.
 """
 from __future__ import annotations
 import base64

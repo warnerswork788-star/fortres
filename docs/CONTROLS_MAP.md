@@ -12,7 +12,7 @@ boundary is explicit — and honest.
 | Control | | Fortress | Your responsibility |
 |---|---|---|---|
 | Zero-trust (per-request) | ✅ | Every HTTP request re-verified — browser challenge/PoW, session + CSRF, JA4H fingerprint, bot/agent defenses, honeypots; no trust from network position; backend reachable only through the gate | Device-health posture, non-HTTP protocols, your IdP |
-| Multi-factor auth | 🟡 | Built-in **TOTP** (authenticator app) second factor on configured paths (`TOTP_SECRETS`/`TOTP_PATHS`); SMS deliberately not used | Hardware-key/WebAuthn, enrolling users, MFA on your IdP and consoles |
+| Multi-factor auth | ✅ | Built-in **TOTP** (authenticator app) **and phishing-resistant WebAuthn / passkeys** (`WEBAUTHN_RP_ID`, hardware keys / platform passkeys) as interchangeable gate-enforced second factors on configured paths; SMS deliberately not used | Enrolling users, MFA on your own IdP and consoles |
 | Least privilege | 🟡 | Runs least-privilege itself (non-root container UID 10001, dropped caps), `ADMIN_NETWORKS`-gated admin, scoped API keys, per-tenant isolation | User/service permission model across your org |
 | RBAC | ⬜ | — (tenant isolation + an admin token, not app user roles) | Role model for your app's users (your app / IdP) |
 

@@ -1,0 +1,3 @@
+# Optional dependency for the WebAuthn / passkey second factor (enabled by WEBAUTHN_RP_ID). The core install does
+# NOT require this; install it only when you turn WebAuthn on:  pip install -r requirements-webauthn.txt
+webauthn>=3,<4
