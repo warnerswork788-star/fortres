@@ -57,7 +57,8 @@ def _int(name, default, lo=None, hi=None):
 def _flag(name, default):
     return os.getenv(name, str(default)).lower() in ("1", "true", "yes")
 
-_secret = os.getenv("SERVER_SECRET", "")
+from . import secrets_source   # noqa: E402  secrets may come from env (default), a file, or Vault
+_secret = secrets_source.resolve("SERVER_SECRET")
 if len(_secret) < 32:
     sys.exit("SERVER_SECRET must be set (32+ chars). Refusing to start.")
 SECRET = _secret.encode("utf-8", "surrogatepass")
@@ -80,7 +81,7 @@ if _looks_weak(_secret):
 # with no downtime: set the new value in SERVER_SECRET, move the previous one into SERVER_SECRET_OLD, and
 # already-issued cookies keep working until they expire (SESSION_TTL); drop the old value once they have. A
 # retired key that is weak or short is still forgeable, so each is held to the same bar as the primary.
-_old_secrets = [x.strip() for x in os.getenv("SERVER_SECRET_OLD", "").split(",") if x.strip()]
+_old_secrets = [x.strip() for x in secrets_source.resolve("SERVER_SECRET_OLD").split(",") if x.strip()]
 for _o in _old_secrets:
     if len(_o) < 32:
         sys.exit("Each SERVER_SECRET_OLD entry must be 32+ chars (a retired key can still forge cookies). "
@@ -278,7 +279,7 @@ if not GATEWAY_METHODS <= _ALL_GW_METHODS:
     sys.exit("GATEWAY_METHODS may only contain " + ",".join(sorted(_ALL_GW_METHODS)))
 GATEWAY_MAX_BODY = _int("GATEWAY_MAX_BODY_BYTES", 10 * 1024 * 1024, 1, 1024 * 1024 * 1024)
 GATEWAY_TIMEOUT = _int("GATEWAY_TIMEOUT", 60, 1, 3600)
-GATEWAY_SECRET = os.getenv("GATEWAY_SECRET", "")
+GATEWAY_SECRET = secrets_source.resolve("GATEWAY_SECRET")
 # Your app on a unix socket can't be reached from any network at all: nobody can go around the gate.
 UPSTREAM_SOCKET = os.getenv("UPSTREAM_UNIX_SOCKET", "").strip()
 if UPSTREAM_SOCKET and not hasattr(socket, "AF_UNIX"):

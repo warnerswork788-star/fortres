@@ -6,8 +6,9 @@ import os
 import sys
 import time
 from .stores import (StoreDown, store)
+from . import secrets_source
 
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+ADMIN_TOKEN = secrets_source.resolve("ADMIN_TOKEN")
 if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
     sys.exit("ADMIN_TOKEN must be at least 32 characters (it can unban and allowlist).")
 
