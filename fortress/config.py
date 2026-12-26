@@ -443,6 +443,7 @@ if TOTP_SECRETS:
             __import__("base64").b32decode(_s.upper() + "=" * (-len(_s) % 8))
         except Exception:
             sys.exit("Each TOTP_SECRETS entry must be base32 (an authenticator secret). Refusing to start.")
+
     if not EDGE:
         sys.exit("TOTP_SECRETS needs gateway or forward-auth mode: Fortress must be in the request path to "
                  "enforce the second factor.")
@@ -452,6 +453,42 @@ if TOTP_SECRETS:
 elif TOTP_PATHS:
     sys.exit("TOTP_PATHS is set but TOTP_SECRETS is empty: add the authenticator secret(s) to enable the "
              "second factor, or unset TOTP_PATHS.")
+
+# Second factor at the gate (WebAuthn / passkeys) -- phishing-resistant, stronger than TOTP. OFF unless
+# WEBAUTHN_RP_ID is set. Like TOTP, operator-provisioned with NO user database: WEBAUTHN_CREDENTIALS is a
+# comma-separated allowlist of registered authenticators, each "<credential_id_b64url>:<cose_public_key_b64url>"
+# (mint entries at SEC/webauthn/register -- they are inert until you add them here). A request to a WEBAUTHN_PATHS
+# path then needs a valid session PLUS a WebAuthn assertion from an allowlisted credential, after which the same
+# session-bound MFA cookie is issued (so WebAuthn and TOTP are interchangeable strong factors). WebAuthn needs the
+# optional 'webauthn' package (requirements-webauthn.txt); the core install stays lean without it.
+WEBAUTHN_RP_ID = os.getenv("WEBAUTHN_RP_ID", "").strip()
+WEBAUTHN = bool(WEBAUTHN_RP_ID)
+WEBAUTHN_RP_NAME = os.getenv("WEBAUTHN_RP_NAME", "Fortress").strip() or "Fortress"
+WEBAUTHN_ORIGIN = os.getenv("WEBAUTHN_ORIGIN", "").strip()
+WEBAUTHN_CREDENTIALS = tuple(x.strip() for x in os.getenv("WEBAUTHN_CREDENTIALS", "").split(",") if x.strip())
+WEBAUTHN_PATHS = tuple(x.strip() for x in os.getenv("WEBAUTHN_PATHS", "").split(",") if x.strip())
+WEBAUTHN_TTL = _int("WEBAUTHN_TTL", TOTP_TTL, 60)           # how long a WebAuthn step-up lasts
+WEBAUTHN_TRY_MAX = _int("WEBAUTHN_TRY_MAX", 10, 1)          # assertion attempts per session before a lockout
+if WEBAUTHN:
+    if not (WEBAUTHN_ORIGIN.startswith("https://")
+            or WEBAUTHN_ORIGIN.startswith("http://localhost")
+            or WEBAUTHN_ORIGIN.startswith("http://127.0.0.1")):
+        sys.exit("WEBAUTHN_RP_ID needs WEBAUTHN_ORIGIN -- the exact browser origin, e.g. https://app.example.com "
+                 "(http:// is allowed only for localhost).")
+    if not EDGE:
+        sys.exit("WEBAUTHN_RP_ID needs gateway or forward-auth mode: Fortress must be in the request path to "
+                 "enforce the second factor.")
+    for _p in WEBAUTHN_PATHS:
+        if not _p.startswith("/") or any(c in _p for c in " \t?#"):
+            sys.exit("WEBAUTHN_PATHS entries must be plain paths like /admin (got %r)." % _p)
+    for _c in WEBAUTHN_CREDENTIALS:
+        if _c.count(":") != 1 or not all(_c.split(":")):
+            sys.exit("Each WEBAUTHN_CREDENTIALS entry must be '<credential_id_b64url>:<public_key_b64url>'.")
+    try:
+        import webauthn as _webauthn_check          # noqa: F401 - presence check only
+    except Exception:
+        sys.exit("WEBAUTHN_RP_ID is set but the optional 'webauthn' package is not installed. "
+                 "Run: pip install -r requirements-webauthn.txt  (or unset WEBAUTHN_RP_ID).")
 MFA_COOKIE_NAME = "__Host-zt_mfa" if COOKIE_SECURE else "zt_mfa"
 
 # Tamper-evident audit log. When AUDIT_LOG is a writable path, every security event is also appended there as a

@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, ATTACK_SOFT, COOKIE_NAME, COOKIE_SECURE, EDGE,
     FAIL_OPEN, GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, MFA_COOKIE_NAME, NOTES_PER_IP_HOUR, POW_BITS, READY, SEC,
-    SESSION_TTL, STORE_TIMEOUT, STRIKE_LIMIT, TOTP_TTL, TOTP_TRY_MAX, log)
+    SESSION_TTL, STORE_TIMEOUT, STRIKE_LIMIT, TOTP_TTL, TOTP_TRY_MAX, WEBAUTHN_TTL, WEBAUTHN_TRY_MAX, log)
 from .observability import (METRICS)
 from .stores import (StoreDown, notes, store)
 from .networks import (HOSTING_BITS, owner_verdict)
@@ -18,6 +18,8 @@ from .helpers import (sliding_incr, BadJSON, _h, _h_valid, _ua_hash, client_addr
 from .gateway import (GATE_PAGE)
 from .middleware import (Fortress)
 from . import totp as _totp
+from . import webauthn as _webauthn
+from fastapi.responses import Response
 
 # redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
@@ -210,6 +212,89 @@ async def totp_verify(request: Request):
                     secure=COOKIE_SECURE, samesite="strict", path="/")
     return resp
 
+@app.get(SEC + "/webauthn/options")
+async def webauthn_options(request: Request):
+    """Authentication options for a WebAuthn / passkey step-up (navigator.credentials.get)."""
+    if not _webauthn.enabled():
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    sid = request.scope["state"].get("sid")
+    if not sid:
+        return JSONResponse({"detail": "Clearance required."}, status_code=401)
+    try:
+        body = await _webauthn.options(sid)
+    except StoreDown:
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+@app.post(SEC + "/webauthn/verify")
+async def webauthn_verify(request: Request):
+    """Step up a verified session to MFA with a WebAuthn assertion. Same session + CSRF gate as TOTP; on success
+    the SAME session-bound MFA cookie is issued, so WebAuthn and TOTP are interchangeable strong factors."""
+    if not _webauthn.enabled():
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    sid = request.scope["state"].get("sid")
+    if not sid:
+        return JSONResponse({"detail": "Clearance required."}, status_code=401)
+    ip = client_ip(request.scope)
+    try:   # cap assertion attempts per session (defense in depth; the crypto already resists guessing)
+        if await sliding_incr("wf:" + sid, 300) > WEBAUTHN_TRY_MAX:
+            await safe_strike(ip, 3, "webauthn-bruteforce", SEC + "/webauthn/verify", "s:" + sid)
+            return JSONResponse({"detail": "Too many attempts. Wait a few minutes."}, status_code=429)
+    except StoreDown:
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    try:
+        data = await read_json(request)
+    except Exception:
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    try:
+        ok = await _webauthn.verify(sid, data)
+    except StoreDown:           # replay guard unavailable: never accept blind
+        log.error("WebAuthn refused: security store unavailable")
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    if not ok:
+        await safe_strike(ip, 2, "bad-webauthn", SEC + "/webauthn/verify", "s:" + sid)
+        return JSONResponse({"detail": "Verification failed."}, status_code=403)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(MFA_COOKIE_NAME, issue_mfa(sid, WEBAUTHN_TTL), max_age=WEBAUTHN_TTL, httponly=True,
+                    secure=COOKIE_SECURE, samesite="strict", path="/")
+    return resp
+
+@app.get(SEC + "/webauthn/register-options")
+async def webauthn_register_options(request: Request):
+    """Registration options so an operator can enroll an authenticator (navigator.credentials.create)."""
+    if not _webauthn.configured():
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    sid = request.scope["state"].get("sid")
+    if not sid:
+        return JSONResponse({"detail": "Clearance required."}, status_code=401)
+    try:
+        body = await _webauthn.register_options(sid)
+    except StoreDown:
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+@app.post(SEC + "/webauthn/register")
+async def webauthn_register(request: Request):
+    """Verify an attestation and return '<credential_id>:<public_key>' to paste into WEBAUTHN_CREDENTIALS. The
+    credential is INERT until the operator adds it there, so this endpoint grants no access by itself."""
+    if not _webauthn.configured():
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    sid = request.scope["state"].get("sid")
+    if not sid:
+        return JSONResponse({"detail": "Clearance required."}, status_code=401)
+    try:
+        data = await read_json(request)
+    except Exception:
+        return JSONResponse({"detail": "Bad request."}, status_code=400)
+    try:
+        cred = await _webauthn.register_verify(sid, data)
+    except StoreDown:
+        return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+    if not cred:
+        return JSONResponse({"detail": "Registration failed."}, status_code=403)
+    return JSONResponse({"credential": cred,
+                         "note": "Add this to WEBAUTHN_CREDENTIALS (comma-separated) and restart to trust it."})
+
 @app.get(SEC + "/csrf")
 async def csrf_refresh(request: Request):
     """Returning visitors (valid cookie) get their CSRF token back WITHOUT redoing proof-of-work.
@@ -342,6 +427,53 @@ if(r.ok){location.reload();}else{const j=await r.json().catch(()=>({}));$("err")
 </script></body></html>"""
 
 TOTP_PAGE = TOTP_PAGE.replace('"/security/', '"%s/' % SEC)
+
+# WebAuthn / passkey step-up page (gateway mode): ensure a browser session, then run navigator.credentials.get()
+# against the server's options and POST the assertion to SEC/webauthn/verify. On success the same MFA cookie is
+# set and the page reloads. Browser-only (a real authenticator is required); the test suite drives the endpoints
+# directly with a software authenticator.
+WEBAUTHN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Verification required</title>
+<style nonce="__N__">body{font-family:system-ui,sans-serif;max-width:24rem;margin:3rem auto;padding:0 1rem}
+button{margin-top:1rem;padding:.6rem 1rem}#st{color:#555}</style></head><body>
+<h1>Second factor</h1><p id="st">Verifying browser…</p>
+<div id="ap" hidden><p>Use your passkey or security key to continue.</p>
+<button id="go">Use passkey</button><p id="err" role="alert"></p></div>
+<script nonce="__N__">
+const $=i=>document.getElementById(i);
+const u2b=s=>{s=s.replace(/-/g,"+").replace(/_/g,"/");s+="=".repeat((4-s.length%4)%4);
+const r=atob(s),a=new Uint8Array(r.length);for(let i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a.buffer;};
+const b2u=b=>{let s="";const a=new Uint8Array(b);for(const x of a)s+=String.fromCharCode(x);
+return btoa(s).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");};
+const lz=b=>{let n=0;for(const x of new Uint8Array(b)){if(x===0){n+=8;continue}return n+Math.clz32(x)-24}return n};
+async function solve(c,d){const e=new TextEncoder();
+for(let n=0;;n++){if(lz(await crypto.subtle.digest("SHA-256",e.encode(c+":"+n)))>=d)return String(n);}}
+let csrf="";
+async function start(){
+const t=await fetch("/security/csrf");
+if(t.ok){const j=await t.json();if(j.csrf){csrf=j.csrf;return;}}
+for(let i=0;i<3;i++){
+const c=await (await fetch("/security/challenge")).json();
+const r=await fetch("/security/verify",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({challenge:c.challenge,nonce:await solve(c.challenge,c.difficulty),env:{wd:navigator.webdriver===true,hl:/Headless/.test(navigator.userAgent)}})});
+const j=await r.json();if(r.ok){csrf=j.csrf;return;}if(!j.retry)throw 0;}
+throw 0;}
+start().then(()=>{$("st").textContent="";$("ap").hidden=false;}).catch(()=>{$("st").textContent="Verification failed.";});
+$("go").onclick=async()=>{$("err").textContent="";try{
+const o=await (await fetch("/security/webauthn/options")).json();
+o.challenge=u2b(o.challenge);
+(o.allowCredentials||[]).forEach(c=>c.id=u2b(c.id));
+const a=await navigator.credentials.get({publicKey:o});
+const body={id:a.id,rawId:b2u(a.rawId),type:a.type,response:{
+authenticatorData:b2u(a.response.authenticatorData),clientDataJSON:b2u(a.response.clientDataJSON),
+signature:b2u(a.response.signature),userHandle:a.response.userHandle?b2u(a.response.userHandle):null}};
+const r=await fetch("/security/webauthn/verify",{method:"POST",
+headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(body)});
+if(r.ok){location.reload();}else{const j=await r.json().catch(()=>({}));$("err").textContent=j.detail||("Error "+r.status);}
+}catch(e){$("err").textContent="Could not use your authenticator.";}};
+</script></body></html>"""
+
+WEBAUTHN_PAGE = WEBAUTHN_PAGE.replace('"/security/', '"%s/' % SEC)
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):

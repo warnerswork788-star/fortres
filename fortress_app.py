@@ -1,5 +1,5 @@
 """
-Hardened FastAPI app and gateway, v32 (defense in depth, not a guarantee). Python 3.11+.
+Hardened FastAPI app and gateway, v33 (defense in depth, not a guarantee). Python 3.11+.
 
 Run:
     pip install fastapi uvicorn            # optional: redis
@@ -24,6 +24,21 @@ BREACH_CHECK + REGISTER_PATHS (+ PASSWORD_FIELDS, BREACH_API, BREACH_MIN_COUNT, 
 BREACH_FAIL_OPEN) for breached-password screening; TOTP_SECRETS + TOTP_PATHS (+ TOTP_DIGITS, TOTP_STEP, TOTP_TTL,
 TOTP_TRY_MAX) for the gate's TOTP second factor; UPSTREAM_CA / UPSTREAM_CLIENT_CERT / UPSTREAM_CLIENT_KEY /
 UPSTREAM_TLS_VERIFY for mutual TLS to the backend.
+
+v33: WebAuthn / passkey second factor (phishing-resistant, stronger than TOTP) -- OPTIONAL and OFF unless
+     WEBAUTHN_RP_ID is set. Like TOTP it is enforced AT THE GATE with NO user database: WEBAUTHN_CREDENTIALS is an
+     operator allowlist of registered authenticators (mint entries at SEC/webauthn/register -- inert until added),
+     a request to a WEBAUTHN_PATHS path needs a valid session PLUS a WebAuthn assertion from an allowlisted
+     credential, and the SAME session-bound MFA cookie is issued -- so WebAuthn and TOTP are interchangeable strong
+     factors (either satisfies the gate). The cryptographic verification (attestation/assertion, COSE keys,
+     signature, rpIdHash/origin/flags/sign-count) is delegated to the vetted `py_webauthn` library, NEVER
+     hand-rolled; challenges are single-use and session-bound via presence keys (no value storage needed), with a
+     sign-count regression check. New fortress/webauthn.py + SEC/webauthn/{options,verify,register-options,register}
+     endpoints + a step-up page. `webauthn` is an OPTIONAL dependency (requirements-webauthn.txt); the core install
+     stays lean and unchanged, and startup refuses clearly if WEBAUTHN_RP_ID is set without the package. Proven
+     headless by tests/test_webauthn.py: a cryptography-only ES256 software authenticator drives register +
+     authenticate end to end, and replay, an unknown credential and a phishing origin are all rejected (CI installs
+     the optional package so these run in the required unit check). Full suite 834 passed, attack suite 570/0.
 
 v32: multi-tenancy foundation (Gate 1 of the path to paid/subscription use; see docs/GATE0.md). OFF by default --
      with MULTI_TENANT unset nothing changes, there is one implicit tenant and every stored key and signature is

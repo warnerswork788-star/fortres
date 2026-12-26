@@ -23,6 +23,7 @@ from .feeds import Feeds
 from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, client_addr, client_ip, cookie_value,
     forced_request, hostname, mfa_ok, parse_headers, security_headers, strike, suspicious)
 from . import totp as _totp
+from . import webauthn as _webauthn
 from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
@@ -89,7 +90,8 @@ class Fortress:
         # per-person human factor. Forcing open_path off here (and gating the API-key / allowlist shortcuts on
         # `not mfa_path` below) routes the request through the normal session + MFA check, so the requirement
         # can't be dodged by also listing the path as open, under an API key, or from an allowlisted address.
-        mfa_path = upstream and _totp.enabled() and _totp.required(path)
+        mfa_path = upstream and ((_totp.enabled() and _totp.required(path))
+                                 or (_webauthn.enabled() and _webauthn.required(path)))
         if mfa_path:
             open_path = False
         nav = method in ("GET", "HEAD") and (h.get("sec-fetch-mode") == "navigate" or (
@@ -307,10 +309,15 @@ class Fortress:
         # Second factor: a valid session alone is not enough for a TOTP-protected app path -- require a valid,
         # session-bound MFA cookie (minted at SEC/totp after a correct code). The gate's own endpoints are never
         # `upstream`, so the step-up page and its verify stay reachable while the app path is held back.
-        if sid and upstream and _totp.enabled() and _totp.required(path):
-            mfa = cookie_value(h.get("cookie", ""), MFA_COOKIE_NAME)
-            if not (mfa and mfa_ok(mfa, sid)):
-                return ("totp",)
+        if sid and upstream:
+            _totp_req = _totp.enabled() and _totp.required(path)
+            _wa_req = _webauthn.enabled() and _webauthn.required(path)
+            if _totp_req or _wa_req:
+                mfa = cookie_value(h.get("cookie", ""), MFA_COOKIE_NAME)
+                if not (mfa and mfa_ok(mfa, sid)):
+                    # Both factors mint the same session-bound MFA cookie, so either satisfies the gate. Offer the
+                    # WebAuthn step-up page when this path requires WebAuthn; otherwise the TOTP page.
+                    return ("webauthn",) if _wa_req else ("totp",)
         # One solved challenge must not be shareable across a botnet: cap per session, on every path.
         # Sliding window (like the per-IP limit): no double allowance around a minute boundary.
         if sid and g("rt_prev") * (1 - (now % 60) / 60) + g("rt") > SESSION_RATE_MAX:
@@ -455,13 +462,14 @@ class Fortress:
                 return await answer(401)
             body = GATE_PAGE.replace("__N__", scope["state"]["nonce"])
             return await HTMLResponse(body, status_code=401)(scope, None, send)
-        if verdict and verdict[0] == "totp":
+        if verdict and verdict[0] in ("totp", "webauthn"):
             # Forward-auth proxies serve their own page via an internal redirect on 401; in gateway mode we
             # answer with the step-up page so the browser can present the second factor.
             if nginx:
                 return await answer(401)
-            from .routes import TOTP_PAGE
-            body = TOTP_PAGE.replace("__N__", scope["state"]["nonce"])
+            from .routes import TOTP_PAGE, WEBAUTHN_PAGE
+            page = WEBAUTHN_PAGE if verdict[0] == "webauthn" else TOTP_PAGE
+            body = page.replace("__N__", scope["state"]["nonce"])
             return await HTMLResponse(body, status_code=401)(scope, None, send)
         if verdict:
             return await answer(verdict[0], verdict[1], retry=verdict[2] if len(verdict) > 2 else None)
@@ -660,9 +668,10 @@ class Fortress:
             record_verdict(verdict[0] if verdict else None)
             if verdict and verdict[0] == "challenge":
                 return await gate_page(scope, send_w)
-            if verdict and verdict[0] == "totp":
-                from .routes import TOTP_PAGE
-                body = TOTP_PAGE.replace("__N__", scope["state"]["nonce"])
+            if verdict and verdict[0] in ("totp", "webauthn"):
+                from .routes import TOTP_PAGE, WEBAUTHN_PAGE
+                page = WEBAUTHN_PAGE if verdict[0] == "webauthn" else TOTP_PAGE
+                body = page.replace("__N__", scope["state"]["nonce"])
                 return await HTMLResponse(body, status_code=401)(scope, receive, send_w)
             if verdict:
                 return await reject(*verdict, close=ctx.get("close", False))

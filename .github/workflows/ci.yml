@@ -37,6 +37,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "${{ matrix.python }}"}
       - run: pip install -r requirements-dev.txt redis==8.2.0
+      # Optional WebAuthn dep: installed here so tests/test_webauthn.py runs in the required unit check (it
+      # importorskips when absent). It stays OUT of the core requirements/lock -- the runtime install is lean.
+      - run: pip install -r requirements-webauthn.txt
       - run: TEST_STORE=${{ matrix.store }} python -m pytest -q
       - name: Deep fuzzing
         if: matrix.python == '3.13' && matrix.store == 'sqlite'
