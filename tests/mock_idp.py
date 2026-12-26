@@ -29,8 +29,9 @@ async def jwks(_):
 
 
 async def token(request):
-    form = await request.form()
-    p = urllib.parse.parse_qs(form.get("code", ""))
+    # Parse the urlencoded body directly (avoids a python-multipart dependency for request.form()).
+    body = urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"))
+    p = urllib.parse.parse_qs((body.get("code", [""])[0]))
     g = lambda k, d=None: p.get(k, [d])[0]
     now = int(time.time())
     claims = {"iss": ISSUER, "aud": g("aud", CLIENT_ID), "sub": g("sub", "user-1"),
