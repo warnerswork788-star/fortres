@@ -573,6 +573,12 @@ if POLICY:
     except (ValueError, KeyError) as _e:
         sys.exit("POLICY_FILE %r is invalid: %s" % (POLICY_FILE, _e))
 
+# --- Egress guard ----------------------------------------------------------------------------------------------
+# Which destinations Fortress itself may connect to (mainly tenant upstream_urls set via the control-plane admin
+# API). Link-local / cloud-metadata addresses are ALWAYS refused (SSRF). EGRESS_ALLOW is an optional allowlist of
+# hostnames and/or CIDRs; when set, an upstream must match it. Ordinary private backends stay allowed by default.
+EGRESS_ALLOW = tuple(x.strip() for x in os.getenv("EGRESS_ALLOW", "").split(",") if x.strip())
+
 # --- SIEM export -----------------------------------------------------------------------------------------------
 # Forward every security event to a central SIEM / log pipeline over syslog (UDP or TCP). Fortress becomes a
 # first-class sensor: the same events it logs are shipped as CEF, RFC5424 syslog, or JSON lines. OFF unless
