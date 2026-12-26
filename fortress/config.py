@@ -552,19 +552,24 @@ if POLICY:
                  "authorization.")
     if POLICY_DEFAULT not in ("allow", "deny"):
         sys.exit("POLICY_DEFAULT must be 'allow' or 'deny'.")
+    def _bad(msg):
+        raise ValueError(msg)
     try:
         with open(POLICY_FILE, encoding="utf-8") as _pf:
             _pol = json.load(_pf)
         _rules = _pol["rules"] if isinstance(_pol, dict) else _pol
-        assert isinstance(_rules, list) and _rules, "policy must contain a non-empty 'rules' list"
+        if not (isinstance(_rules, list) and _rules):
+            _bad("policy must contain a non-empty 'rules' list")
         for _r in _rules:
-            assert isinstance(_r, dict) and isinstance(_r.get("path"), str) and _r["path"].startswith("/"), \
-                "each rule needs a 'path' starting with '/'"
-            assert isinstance(_r.get("methods", ["*"]), list), "'methods' must be a list"
-            assert isinstance(_r.get("require", {}), dict), "'require' must be an object"
+            if not (isinstance(_r, dict) and isinstance(_r.get("path"), str) and _r["path"].startswith("/")):
+                _bad("each rule needs a 'path' starting with '/'")
+            if not isinstance(_r.get("methods", ["*"]), list):
+                _bad("'methods' must be a list")
+            if not isinstance(_r.get("require", {}), dict):
+                _bad("'require' must be an object")
     except FileNotFoundError:
         sys.exit("POLICY_FILE %r does not exist." % POLICY_FILE)
-    except (ValueError, KeyError, AssertionError) as _e:
+    except (ValueError, KeyError) as _e:
         sys.exit("POLICY_FILE %r is invalid: %s" % (POLICY_FILE, _e))
 
 # Tamper-evident audit log. When AUDIT_LOG is a writable path, every security event is also appended there as a
