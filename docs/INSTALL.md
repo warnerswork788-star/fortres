@@ -9,7 +9,7 @@ paths below install a venv + a service per OS.
 | Any OS w/ Docker | `docker-compose.example.yml` or the signed image `ghcr.io/.../fortres` | tested in CI (image, Helm) |
 | Kubernetes | `helm install fortress charts/fortress ...` (Ingress-NGINX / Traefik / Istio / Envoy Gateway) | tested on a real cluster in CI |
 | Linux (systemd) | `sudo ./deploy/install.sh` → edit `/etc/fortress/fortress.env` → `systemctl enable --now fortress` | **native boot smoked in CI (Linux)**; unit `systemd-analyze`-verified in CI; installer `bash -n` |
-| macOS (launchd) | `./deploy/install.sh` → edit the plist env → `launchctl load -w ~/Library/LaunchAgents/com.fortress.gateway.plist` | **native boot smoked in CI (macOS)**; plist validated in CI |
+| macOS (launchd) | `./deploy/install.sh` → edit the plist env → `launchctl load -w ~/Library/LaunchAgents/com.fortress.gateway.plist` | boot smoked in CI (macOS, **best-effort** — GitHub macOS runner permitting); plist validated in CI; shares Linux's POSIX boot path (a hard gate) |
 | Windows (service) | elevated: `.\deploy\windows\install-fortress-service.ps1` (NSSM recommended) | **native boot smoked in CI (Windows)**; script parse-checked in CI |
 | Debian/Ubuntu (.deb) | build on-platform: `packaging/debian/` + `dpkg-buildpackage` | spec provided (build on-platform) |
 | Fedora/RHEL (.rpm) | build on-platform: `packaging/rpm/fortress.spec` + `rpmbuild` | spec provided (build on-platform) |
