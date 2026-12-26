@@ -1,0 +1,69 @@
+# OIDC / SSO forward-auth (gateway mode)
+
+Put Fortress in front of an app and have it delegate **the first factor to your identity provider** (Microsoft
+Entra ID, Okta, Google Workspace, Auth0, Keycloak — any OpenID Connect provider). Visitors sign in with your
+company SSO; Fortress validates the result and mints its usual hardened session. This is how one gateway can
+guard a whole fleet of internal apps with real identity instead of a per-app login.
+
+This is **opt-in** and **off by default**. It requires **gateway mode** (`UPSTREAM_URL`). It uses the vetted
+[`authlib`](https://authlib.org/) library for all token/JWKS crypto — Fortress never hand-rolls JWT validation.
+
+## How it works (authorization-code flow, confidential client)
+
+1. An unauthenticated visitor requests an `OIDC_PATHS` path. Fortress **302-redirects** them to your IdP with a
+   signed, single-use `state` and a `nonce`.
+2. The IdP authenticates the user and redirects back to `…/.fortress/oidc/callback?code=…&state=…`.
+3. Fortress verifies `state` (HMAC + expiry + **single-use**, so a code/state replay is refused), exchanges the
+   `code` for tokens at the IdP, and validates the `id_token`: **signature against the IdP's JWKS**, plus
+   `iss` / `aud` / `exp` / `nonce`. An optional allowlist (email / domain / sub) is enforced.
+4. On success Fortress sets its session cookie and sends the visitor back to where they were going.
+
+`state` is signed with the same keyed-MAC used for the proof-of-work challenge, so there is **no server-side
+session store for the login round-trip**; single-use is enforced with a presence key (fail-closed if the store
+is down). Defenses verified in `tests/test_oidc.py`: state tampering, code/state replay, nonce mismatch, wrong
+audience, expired token, allowlist bypass, and open-redirect `return_to`.
+
+## Enable it
+
+```bash
+pip install -r requirements-oidc.txt        # optional dep (authlib); stays out of the core lock
+
+export UPSTREAM_URL=http://127.0.0.1:8080    # your app (gateway mode)
+export OIDC_ISSUER=https://login.microsoftonline.com/<tenant>/v2.0    # your IdP's issuer
+export OIDC_CLIENT_ID=<client-id>
+export OIDC_CLIENT_SECRET=<client-secret>    # confidential client
+export OIDC_REDIRECT_URL=https://app.example.com/.fortress/oidc/callback   # register this at the IdP
+export OIDC_PATHS=/                           # which paths require SSO (comma-separated; "/" = everything)
+# optional authorization allowlist (if none set, any user your IdP authenticates is allowed in):
+export OIDC_ALLOWED_DOMAINS=example.com
+# export OIDC_ALLOWED_EMAILS=alice@example.com,bob@example.com
+# export OIDC_ALLOWED_SUBS=<idp-subject-id>
+```
+
+Register `OIDC_REDIRECT_URL` as an allowed redirect URI in your IdP application. The issuer must be `https://`
+(only `http://localhost` is accepted, for local testing). Logout: `GET …/.fortress/oidc/logout` clears the
+session and bounces to `OIDC_POST_LOGOUT_URL` (or `/`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OIDC_ISSUER` | — | Provider issuer URL. **Setting it turns OIDC on.** |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | — | Confidential-client credentials (required). |
+| `OIDC_REDIRECT_URL` | — | Full https URL of the callback, registered at the IdP (required). |
+| `OIDC_SCOPES` | `openid email profile` | Requested scopes. |
+| `OIDC_PATHS` | `/` | Comma-separated path prefixes that require SSO. |
+| `OIDC_ALLOWED_EMAILS` / `_DOMAINS` / `_SUBS` | — | Optional authorization allowlist. None set ⇒ trust the IdP's user base. |
+| `OIDC_STATE_TTL` | `600` | Seconds a login round-trip may take. |
+| `OIDC_POST_LOGOUT_URL` | `/` | Where logout sends the browser. |
+
+## Relationship to the second factor
+
+OIDC is the **first** factor (who you are). It composes with Fortress's TOTP/WebAuthn **second** factor: enable
+both and an SSO-authenticated user on a WebAuthn-protected path still has to present a passkey. The `selfcheck`
+endpoint reports `sso_oidc`, `mfa_totp` and `mfa_webauthn` so the self-repair system is aware of this subsystem.
+
+## Limitations (honest)
+
+- **Gateway mode only.** Forward-auth OIDC (nginx/Traefik/Envoy driving the redirect) is not implemented yet.
+- **PKCE** is not added on top of the confidential-client secret yet (defense-in-depth; planned).
+- Group/role-based authorization beyond the email/domain/sub allowlist belongs to the planned **policy engine**
+  (Tier-1 item #2 on the platform roadmap), not here.

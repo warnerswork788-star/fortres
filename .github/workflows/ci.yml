@@ -40,6 +40,9 @@ jobs:
       # Optional WebAuthn dep: installed here so tests/test_webauthn.py runs in the required unit check (it
       # importorskips when absent). It stays OUT of the core requirements/lock -- the runtime install is lean.
       - run: pip install -r requirements-webauthn.txt
+      # Optional OIDC/SSO dep (authlib): installed so tests/test_oidc.py runs in the required unit check (it
+      # importorskips when absent). Like WebAuthn, it stays OUT of the core requirements/lock.
+      - run: pip install -r requirements-oidc.txt
       - run: TEST_STORE=${{ matrix.store }} python -m pytest -q
       - name: Deep fuzzing
         if: matrix.python == '3.13' && matrix.store == 'sqlite'

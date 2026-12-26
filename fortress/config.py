@@ -491,6 +491,50 @@ if WEBAUTHN:
                  "Run: pip install -r requirements-webauthn.txt  (or unset WEBAUTHN_RP_ID).")
 MFA_COOKIE_NAME = "__Host-zt_mfa" if COOKIE_SECURE else "zt_mfa"
 
+# --- OIDC / SSO forward-auth (gateway mode) --------------------------------------------------------------------
+# Delegate the first factor to an identity provider (Entra ID / Okta / Google / any OIDC IdP). An unauthenticated
+# visitor to an OIDC_PATHS path is redirected to the IdP; on return Fortress validates the id_token and mints a
+# normal session. OFF unless OIDC_ISSUER is set. Confidential client (client secret); optional dep: authlib.
+OIDC_ISSUER = os.getenv("OIDC_ISSUER", "").strip().rstrip("/")
+OIDC = bool(OIDC_ISSUER)
+OIDC_CLIENT_ID = os.getenv("OIDC_CLIENT_ID", "").strip()
+OIDC_CLIENT_SECRET = os.getenv("OIDC_CLIENT_SECRET", "")
+OIDC_REDIRECT_URL = os.getenv("OIDC_REDIRECT_URL", "").strip()     # full https URL of SEC/oidc/callback on your gate
+OIDC_SCOPES = " ".join((os.getenv("OIDC_SCOPES", "openid email profile")).split())
+OIDC_PATHS = tuple(x.strip() for x in os.getenv("OIDC_PATHS", "/").split(",") if x.strip())
+OIDC_ALLOWED_EMAILS = tuple(x.strip().lower() for x in os.getenv("OIDC_ALLOWED_EMAILS", "").split(",") if x.strip())
+OIDC_ALLOWED_DOMAINS = tuple(x.strip().lower().lstrip("@") for x in os.getenv("OIDC_ALLOWED_DOMAINS", "").split(",") if x.strip())
+OIDC_ALLOWED_SUBS = tuple(x.strip() for x in os.getenv("OIDC_ALLOWED_SUBS", "").split(",") if x.strip())
+OIDC_STATE_TTL = _int("OIDC_STATE_TTL", 600, 60)                   # how long a login round-trip may take
+OIDC_POST_LOGOUT_URL = os.getenv("OIDC_POST_LOGOUT_URL", "").strip()
+if OIDC:
+    if not GATEWAY:
+        sys.exit("OIDC_ISSUER needs gateway mode (UPSTREAM_URL): the login redirect + callback flow is served by "
+                 "Fortress itself. Forward-auth OIDC is not supported yet.")
+    if not (OIDC_ISSUER.startswith("https://")
+            or OIDC_ISSUER.startswith("http://localhost")
+            or OIDC_ISSUER.startswith("http://127.0.0.1")):
+        sys.exit("OIDC_ISSUER must be an https:// URL (the provider's issuer identifier); "
+                 "http:// is allowed only for localhost.")
+    if not (OIDC_CLIENT_ID and OIDC_CLIENT_SECRET):
+        sys.exit("OIDC_ISSUER needs OIDC_CLIENT_ID and OIDC_CLIENT_SECRET (confidential client).")
+    if not OIDC_REDIRECT_URL.startswith("https://") or (SEC + "/oidc/callback") not in OIDC_REDIRECT_URL:
+        sys.exit("OIDC_REDIRECT_URL must be the full https URL ending in %s/oidc/callback, registered at your IdP."
+                 % SEC)
+    for _p in OIDC_PATHS:
+        if not _p.startswith("/") or any(c in _p for c in " \t?#"):
+            sys.exit("OIDC_PATHS entries must be plain paths like /app (got %r)." % _p)
+    try:
+        import authlib as _authlib_check               # noqa: F401 - presence check only
+    except Exception:
+        sys.exit("OIDC_ISSUER is set but the optional 'authlib' package is not installed. "
+                 "Run: pip install -r requirements-oidc.txt  (or unset OIDC_ISSUER).")
+    # The login callback + logout must be reachable without a Fortress session (the user has none yet).
+    _OIDC_OWN = {SEC + "/oidc/callback", SEC + "/oidc/logout"}
+    _OWN = _OWN | _OIDC_OWN
+    PUBLIC = PUBLIC | _OIDC_OWN
+    APPEAL_PATHS = APPEAL_PATHS | _OIDC_OWN
+
 # Tamper-evident audit log. When AUDIT_LOG is a writable path, every security event is also appended there as a
 # keyed hash-chained JSON line: each record carries the MAC of the one before it, so a line cannot be edited,
 # reordered or removed without breaking the chain -- detectable by `python -m tools.verify_audit`. The chain is

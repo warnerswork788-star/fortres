@@ -7,7 +7,7 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_LOG, GATEWAY, MULTI_TENANT, SECRETS, TENANTS_FILE, TOTP_PATHS)
+from .config import (ADMIN_PATH, AUDIT_LOG, GATEWAY, MULTI_TENANT, OIDC, SECRETS, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import tenancy
 from .stores import (StoreDown, store)
@@ -88,6 +88,8 @@ async def admin(scope, receive, send, admin_ip):
                 comp["blocklist_networks"] = None
             # newer subsystems:
             comp["mfa_totp"] = "on" if TOTP_PATHS else "off"
+            comp["mfa_webauthn"] = "on" if WEBAUTHN else "off"
+            comp["sso_oidc"] = "on" if OIDC else "off"                     # OIDC/SSO forward-auth (gateway mode)
             comp["audit_log"] = "on" if AUDIT_LOG else "off"
             comp["metering"] = "on" if MULTI_TENANT else "off"            # per-tenant usage/quota (multi-tenant)
             # control plane: can tenant changes be persisted? A read-only tenants file (onboarding-by-API turned
