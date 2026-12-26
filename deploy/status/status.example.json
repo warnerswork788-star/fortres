@@ -1,0 +1,13 @@
+{
+  "updated": "2026-01-01T00:00:00Z",
+  "components": [
+    {"name": "Gateway (request path)", "status": "operational"},
+    {"name": "Control plane / admin API", "status": "operational"},
+    {"name": "Store (Redis)", "status": "operational"},
+    {"name": "Upstream app", "status": "operational"}
+  ],
+  "incidents": [
+    {"date": "2026-01-01", "title": "Example past incident", "severity": "major",
+     "detail": "Brief customer-facing summary of impact and resolution.", "resolved": true}
+  ]
+}
