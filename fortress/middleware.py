@@ -15,7 +15,7 @@ from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, A
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT,
-    TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, log)
+    TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, ID_COOKIE_NAME, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, store_down)
 from .stores import (StoreDown, store)
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN)
@@ -25,6 +25,7 @@ from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, 
 from . import totp as _totp
 from . import webauthn as _webauthn
 from . import oidc as _oidc
+from . import policy as _policy
 from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
@@ -325,6 +326,15 @@ class Fortress:
                     # Both factors mint the same session-bound MFA cookie, so either satisfies the gate. Offer the
                     # WebAuthn step-up page when this path requires WebAuthn; otherwise the TOTP page.
                     return ("webauthn",) if _wa_req else ("totp",)
+        # Authorization policy (ZTNA): does THIS identity get to reach THIS path+method? Identity comes from the
+        # session-bound OIDC identity cookie; an anonymous (or non-SSO) visitor has none and can satisfy only
+        # rules that ask for nothing. Runs on app paths once the visitor is past the session/second-factor gates.
+        if upstream and _policy.enabled():
+            identity = _policy.identity_of(cookie_value(h.get("cookie", ""), ID_COOKIE_NAME), sid) if sid else None
+            allow, why = _policy.decide(path, method, identity)
+            if not allow:
+                log.info("policy denied %s %s (%s)", method, path, why)
+                return 403, "Forbidden."
         # One solved challenge must not be shareable across a botnet: cap per session, on every path.
         # Sliding window (like the per-IP limit): no double allowance around a minute boundary.
         if sid and g("rt_prev") * (1 - (now % 60) / 60) + g("rt") > SESSION_RATE_MAX:
