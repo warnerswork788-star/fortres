@@ -19,6 +19,9 @@ from .gateway import (GATE_PAGE)
 from .middleware import (Fortress)
 from . import totp as _totp
 from . import webauthn as _webauthn
+from . import oidc as _oidc
+from .config import OIDC_POST_LOGOUT_URL
+from fastapi.responses import RedirectResponse
 from fastapi.responses import Response
 
 # redirect_slashes=False: "/x/" -> "/x" redirects are built from the Host header and only widen the surface.
@@ -305,6 +308,35 @@ async def csrf_refresh(request: Request):
         return {"csrf": None}
     token = cookie_value(request.headers.get("cookie", ""), COOKIE_NAME) or ""
     return {"csrf": token.split(".", 2)[1] if token.count(".") >= 2 else None}
+
+@app.get(SEC + "/oidc/callback")
+async def oidc_callback(request: Request):
+    """Return leg of the OIDC login: validate the IdP's response, then mint a normal Fortress session and send the
+    visitor back to where they were going. Reachable without a session (they don't have one yet)."""
+    if not _oidc.enabled():
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    q = request.query_params
+    ok, return_to, reason = await _oidc.callback(q.get("code"), q.get("state"))
+    if not ok:
+        log.info("oidc sign-in refused (%s)", reason)
+        return HTMLResponse("<!doctype html><meta charset=utf-8><title>Sign-in failed</title>"
+                            "<h1>Sign-in failed</h1><p>Please start again from the application.</p>",
+                            status_code=403)
+    ip, ua = client_ip(request.scope), request.headers.get("user-agent", "")
+    token, _csrf = issue_session(ua, ip)
+    resp = RedirectResponse(return_to or "/", status_code=302)
+    resp.set_cookie(COOKIE_NAME, token, max_age=SESSION_TTL, httponly=True,
+                    secure=COOKIE_SECURE, samesite="lax", path="/")   # lax: cookie survives the IdP round-trip
+    return resp
+
+@app.get(SEC + "/oidc/logout")
+async def oidc_logout(request: Request):
+    """Clear the Fortress session cookie and bounce to the configured post-logout URL (or "/")."""
+    if not _oidc.enabled():
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    resp = RedirectResponse(OIDC_POST_LOGOUT_URL or "/", status_code=302)
+    resp.delete_cookie(COOKIE_NAME, path="/", secure=COOKIE_SECURE, samesite="lax")
+    return resp
 
 @app.post("/api/search")
 async def search(request: Request):

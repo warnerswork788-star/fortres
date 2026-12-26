@@ -7,7 +7,7 @@ import hmac
 import re
 import secrets
 import time
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from starlette.datastructures import MutableHeaders
 from urllib.parse import unquote, urlsplit
 from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
@@ -24,6 +24,7 @@ from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, 
     forced_request, hostname, mfa_ok, parse_headers, security_headers, strike, suspicious)
 from . import totp as _totp
 from . import webauthn as _webauthn
+from . import oidc as _oidc
 from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
@@ -300,6 +301,12 @@ class Fortress:
                         ctx["crawler"] = bot
                         return None
                 if upstream:            # a first visit or an expired session is normal for a website: no strike
+                    if nav and _oidc.enabled() and _oidc.required(path):
+                        try:
+                            return ("redirect", await _oidc.authorize_url(path))
+                        except Exception:
+                            log.warning("oidc: could not build authorize URL")
+                            return 503, "Login temporarily unavailable."
                     if nav:
                         return ("challenge",)
                     return 401, "Clearance required."
@@ -471,6 +478,8 @@ class Fortress:
             page = WEBAUTHN_PAGE if verdict[0] == "webauthn" else TOTP_PAGE
             body = page.replace("__N__", scope["state"]["nonce"])
             return await HTMLResponse(body, status_code=401)(scope, None, send)
+        if verdict and verdict[0] == "redirect":       # OIDC: send the visitor to the identity provider
+            return await RedirectResponse(verdict[1], status_code=302)(scope, None, send)
         if verdict:
             return await answer(verdict[0], verdict[1], retry=verdict[2] if len(verdict) > 2 else None)
         out = {"X-Fortress-Verified": verified_value(ctx)}
@@ -673,6 +682,8 @@ class Fortress:
                 page = WEBAUTHN_PAGE if verdict[0] == "webauthn" else TOTP_PAGE
                 body = page.replace("__N__", scope["state"]["nonce"])
                 return await HTMLResponse(body, status_code=401)(scope, receive, send_w)
+            if verdict and verdict[0] == "redirect":       # OIDC: send the visitor to the identity provider
+                return await RedirectResponse(verdict[1], status_code=302)(scope, receive, send_w)
             if verdict:
                 return await reject(*verdict, close=ctx.get("close", False))
             scope["state"]["sid"] = ctx.get("sid")     # set only by the gate, never from client input
