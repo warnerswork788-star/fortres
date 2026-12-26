@@ -572,6 +572,27 @@ if POLICY:
     except (ValueError, KeyError) as _e:
         sys.exit("POLICY_FILE %r is invalid: %s" % (POLICY_FILE, _e))
 
+# --- SIEM export -----------------------------------------------------------------------------------------------
+# Forward every security event to a central SIEM / log pipeline over syslog (UDP or TCP). Fortress becomes a
+# first-class sensor: the same events it logs are shipped as CEF, RFC5424 syslog, or JSON lines. OFF unless
+# SIEM_SYSLOG=host:port is set. Shipping is best-effort on a background thread -- it never blocks or breaks the
+# request path (a dead collector drops events, it does not refuse traffic).
+SIEM_SYSLOG = os.getenv("SIEM_SYSLOG", "").strip()
+SIEM = bool(SIEM_SYSLOG)
+SIEM_FORMAT = os.getenv("SIEM_FORMAT", "cef").strip().lower()
+SIEM_PROTO = os.getenv("SIEM_PROTO", "udp").strip().lower()
+SIEM_FACILITY = _int("SIEM_FACILITY", 16, 0, 23)          # syslog facility (local0 = 16)
+SIEM_HOST = SIEM_PORT = None
+if SIEM:
+    if SIEM_FORMAT not in ("cef", "rfc5424", "json"):
+        sys.exit("SIEM_FORMAT must be 'cef', 'rfc5424' or 'json'.")
+    if SIEM_PROTO not in ("udp", "tcp"):
+        sys.exit("SIEM_PROTO must be 'udp' or 'tcp'.")
+    _hp = SIEM_SYSLOG.rsplit(":", 1)
+    if len(_hp) != 2 or not _hp[0] or not _hp[1].isdigit() or not (0 < int(_hp[1]) < 65536):
+        sys.exit("SIEM_SYSLOG must be host:port, e.g. siem.internal:514.")
+    SIEM_HOST, SIEM_PORT = _hp[0], int(_hp[1])
+
 # Tamper-evident audit log. When AUDIT_LOG is a writable path, every security event is also appended there as a
 # keyed hash-chained JSON line: each record carries the MAC of the one before it, so a line cannot be edited,
 # reordered or removed without breaking the chain -- detectable by `python -m tools.verify_audit`. The chain is

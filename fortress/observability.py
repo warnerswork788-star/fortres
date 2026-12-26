@@ -181,3 +181,9 @@ def security_event(kind, level, msg, *args, **fields):
     log.log(level, msg, *args, extra={"ev": ev})
     if AUDIT.enabled:
         AUDIT.record(ev)
+    try:
+        from . import siem
+        if siem.enabled():
+            siem.emit(kind, level, (msg % args if args else msg), ev)
+    except Exception as _e:   # noqa: BLE001 - SIEM export must never affect the request path
+        log.debug("siem emit skipped (%s)", type(_e).__name__)
