@@ -535,6 +535,38 @@ if OIDC:
     PUBLIC = PUBLIC | _OIDC_OWN
     APPEAL_PATHS = APPEAL_PATHS | _OIDC_OWN
 
+# --- Authorization policy engine (ZTNA) ------------------------------------------------------------------------
+# Once Fortress knows WHO a visitor is (the OIDC identity cookie), policy rules decide WHETHER that identity may
+# reach a path+method. Rules live in a JSON POLICY_FILE. OFF unless POLICY_FILE is set. Unlisted paths are allowed
+# by default (policy adds restrictions on top of the gate); POLICY_DEFAULT=deny flips that to default-deny.
+POLICY_FILE = os.getenv("POLICY_FILE", "").strip()
+POLICY = bool(POLICY_FILE)
+POLICY_DEFAULT = os.getenv("POLICY_DEFAULT", "allow").strip().lower()
+POLICY_GROUPS_CLAIM = os.getenv("POLICY_GROUPS_CLAIM", "groups").strip() or "groups"
+POLICY_ROLES_CLAIM = os.getenv("POLICY_ROLES_CLAIM", "roles").strip() or "roles"
+ID_COOKIE_NAME = "__Host-zt_id" if COOKIE_SECURE else "zt_id"
+ID_COOKIE_TTL = _int("ID_COOKIE_TTL", SESSION_TTL, 60)
+if POLICY:
+    if not EDGE:
+        sys.exit("POLICY_FILE needs gateway or forward-auth mode: Fortress must be in the request path to enforce "
+                 "authorization.")
+    if POLICY_DEFAULT not in ("allow", "deny"):
+        sys.exit("POLICY_DEFAULT must be 'allow' or 'deny'.")
+    try:
+        with open(POLICY_FILE, encoding="utf-8") as _pf:
+            _pol = json.load(_pf)
+        _rules = _pol["rules"] if isinstance(_pol, dict) else _pol
+        assert isinstance(_rules, list) and _rules, "policy must contain a non-empty 'rules' list"
+        for _r in _rules:
+            assert isinstance(_r, dict) and isinstance(_r.get("path"), str) and _r["path"].startswith("/"), \
+                "each rule needs a 'path' starting with '/'"
+            assert isinstance(_r.get("methods", ["*"]), list), "'methods' must be a list"
+            assert isinstance(_r.get("require", {}), dict), "'require' must be an object"
+    except FileNotFoundError:
+        sys.exit("POLICY_FILE %r does not exist." % POLICY_FILE)
+    except (ValueError, KeyError, AssertionError) as _e:
+        sys.exit("POLICY_FILE %r is invalid: %s" % (POLICY_FILE, _e))
+
 # Tamper-evident audit log. When AUDIT_LOG is a writable path, every security event is also appended there as a
 # keyed hash-chained JSON line: each record carries the MAC of the one before it, so a line cannot be edited,
 # reordered or removed without breaking the chain -- detectable by `python -m tools.verify_audit`. The chain is

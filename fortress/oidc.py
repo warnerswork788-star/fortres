@@ -146,20 +146,20 @@ def _authorized(claims):
 
 
 async def callback(code, state):
-    """Finish the login. Returns (ok, return_to_or_None, reason)."""
+    """Finish the login. Returns (ok, return_to_or_None, reason, claims_or_None)."""
     from authlib.jose import jwt as jose_jwt
     st = _rd_state(state)
     if not st:
-        return False, None, "bad or expired state"
+        return False, None, "bad or expired state", None
     if not code:
-        return False, None, "no code"
+        return False, None, "no code", None
     # single-use: the nonce may be redeemed exactly once (defuses code/state replay)
     try:
         fresh = await stores.store.add("oidc:n:" + st["n"], OIDC_STATE_TTL + 60)
         if not fresh:
-            return False, None, "state already used"
+            return False, None, "state already used", None
     except stores.StoreDown:
-        return False, None, "store unavailable"       # fail closed
+        return False, None, "store unavailable", None       # fail closed
     try:
         meta = await _discovery()
         async with httpx.AsyncClient(timeout=8) as c:
@@ -169,7 +169,7 @@ async def callback(code, state):
             }, headers={"accept": "application/json"})).raise_for_status().json()
         id_token = tok.get("id_token")
         if not id_token:
-            return False, None, "no id_token"
+            return False, None, "no id_token", None
         claims = jose_jwt.decode(id_token, await _jwkset(), claims_options={
             "iss": {"essential": True, "value": OIDC_ISSUER},
             "aud": {"essential": True, "value": OIDC_CLIENT_ID},
@@ -177,10 +177,10 @@ async def callback(code, state):
         claims.validate(leeway=60)                      # exp / iat / nbf
     except Exception as e:
         log.warning("oidc callback failed (%s)", type(e).__name__)
-        return False, None, "token exchange/validation failed"
+        return False, None, "token exchange/validation failed", None
     if claims.get("nonce") != st["n"]:
-        return False, None, "nonce mismatch"
+        return False, None, "nonce mismatch", None
     if not _authorized(claims):
         log.warning("oidc: authenticated user not on allowlist (sub=%s)", claims.get("sub"))
-        return False, None, "not authorized"
-    return True, st["rt"], "ok"
+        return False, None, "not authorized", None
+    return True, st["rt"], "ok", dict(claims)

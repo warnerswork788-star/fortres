@@ -1,6 +1,7 @@
 """Fortress: routes. Part of the fortress package; see fortress_app.py for the documentation."""
 from __future__ import annotations
 import asyncio
+import hashlib
 import math
 import re
 import secrets
@@ -20,7 +21,8 @@ from .middleware import (Fortress)
 from . import totp as _totp
 from . import webauthn as _webauthn
 from . import oidc as _oidc
-from .config import OIDC_POST_LOGOUT_URL
+from . import policy as _policy
+from .config import OIDC_POST_LOGOUT_URL, ID_COOKIE_NAME, ID_COOKIE_TTL
 from fastapi.responses import RedirectResponse
 from fastapi.responses import Response
 
@@ -316,7 +318,7 @@ async def oidc_callback(request: Request):
     if not _oidc.enabled():
         return JSONResponse({"detail": "Not found."}, status_code=404)
     q = request.query_params
-    ok, return_to, reason = await _oidc.callback(q.get("code"), q.get("state"))
+    ok, return_to, reason, claims = await _oidc.callback(q.get("code"), q.get("state"))
     if not ok:
         log.info("oidc sign-in refused (%s)", reason)
         return HTMLResponse("<!doctype html><meta charset=utf-8><title>Sign-in failed</title>"
@@ -327,6 +329,12 @@ async def oidc_callback(request: Request):
     resp = RedirectResponse(return_to or "/", status_code=302)
     resp.set_cookie(COOKIE_NAME, token, max_age=SESSION_TTL, httponly=True,
                     secure=COOKIE_SECURE, samesite="lax", path="/")   # lax: cookie survives the IdP round-trip
+    # Identity cookie for the authorization policy engine: signed and bound to this exact session.
+    if _policy.enabled() and claims:
+        sid = hashlib.sha256(token.encode("ascii")).hexdigest()[:16]
+        ident = _policy.issue_identity(sid, _policy.identity_from_claims(claims), ID_COOKIE_TTL)
+        resp.set_cookie(ID_COOKIE_NAME, ident, max_age=ID_COOKIE_TTL, httponly=True,
+                        secure=COOKIE_SECURE, samesite="lax", path="/")
     return resp
 
 @app.get(SEC + "/oidc/logout")
@@ -336,6 +344,7 @@ async def oidc_logout(request: Request):
         return JSONResponse({"detail": "Not found."}, status_code=404)
     resp = RedirectResponse(OIDC_POST_LOGOUT_URL or "/", status_code=302)
     resp.delete_cookie(COOKIE_NAME, path="/", secure=COOKIE_SECURE, samesite="lax")
+    resp.delete_cookie(ID_COOKIE_NAME, path="/", secure=COOKIE_SECURE, samesite="lax")
     return resp
 
 @app.post("/api/search")

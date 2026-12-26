@@ -1,0 +1,8 @@
+{
+  "rules": [
+    {"path": "/",         "require": {"authenticated": true}},
+    {"path": "/admin",    "methods": ["*"],   "require": {"groups": ["admins"], "domains": ["acme.com"]}},
+    {"path": "/reports",  "methods": ["GET"], "require": {"roles": ["analyst", "owner"]}},
+    {"path": "/health",   "methods": ["GET"], "require": {}}
+  ]
+}

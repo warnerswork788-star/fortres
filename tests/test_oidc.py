@@ -78,7 +78,7 @@ def _run(coro):
 def test_happy_path(idp):
     n = secrets.token_urlsafe(16)
     state = O._mk_state("/app/home", n)
-    ok, rt, reason = _run(O.callback(_code(n, email="alice@example.com"), state))
+    ok, rt, reason, _id = _run(O.callback(_code(n, email="alice@example.com"), state))
     assert ok and rt == "/app/home", reason
 
 
@@ -87,35 +87,35 @@ def test_replay_is_rejected(idp):
     state = O._mk_state("/app", n)
     code = _code(n)
     assert _run(O.callback(code, state))[0] is True            # first use succeeds
-    ok, _, reason = _run(O.callback(code, state))              # replay the same code+state
+    ok, _, reason, _id = _run(O.callback(code, state))              # replay the same code+state
     assert ok is False and "used" in reason
 
 
 def test_tampered_state_is_rejected(idp):
     n = secrets.token_urlsafe(16)
     state = O._mk_state("/app", n)
-    ok, _, reason = _run(O.callback(_code(n), state[:-3] + "aaa"))
+    ok, _, reason, _id = _run(O.callback(_code(n), state[:-3] + "aaa"))
     assert ok is False and "state" in reason
 
 
 def test_nonce_mismatch_is_rejected(idp):
     # state carries nonce A; the IdP token carries nonce B -> replay/confusion defense trips
     state = O._mk_state("/app", secrets.token_urlsafe(16))
-    ok, _, reason = _run(O.callback(_code("different-nonce"), state))
+    ok, _, reason, _id = _run(O.callback(_code("different-nonce"), state))
     assert ok is False and "nonce" in reason
 
 
 def test_wrong_audience_is_rejected(idp):
     n = secrets.token_urlsafe(16)
     state = O._mk_state("/app", n)
-    ok, _, reason = _run(O.callback(_code(n, aud="someone-else"), state))
+    ok, _, reason, _id = _run(O.callback(_code(n, aud="someone-else"), state))
     assert ok is False
 
 
 def test_expired_token_is_rejected(idp):
     n = secrets.token_urlsafe(16)
     state = O._mk_state("/app", n)
-    ok, _, reason = _run(O.callback(_code(n, exp="-120"), state))
+    ok, _, reason, _id = _run(O.callback(_code(n, exp="-120"), state))
     assert ok is False
 
 
@@ -123,9 +123,9 @@ def test_allowlist_blocks_outsiders(idp):
     O.OIDC_ALLOWED_DOMAINS = ("example.com",)
     try:
         n1 = secrets.token_urlsafe(16)
-        ok1, _, _ = _run(O.callback(_code(n1, email="alice@example.com"), O._mk_state("/a", n1)))
+        ok1, _, _, _id = _run(O.callback(_code(n1, email="alice@example.com"), O._mk_state("/a", n1)))
         n2 = secrets.token_urlsafe(16)
-        ok2, _, reason = _run(O.callback(_code(n2, email="mallory@evil.com"), O._mk_state("/a", n2)))
+        ok2, _, reason, _id = _run(O.callback(_code(n2, email="mallory@evil.com"), O._mk_state("/a", n2)))
         assert ok1 is True and ok2 is False and "authorized" in reason
     finally:
         O.OIDC_ALLOWED_DOMAINS = ()
@@ -133,7 +133,7 @@ def test_allowlist_blocks_outsiders(idp):
 
 def test_open_redirect_is_neutralized(idp):
     n = secrets.token_urlsafe(16)
-    ok, rt, _ = _run(O.callback(_code(n), O._mk_state("//evil.com/x", n)))
+    ok, rt, _, _id = _run(O.callback(_code(n), O._mk_state("//evil.com/x", n)))
     assert ok is True and rt == "/"            # sanitized away from the attacker's host
 
 
