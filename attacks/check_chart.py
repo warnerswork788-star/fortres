@@ -212,6 +212,22 @@ def main():
     check(len(ap["spec"]["rules"]) == 1 and op["hosts"] == ["example.com", "example.com:*"]
           and op["notPaths"] == ["/.fortress/" + x for x in ("page", "challenge", "verify", "csrf", "logout")]
           and set(op) == {"hosts", "notPaths"}, "istio: every path of the host judged except the exact check pages")
+    check(len([d for d in idocs if d["kind"] == "AuthorizationPolicy"]) == 1,
+          "istio: no east-west policies by default (workloads is empty)")
+
+    # Istio east-west (opt-in): a per-workload AuthorizationPolicy sends service-to-service calls to Fortress too.
+    ew = dict(ist, **{"ingress.istio.workloads[0].name": "orders",
+                      "ingress.istio.workloads[0].namespace": "apps",
+                      "ingress.istio.workloads[0].selector.app": "orders"})
+    _, ewdocs = render(**ew)
+    aps = [d for d in ewdocs if d["kind"] == "AuthorizationPolicy"]
+    check(len(aps) == 2, "istio east-west: the gateway policy plus one workload policy")
+    wap = [d for d in aps if d["metadata"]["namespace"] == "apps"][0]
+    check(wap["metadata"]["name"] == "fortress-ew-orders"
+          and wap["spec"]["selector"]["matchLabels"] == {"app": "orders"}
+          and wap["spec"]["action"] == "CUSTOM" and wap["spec"]["provider"] == {"name": "fortress"}
+          and wap["spec"]["rules"] == [{}],
+          "istio east-west: CUSTOM policy on the workload's sidecars, every inbound call judged by fortress")
     check(ik["NetworkPolicy"]["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]
           == {"kubernetes.io/metadata.name": "istio-ingress"}, "istio: NetworkPolicy lets only the gateway's namespace in")
 

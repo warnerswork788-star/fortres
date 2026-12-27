@@ -44,4 +44,23 @@ spec:
         - operation:
             hosts: [{{ .Values.ingress.host | quote }}, {{ printf "%s:*" .Values.ingress.host | quote }}]
             notPaths: [{{ range $i, $p := $checkPages }}{{ if $i }}, {{ end }}/.fortress/{{ $p }}{{ end }}]
+{{- range $w := .Values.ingress.istio.workloads }}
+---
+# East-west (service-to-service): route inbound calls to this workload's sidecars through Fortress ext_authz too,
+# so mesh-INTERNAL requests are authorized by the same gate (Istio still provides mTLS + workload identity; the
+# forwarded identity can drive the policy engine). Opt-in via ingress.istio.workloads; empty by default.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: {{ printf "%s-ew-%s" $svc $w.name }}
+  namespace: {{ $w.namespace }}
+  labels: {{- include "fortress.labels" $ | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- toYaml $w.selector | nindent 6 }}
+  action: CUSTOM
+  provider: {name: {{ $.Values.ingress.istio.provider }}}
+  rules:
+    - {}
+{{- end }}
 {{- end }}
