@@ -66,4 +66,4 @@ endpoint reports `sso_oidc`, `mfa_totp` and `mfa_webauthn` so the self-repair sy
 - **Gateway mode only.** Forward-auth OIDC (nginx/Traefik/Envoy driving the redirect) is not implemented yet.
 - **PKCE** is not added on top of the confidential-client secret yet (defense-in-depth; planned).
 - Group/role-based authorization beyond the email/domain/sub allowlist belongs to the planned **policy engine**
-  (Tier-1 item #2 on the platform roadmap), not here.
+  (delivered — see `docs/POLICY.md` and `docs/ROADMAP.md`), not here.
