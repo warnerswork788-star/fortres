@@ -1,8 +1,12 @@
 """Fortress: block lists of known-bad addresses, kept up to date. Part of the fortress package; see fortress_app.py.
 
 BLOCKLIST_URLS names lists to load: "spamhaus-drop" (hijacked networks and ones run by criminals), "tor-exits"
-(Tor exit nodes: optional, it also blocks people who use Tor for privacy) or your own https:// URLs, one address
-or range per line (JSON lines and comments are fine). Every BLOCKLIST_REFRESH seconds each list is downloaded again
+(Tor exit nodes: optional, it also blocks people who use Tor for privacy) or your own https:// URLs. A list may be
+one address or range per line (JSON lines and comments are fine), OR a STIX 2.x bundle / TAXII envelope (a JSON
+object with an "objects" array) -- so a feed URL from a threat-intel platform or a TAXII collection's objects
+endpoint works directly. From STIX, only IP indicators ([ipv4-addr:value=...] / [ipv6-addr:value=...], value may
+be a CIDR) and ipv4-addr/ipv6-addr observables are taken; domain/URL/hash indicators are ignored (IP block-list).
+Every BLOCKLIST_REFRESH seconds each list is downloaded again
 in the background; a list that can't be downloaded or looks wrong keeps its last good copy, which is also saved in
 the data folder so a restart without network still blocks. Entries that would block private networks, your own
 proxies or allowlisted machines, or a huge share of the internet, are ignored: a bad or tampered list can't lock
@@ -58,18 +62,52 @@ def _unsafe(net):
     return any(net.version == t.version and net.overlaps(t) for t in list(TRUSTED) + list(ALLOW_IPS))
 
 
+# STIX 2.x: pull IP values only from indicator patterns like [ipv4-addr:value = '1.2.3.4'] (value may be a CIDR).
+_STIX_PAT = re.compile(r"ipv[46]-addr:value\s*=\s*'([^']+)'")
+
+
+def _nets_from(tokens):
+    out = []
+    for tok in tokens:
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+        except ValueError:
+            continue
+        if not _unsafe(net):
+            out.append(net)
+    return out
+
+
+def _parse_stix(doc):
+    """IP/CIDR indicators from a STIX 2.x bundle / TAXII envelope ({"objects": [...]}). Only IP indicators and
+    ipv4-addr/ipv6-addr observable objects are taken; domain/URL/hash indicators are ignored (this is an IP
+    block-list). Returns None if `doc` is not a recognisable STIX/TAXII object, so the caller can fall back."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("objects"), list):
+        return None
+    toks = []
+    for o in doc["objects"]:
+        if not isinstance(o, dict):
+            continue
+        if o.get("type") == "indicator" and isinstance(o.get("pattern"), str):
+            toks += _STIX_PAT.findall(o["pattern"])
+        elif o.get("type") in ("ipv4-addr", "ipv6-addr") and isinstance(o.get("value"), str):
+            toks.append(o["value"])
+    return _nets_from(toks)
+
+
 def parse(text):
-    """Addresses and ranges from a list: one per line, any comments (; or #) and JSON wrapping ignored."""
+    """Addresses and ranges from a list: a STIX 2.x bundle / TAXII envelope (IP indicators only), or one address
+    per line with any comments (; or #) and JSON wrapping ignored."""
+    try:
+        stix = _parse_stix(json.loads(text))
+    except (ValueError, TypeError):
+        stix = None
+    if stix is not None:
+        return stix
     nets = []
     for line in text.splitlines():
         line = re.split(r"[;#]", line, maxsplit=1)[0]
-        for tok in _TOKEN.findall(line):
-            try:
-                net = ipaddress.ip_network(tok, strict=False)
-            except ValueError:
-                continue
-            if not _unsafe(net):
-                nets.append(net)
+        nets += _nets_from(_TOKEN.findall(line))
     return nets
 
 
