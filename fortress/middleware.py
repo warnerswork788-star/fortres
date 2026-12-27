@@ -4,6 +4,7 @@ import asyncio
 import collections
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 import time
@@ -11,12 +12,27 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from starlette.datastructures import MutableHeaders
 from urllib.parse import unquote, urlsplit
 from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
-    COOKIE_NAME, CTRL, FAIL_OPEN, FORCED_RATE_MAX, FORWARD_AUTH, GATEWAY, GATEWAY_MAX_BODY, GATEWAY_METHODS,
+    COOKIE_NAME, CTRL, FAIL_OPEN, FORCED_RATE_MAX, FORWARD_AUTH, GATEWAY, GATEWAY_MAX_BODY, GATEWAY_METHODS, SHADOW_MODE,
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT,
     TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, ID_COOKIE_NAME, log)
-from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, store_down)
+from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, security_event, store_down)
+
+
+def _shadow(verdict, path, method):
+    """Audit-only mode: if SHADOW_MODE is on, turn an ACCESS decision (challenge / MFA-SSO step-up / 401 / 403 /
+    429) into "log what we'd do, then allow" (return None). Protocol-integrity verdicts (malformed/smuggling 400,
+    unavailable 503) are always enforced. No-op when SHADOW_MODE is off or there is no verdict."""
+    if not SHADOW_MODE or not verdict:
+        return verdict
+    code = verdict[0]
+    if code in (400, 503):
+        return verdict                                  # never pass a malformed request or serve with a dead store
+    METRICS.inc("fortress_shadow_allowed_total", verdict=str(code))
+    security_event("shadow", logging.INFO, "shadow: would block %s %s", method, path,
+                   method=method, path=path, would=str(code))
+    return None                                         # allow through (the request reaches the app, logged)
 from .stores import (StoreDown, store)
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN)
 from .feeds import Feeds
@@ -462,7 +478,7 @@ class Fortress:
             if view["path"].startswith(SEC + "/"):
                 verdict = (400, "Bad request.")        # the gate's own paths are never "your app"
             else:
-                verdict = await self.gate(ip, view["path"], method, h, dup, ctx)
+                verdict = _shadow(await self.gate(ip, view["path"], method, h, dup, ctx), view["path"], method)
             # Traefik drops Upgrade from the auth request (hop-by-hop), but Sec-WebSocket-Key still marks a handshake
             ws = h.get("upgrade", "").lower() == "websocket" or "sec-websocket-key" in h
             if not verdict and ws and foreign_ws_origin(h, ctx):
@@ -544,7 +560,7 @@ class Fortress:
                 h["x-query"] = scope.get("query_string", b"").decode("latin1")
                 ctx["open"] = _is_open(scope["path"], raw_path)
                 ctx["raw"] = raw_path
-                verdict = await self.gate(ip, scope["path"], "GET", h, dup, ctx)
+                verdict = _shadow(await self.gate(ip, scope["path"], "GET", h, dup, ctx), scope["path"], "GET")
             except StoreDown:
                 store_down()
                 verdict = (503, "Service unavailable.")
@@ -677,7 +693,8 @@ class Fortress:
                 ip = client_ip(scope)
                 h, dup = parse_headers(scope)
                 h["x-query"] = scope.get("query_string", b"").decode("latin1")  # overwrites any client-sent copy
-                verdict = await self.gate(ip, scope["path"], scope["method"], h, dup, ctx)
+                verdict = _shadow(await self.gate(ip, scope["path"], scope["method"], h, dup, ctx),
+                                  scope["path"], scope["method"])
             except StoreDown:
                 store_down()
                 verdict = (503, "Service unavailable.")  # reached only when FAIL_OPEN is off

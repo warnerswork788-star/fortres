@@ -7,8 +7,8 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_LOG, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, POLICY, SECRETS, SIEM,
-                     TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
+from .config import (ADMIN_PATH, AUDIT_LOG, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, POLICY, SECRETS, SHADOW_MODE,
+                     SIEM, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
 from . import tenancy
@@ -99,6 +99,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["egress_allowlist"] = "on" if EGRESS_ALLOW else "off"      # upstream egress allowlist (SSRF guard)
             comp["egress_entries"] = len(EGRESS_ALLOW)
             comp["egress_guard"] = "on"      # the metadata/link-local block (incl. IPv4-mapped/6to4/NAT64) is ALWAYS on
+            comp["shadow_mode"] = "on" if SHADOW_MODE else "off"   # audit-only: access decisions logged, NOT enforced
             # Deeper, actionable signals for the newer subsystems. Diagnostics ONLY -- none of these flip liveness
             # (a misconfigured OIDC or an unreachable SIEM must not take the whole gate down); they let monitoring
             # and the self-repair tooling see trouble early. All guarded: a diagnostic must never raise.

@@ -147,6 +147,16 @@ if FAIL_OPEN and EDGE:
                 "THROUGH UNCHECKED instead of refused. This trades the gate for availability -- a store outage "
                 "becomes an open door. The default (fail-closed, 503 on outage) is safer; only keep FAIL_OPEN if "
                 "you have weighed that.")
+# Shadow / audit-only mode (canary rollout). When on, Fortress still EVALUATES every verdict but does NOT enforce
+# access decisions: a request it would challenge / step up / deny / rate-limit is instead logged as "would-block"
+# (type=shadow) and counted (fortress_shadow_allowed_total), then allowed through. Let a security team put the
+# gate inline and measure "what would this break?" before flipping to enforce. Protocol-integrity verdicts
+# (malformed/smuggling 400, store-down/unavailable 503) are ALWAYS enforced, even in shadow.
+SHADOW_MODE = _flag("SHADOW_MODE", False)
+if SHADOW_MODE and EDGE:
+    log.warning("SHADOW_MODE=true: AUDIT-ONLY. Access decisions (challenges, MFA/SSO step-ups, bans, policy, rate "
+                "limits) are LOGGED as would-block but NOT enforced -- the gate is effectively open for those. "
+                "Use only for a canary rollout; turn it off to actually protect the app.")
 BIND_IP = _flag("BIND_IP", False)
 TRUST_UNIX = _flag("TRUST_UNIX_SOCKET", False)
 GLOBAL_RATE_MAX = _int("GLOBAL_RATE_MAX", 500, 1)     # unauthenticated requests/sec, all IPs combined
