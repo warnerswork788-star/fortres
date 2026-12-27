@@ -98,6 +98,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["secrets_provider"] = _secrets_source.provider()          # env | file | vault
             comp["egress_allowlist"] = "on" if EGRESS_ALLOW else "off"      # upstream egress allowlist (SSRF guard)
             comp["egress_entries"] = len(EGRESS_ALLOW)
+            comp["egress_guard"] = "on"      # the metadata/link-local block (incl. IPv4-mapped/6to4/NAT64) is ALWAYS on
             # Deeper, actionable signals for the newer subsystems. Diagnostics ONLY -- none of these flip liveness
             # (a misconfigured OIDC or an unreachable SIEM must not take the whole gate down); they let monitoring
             # and the self-repair tooling see trouble early. All guarded: a diagnostic must never raise.
@@ -106,8 +107,12 @@ async def admin(scope, receive, send, admin_ip):
                 # "cold" = enabled but discovery not fetched yet; stays cold if the IdP is unreachable at login.
                 comp["oidc_discovery"] = ("loaded" if _oidc_d.OIDC_ISSUER in _oidc_d._meta_cache else "cold") \
                     if OIDC else "-"
+                # JWKS cache state: "loaded" means the keys for id_token verification are in hand; the exporter's
+                # self-heal refetches them on a key-rotation miss. "cold" while enabled = not fetched/unreachable.
+                comp["oidc_jwks"] = ("loaded" if _oidc_d.OIDC_ISSUER in _oidc_d._jwks_cache else "cold") \
+                    if OIDC else "-"
             except Exception:   # noqa: BLE001
-                comp["oidc_discovery"] = None
+                comp["oidc_discovery"] = comp["oidc_jwks"] = None
             try:
                 from . import policy as _pol_d
                 comp["policy_rules"] = len(_pol_d.RULES) if POLICY else 0    # 0 while policy on => misconfig

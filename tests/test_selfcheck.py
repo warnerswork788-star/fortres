@@ -40,6 +40,8 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["siem"] in ("on", "off") and isinstance(c["siem_dropped"], int)
     assert c["secrets_provider"] in ("env", "file", "vault")
     assert c["egress_allowlist"] in ("on", "off") and isinstance(c["egress_entries"], int)
+    assert c["egress_guard"] == "on"                           # SSRF block is unconditional
+    assert c["oidc_jwks"] in ("loaded", "cold", "-")           # JWKS self-heal readiness
 
 
 def test_selfcheck_requires_admin(monkeypatch):
