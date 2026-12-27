@@ -7,8 +7,8 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_LOG, GATEWAY, MULTI_TENANT, OIDC, POLICY, SECRETS, SIEM, TENANTS_FILE,
-                     TOTP_PATHS, WEBAUTHN)
+from .config import (ADMIN_PATH, AUDIT_LOG, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, POLICY, SECRETS, SIEM,
+                     TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
 from . import tenancy
@@ -95,6 +95,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["policy"] = "on" if POLICY else "off"                     # per-route authorization (ZTNA)
             comp["siem"] = "on" if SIEM else "off"                         # SIEM export (syslog CEF/RFC5424/JSON)
             comp["secrets_provider"] = _secrets_source.provider()          # env | file | vault
+            comp["egress_allowlist"] = "on" if EGRESS_ALLOW else "off"      # upstream egress allowlist (SSRF guard)
             comp["audit_log"] = "on" if AUDIT_LOG else "off"
             comp["metering"] = "on" if MULTI_TENANT else "off"            # per-tenant usage/quota (multi-tenant)
             # control plane: can tenant changes be persisted? A read-only tenants file (onboarding-by-API turned

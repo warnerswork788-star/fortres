@@ -99,6 +99,10 @@ def _build_tenant(entry, where):
         if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment \
                 or u.username or u.password or "\\" in up:
             raise ValueError("tenant %s: upstream_url must look like http://app:3000" % tid)
+        from . import egress
+        ok, why = egress.check(up)
+        if not ok:
+            raise ValueError("tenant %s: upstream_url refused (%s)" % (tid, why))
     policy = entry.get("policy", {}) or {}
     if not isinstance(policy, dict):
         raise ValueError("tenant %s: 'policy' must be an object" % tid)
