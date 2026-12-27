@@ -117,4 +117,11 @@ def decide(path, method, identity):
                 best = r
     if best is None:
         return (POLICY_DEFAULT != "deny", "default")
-    return (_satisfies(identity, best.get("require", {})), "rule:" + best["path"])
+    if _satisfies(identity, best.get("require", {})):
+        return (True, "rule:" + best["path"])
+    # The matched rule would DENY. If it is a shadow (audit-only) rule, allow anyway but flag it so the caller
+    # records a "would-block" -- this lets a new restrictive rule be measured live while the rest of the policy
+    # keeps enforcing. Otherwise, enforce the denial.
+    if best.get("shadow"):
+        return (True, "shadow:rule:" + best["path"])
+    return (False, "rule:" + best["path"])

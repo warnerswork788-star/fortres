@@ -107,3 +107,72 @@ Lowers adoption friction now that multi-tenancy, billing and a control plane exi
 
 Each would ship the way everything above did: opt-in, off by default, with a dedicated adversarial test battery
 and a `selfcheck` signal, documented honestly including its limits.
+
+---
+
+## Proposed — advanced hardening (second tranche)
+
+Deeper, mostly enterprise/zero-trust-grade hardening. Same honesty rules: not built; annotated with how each
+relates to what exists and whether it fits the current architecture.
+
+### 1. Hardware-backed crypto & zero-trust identity
+- **HSM / TPM 2.0 sealing** for the keyring and backend-mTLS client keys (PKCS#11, non-exportable, hardware
+  rotation). *Extends `secrets_source` / mTLS; depends on host HSM/TPM. In-architecture behind an optional
+  signer interface.*
+- **DPoP & mTLS-bound tokens (RFC 9449 / 8705)** — bind sessions/API keys to a sender key so stolen material
+  can't be replayed elsewhere. *Extends the session + API-key layer; new proof verification.*
+- **CAE & token-revocation fan-out** — evict sessions immediately on IdP disable via SCIM/shared-signals push,
+  not at TTL. *Builds on OIDC + existing server-side session revocation.*
+- **Step-up & risk-based policy** — trigger WebAuthn re-verification on high-risk routes / ASN-geo jumps /
+  anomalous bursts. *Extends the policy engine + fingerprint + network signals.*
+
+### 2. Protocol & edge blind spots
+- **HTTP/2 & HTTP/3 (QUIC) hardening** — if H2/H3 is terminated at the edge: CONTINUATION-flood guards,
+  HPACK/QPACK bomb limits, rapid-reset (CVE-2023-44487 class) mitigation, 0-RTT replay protection. *Today
+  Fortress is HTTP/1.1 (ASGI); H2/H3 termination is a larger, separate effort — highest-leverage per the order
+  below.*
+- **gRPC & SSE/streaming abuse controls** — per-stream frame-rate caps, backpressure-aware concurrency,
+  trace-context propagation across reconnects. *Extends the streaming support + OTel.*
+- **Behavioural / sequence bot defense** — cross-request timing/Markov models, credential-stuffing velocity,
+  escalate PoW/WebAuthn only on ambiguous cohorts. *Complements JA4/JA4H + PoW.*
+- **Egress DNS-rebinding / TOCTOU + SNI/TLS pinning** — resolver-pinned IP checks (no gap between the DNS check
+  and connect), strict SNI/ALPN allowlists, OCSP stapling on upstream mTLS. *Directly hardens the current
+  `egress.py` limitation (documented there); highest-leverage.*
+
+### 3. Control plane, multi-tenancy & fail-closed resiliency
+- **Signed, consensus-backed config bundles** — cryptographic signatures + monotonic epoch fencing on
+  `config_version` reloads so a stale/compromised node can't roll policy back. *Extends the fleet config +
+  `config_version`; highest-leverage.*
+- **Cryptographic tenant erasure (crypto-shredding)** — per-tenant DEKs wrapped by KEKs so GDPR/offboarding
+  deletion is provable without scanning backups. *Extends per-tenant crypto in `tenancy`.*
+- **Noisy-neighbour fairness** — token-bucket borrowing, per-tenant connection/fd isolation, per-upstream
+  circuit-breaking. *Extends metering/quota + the upstream pools.*
+- **Chaos / split-brain game-days** — Redis partition + fail-closed recovery, JWKS-outage grace boundaries,
+  control-plane blackholes under L7 load. *Test/ops discipline on top of existing fail-closed + JWKS self-heal.*
+
+### 4. Verifiable audit, compliance & forensics
+- **External transparency / witness anchoring** — periodically publish the audit-chain Merkle root to an
+  append-only witness / WORM bucket / Rekor-style log, so even a root compromise can't rewrite history. *Extends
+  `audit.py` (local hash-chain) — strong, in-architecture; highest-leverage.*
+- **Policy-as-code formal checks & simulation** — static/SMT/property checks on policy rules (shadowed rules,
+  over-broad wildcards, escalation paths) + replay-based diffing before rollout. *Builds on the policy engine +
+  the shadow report tool.*
+- **PII/secret redaction at the gate** — scrub tokens/cookies/authorization headers before SIEM/OTel export, with
+  schema-validated log contracts. *Extends `siem` + `tracing`; relatively near-term.*
+
+### 5. Supply chain, packaging & adversarial testing
+- **Reproducible builds & VEX/KEV gating** — fail CI on exploited (KEV) / reachability-confirmed CVEs, attach VEX
+  to releases, verify reproducible digests across deb/rpm/brew. *Extends the existing SBOM/provenance + CI audit.*
+- **Differential & protocol fuzzing** — compare Fortress's parser/normalisation against Envoy/nginx/Go net/http
+  to catch smuggling/canonicalisation discrepancies. *Extends the coverage-guided fuzzing.*
+- **Ephemeral/distroless runtime** — non-root, read-only rootfs, seccomp/AppArmor, no shell/package managers in
+  release images, memory-safe isolation for untrusted plugins. *Extends the Docker/packaging layer.*
+
+### Highest-leverage order (as recommended)
+1. **H2/H3 hardening + egress DNS-rebinding/TOCTOU + signed config fencing** — close real-world exploit paths.
+2. **External audit anchoring + CAE/revocation fan-out** — raise the enterprise/zero-trust bar.
+3. **HSM/TPM + DPoP/token binding + differential parser fuzzing** — harden the trust anchor.
+
+> As before: these are product direction. Several (H2/H3 termination, HSM, consensus config, differential
+> fuzzing) are substantial, security-critical efforts — each would be built opt-in, test-first, documented with
+> limits, and none removes the external readiness gates (`docs/GATE0.md`).

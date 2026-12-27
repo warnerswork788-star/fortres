@@ -591,6 +591,8 @@ if POLICY:
                 _bad("'methods' must be a list")
             if not isinstance(_r.get("require", {}), dict):
                 _bad("'require' must be an object")
+            if not isinstance(_r.get("shadow", False), bool):
+                _bad("'shadow' must be true or false")
     except FileNotFoundError:
         sys.exit("POLICY_FILE %r does not exist." % POLICY_FILE)
     except (ValueError, KeyError) as _e:
