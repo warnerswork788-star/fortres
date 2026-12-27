@@ -118,8 +118,9 @@ async def admin(scope, receive, send, admin_ip):
             try:
                 from . import policy as _pol_d
                 comp["policy_rules"] = len(_pol_d.RULES) if POLICY else 0    # 0 while policy on => misconfig
+                comp["policy_shadow_rules"] = sum(1 for r in _pol_d.RULES if r.get("shadow")) if POLICY else 0
             except Exception:   # noqa: BLE001
-                comp["policy_rules"] = None
+                comp["policy_rules"] = comp["policy_shadow_rules"] = None
             try:
                 from . import siem as _siem_d
                 comp["siem_dropped"] = _siem_d.dropped() if SIEM else 0      # rising => collector unreachable

@@ -352,6 +352,10 @@ class Fortress:
             if not allow:
                 log.info("policy denied %s %s (%s)", method, path, why)
                 return 403, "Forbidden."
+            if why.startswith("shadow:"):      # a shadow (audit-only) rule would have denied: log + count, allow
+                METRICS.inc("fortress_shadow_rule_total", rule=why[len("shadow:rule:"):])
+                security_event("shadow", logging.INFO, "shadow rule would block %s %s", method, path,
+                               method=method, path=path, rule=why[len("shadow:rule:"):], would="403")
         # One solved challenge must not be shareable across a botnet: cap per session, on every path.
         # Sliding window (like the per-IP limit): no double allowance around a minute boundary.
         if sid and g("rt_prev") * (1 - (now % 60) / 60) + g("rt") > SESSION_RATE_MAX:

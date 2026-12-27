@@ -29,6 +29,17 @@ satisfy only rules that require nothing.
   across dimensions it needs **all** present dimensions (a group **and** a domain). Dimensions: `groups`,
   `roles`, `emails`, `domains`. `"authenticated": true` just requires a logged-in identity; `{}` allows anyone.
 - **Unlisted paths:** allowed by default. Set `POLICY_DEFAULT=deny` to require an explicit allow (deny-by-default).
+- **Per-rule shadow (audit-only):** add `"shadow": true` to a rule. A request that rule *would* deny is instead
+  logged as a would-block and **allowed** — while every non-shadow rule keeps enforcing. This lets you add one new
+  restrictive rule and measure its real-world impact before turning it on. Flip `"shadow"` off to enforce it.
+
+```json
+{"path": "/reports", "methods": ["GET"], "require": {"groups": ["analyst"]}, "shadow": true}
+```
+
+Would-blocks from shadow rules are emitted as `type=shadow` events (logs + audit log + SIEM) and counted in
+`fortress_shadow_rule_total{rule}`. Summarise them with **`python -m tools.shadow_report <logfile> --total N`**
+(see `docs/SHADOW.md`). `selfcheck` reports `policy_shadow_rules` (how many rules are in shadow).
 
 ## Enable it
 

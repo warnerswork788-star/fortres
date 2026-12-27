@@ -46,10 +46,31 @@ blocked, and exactly which requests?" before you enforce.
    rules accordingly.
 3. When the would-block rate is only genuine abuse, set `SHADOW_MODE=0` (or remove it) to enforce.
 
+## Per-rule shadow (finer than the global switch)
+
+`SHADOW_MODE` shadows the **whole gate**. To audit **one** new authorization rule while the rest of the policy
+keeps enforcing, mark that rule `"shadow": true` in the policy file (see `docs/POLICY.md`). A request the rule
+would deny is logged + counted and allowed; every other rule still enforces. This is the usual way to roll out a
+new restriction: add it in shadow, measure, then flip it on.
+
+## Replay / report
+
+Fortress stores no raw requests, so there is no literal packet-replay — instead the shadow **decisions** it
+records (global `type=shadow` and per-rule, in the JSON log and the audit log) are summarised by:
+
+```
+python -m tools.shadow_report /var/log/fortress.jsonl --total 1000000
+```
+
+It reports total would-block decisions, a per-rule / per-path / per-method breakdown, the noisiest paths, and —
+with `--total N` (requests observed in the window, e.g. from your request metric) — the **percentage of traffic**
+each rule would have blocked. Run it over an audit log or any JSON log containing the shadow events.
+
 ## Honest limits
 
-- This first version is a **global** switch (enforce vs. audit-only for the whole gate). **Per-rule** shadowing
-  (audit one new policy rule while enforcing the rest) and a traffic **replay** engine are the natural next step
-  (`docs/ROADMAP.md`, item 4) and are not built yet.
+- `SHADOW_MODE` is a **global** switch; per-rule shadow (above) covers the "audit one rule" case. A live,
+  built-in **diff/simulator** that re-evaluates captured requests against a *proposed* ruleset is further work
+  (`docs/ROADMAP.md`): the report tool analyses **recorded decisions**, not re-run requests.
 - Shadow mode means the gate is **not protecting** the app for the suppressed decisions. It is a rollout tool,
-  not a run state — the startup warning and `selfcheck` signal are there so it can't be left on by accident.
+  not a run state — the startup warning and `selfcheck` signals (`shadow_mode`, `policy_shadow_rules`) are there
+  so it can't be left on by accident.
