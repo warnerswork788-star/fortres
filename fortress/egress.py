@@ -16,11 +16,17 @@ Hostnames are resolved and **every** resolved IP is checked (a name that resolve
 is refused). This is best-effort SSRF hardening at configuration time; it is not a substitute for network egress
 rules on the host, which remain the authoritative control.
 """
+import asyncio
 import ipaddress
 import socket
+import time
 from urllib.parse import urlsplit
 
 from .config import EGRESS_ALLOW
+
+
+class EgressBlocked(Exception):
+    """Raised at connect time when a host resolves to a forbidden (link-local / metadata) address."""
 
 # Always refused, regardless of the allowlist.
 _METADATA_HOSTS = {"metadata.google.internal", "metadata"}
@@ -96,3 +102,56 @@ def check(url):
 
 def enabled():
     return bool(_ALLOW_HOSTS or _ALLOW_NETS)
+
+
+# --- connect-time pinning (DNS-rebinding / TOCTOU guard) -------------------------------------------------------
+# check() above runs at CONFIG time (tenant upsert). But DNS can rebind between that check and the moment Fortress
+# actually opens the upstream connection: a name that resolved to a public IP when configured can resolve to
+# 169.254.169.254 at connect time. pinned_ip() closes that gap -- it is called at the moment of connect, resolves
+# the host, refuses if it now maps to a link-local/metadata address, and returns ONE validated IP so the caller
+# connects to exactly the address that was just checked (the gateway passes server_hostname so TLS/SNI and the
+# Host header still use the original name). A short cache bounds the DNS cost; pinning to a validated IP for a few
+# seconds is itself safe against rebinding. The always-blocked set is enforced here; the optional EGRESS_ALLOW
+# allowlist stays a config-time control so it can't accidentally break a legitimately-configured default backend.
+_PIN_TTL = 30.0
+_pin_cache = {}        # host -> (expiry, ip)
+
+
+async def _resolve_async(host, port):
+    """All IPs `host` resolves to (async, non-blocking). Overridable in tests. [] on failure."""
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port or None)
+    except (OSError, UnicodeError):
+        return []
+    out = []
+    for ai in infos:
+        try:
+            out.append(ipaddress.ip_address(ai[4][0]))
+        except ValueError:
+            pass
+    return out
+
+
+async def pinned_ip(host, port=0):
+    """Resolve `host` and return a single validated IP to connect to, refusing link-local/metadata (rebinding
+    guard). Raises EgressBlocked if the host is a metadata name, resolves to a blocked address, or won't resolve."""
+    host = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        raise EgressBlocked("no host")
+    if host in _METADATA_HOSTS:
+        raise EgressBlocked("cloud metadata host")
+    now = time.time()
+    hit = _pin_cache.get(host)
+    if hit and hit[0] > now:
+        return hit[1]
+    try:
+        ips = [ipaddress.ip_address(host)]          # already a literal IP: no DNS
+    except ValueError:
+        ips = await _resolve_async(host, port)
+    if not ips:
+        raise EgressBlocked("could not resolve")
+    if any(_blocked_ip(ip) for ip in ips):          # ANY blocked answer -> refuse (defeats mixed-answer rebinding)
+        raise EgressBlocked("link-local / metadata address")
+    chosen = str(ips[0])
+    _pin_cache[host] = (now + _PIN_TTL, chosen)
+    return chosen

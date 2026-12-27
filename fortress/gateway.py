@@ -16,6 +16,7 @@ from .observability import (gauge, upstream_down)
 from .helpers import (BAN_CACHE, SlidingCount, client_addr, client_ip, hostname, safe_strike)
 from .stores import StoreDown
 from . import tenancy
+from . import egress
 from . import login as _login
 from . import breach as _breach
 from . import fingerprint as _fingerprint
@@ -112,8 +113,14 @@ class Upstream:
             if self.uds:
                 r, w = await asyncio.wait_for(asyncio.open_unix_connection(self.uds, limit=1 << 20), 5)
             else:
+                # Resolve + validate HERE, at connect, and dial the validated IP -- so the address we checked is
+                # the one we connect to (no DNS-rebinding TOCTOU). server_hostname keeps TLS/SNI on the real name.
+                try:
+                    addr = await egress.pinned_ip(self.host, self.port)
+                except egress.EgressBlocked as e:
+                    raise UpstreamError("egress blocked: %s" % e) from None
                 r, w = await asyncio.wait_for(asyncio.open_connection(
-                    self.host, self.port, ssl=self.ssl, server_hostname=self.host if self.tls else None,
+                    addr, self.port, ssl=self.ssl, server_hostname=self.host if self.tls else None,
                     limit=1 << 20), 5)
         except asyncio.TimeoutError:
             raise UpstreamError("connect timed out", timeout=True) from None
