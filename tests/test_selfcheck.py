@@ -42,6 +42,7 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["egress_allowlist"] in ("on", "off") and isinstance(c["egress_entries"], int)
     assert c["egress_guard"] == "on"                           # SSRF block is unconditional
     assert c["oidc_jwks"] in ("loaded", "cold", "-")           # JWKS self-heal readiness
+    assert c["shadow_mode"] == "off"                           # enforce by default in the test env
 
 
 def test_selfcheck_requires_admin(monkeypatch):
