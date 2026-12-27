@@ -53,6 +53,19 @@ is in `examples/policy.example.json`.
   admin-only path.
 - Expired identity cookies are rejected.
 
+## Interactions to know (honest)
+
+- **Policy needs an identity source.** Attribute rules (`groups`/`roles`/`emails`/`domains`, and `authenticated`)
+  are satisfied only for a request carrying a valid **OIDC identity cookie**. With no identity source configured
+  (OIDC off), any path that has a rule requiring an attribute is **denied for everyone** — a PoW-only session is
+  anonymous to the policy engine. Use `{}` (allow) rules, or enable OIDC, accordingly.
+- **Policy is enforced on WebSocket upgrades too**, not only HTTP — the WS handler runs the same gate decision
+  (regression-tested in `tests/test_policy_ws.py`).
+- **API-key clients are governed by `API_KEY_PATHS`, not the policy engine.** A valid API key authenticates a
+  machine client by its own path allowlist and bypasses the identity-based policy check. Scope keys with
+  `API_KEY_PATHS` so a key can only reach the paths it should; do **not** rely on a policy rule to constrain an
+  API key, and avoid issuing broadly-scoped keys for a deployment that also uses policy on sensitive paths.
+
 ## Limits (honest)
 
 - Authorization is **attribute-based** (groups/roles/email/domain), not a full policy language yet. Richer
