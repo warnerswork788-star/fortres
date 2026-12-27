@@ -632,6 +632,15 @@ if SIEM:
 # continuation. The chain is per process (uvicorn workers each keep their own), so the path is suffixed with a
 # short instance id; point AUDIT_LOG at a directory's file and expect one file per worker.
 AUDIT_LOG = os.getenv("AUDIT_LOG", "").strip()
+# External transparency anchoring: periodically append the audit chain's signed HEAD (seq + head MAC) to an
+# append-only witness at AUDIT_ANCHOR_FILE -- ideally a WORM / object-lock bucket in a DIFFERENT trust domain.
+# Then even an attacker who gains write access to the audit log and re-MACs it (they have the key) cannot match
+# the heads already published to the immutable witness: `python -m tools.verify_anchor` flags the divergence.
+# OFF unless AUDIT_ANCHOR_FILE is set; needs AUDIT_LOG on. One anchor every AUDIT_ANCHOR_EVERY records.
+AUDIT_ANCHOR_FILE = os.getenv("AUDIT_ANCHOR_FILE", "").strip()
+AUDIT_ANCHOR_EVERY = _int("AUDIT_ANCHOR_EVERY", 100, 1)
+if AUDIT_ANCHOR_FILE and not AUDIT_LOG:
+    sys.exit("AUDIT_ANCHOR_FILE needs AUDIT_LOG (there is no audit chain to anchor without it).")
 
 # Production enforcement: the warnings above let a careless operator ship a bypass anyway. On a real,
 # internet-facing deployment (COOKIE_SECURE on and ALLOWED_HOSTS not purely local) the three dangerous

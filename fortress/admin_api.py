@@ -7,7 +7,7 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_LOG, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
+from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
                      SHADOW_MODE, SIEM, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
@@ -127,6 +127,7 @@ async def admin(scope, receive, send, admin_ip):
             except Exception:   # noqa: BLE001
                 comp["siem_dropped"] = None
             comp["audit_log"] = "on" if AUDIT_LOG else "off"
+            comp["audit_anchor"] = "on" if AUDIT_ANCHOR_FILE else "off"     # external transparency anchoring
             comp["metering"] = "on" if MULTI_TENANT else "off"            # per-tenant usage/quota (multi-tenant)
             # control plane: can tenant changes be persisted? A read-only tenants file (onboarding-by-API turned
             # off on purpose, e.g. a :ro mount) is a valid MODE, not a fault; a MISSING file means the registry
