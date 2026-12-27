@@ -11,7 +11,12 @@ deliberate non-goal, explained at the end.
 - **Connection-pool repair.** The gateway's keep-alive pool drops any connection that went stale or left
   leftover bytes, opening a fresh one — so a flaky backend or a mid-stream failure can't poison later requests.
 - **Threat-feed resilience.** Block lists refresh in the background on a schedule; a download or parse that fails
-  keeps the last-good copy (and a saved cache across restarts) instead of dropping protection.
+  keeps the last-good copy (and a saved cache across restarts) instead of dropping protection. STIX/TAXII feeds
+  are parsed the same resilient way.
+- **OIDC signing-key rotation self-heal.** If an IdP rotates its JWT signing keys, id_token validation would
+  otherwise fail every login until the 1-hour JWKS cache expired. Instead, on a validation failure Fortress
+  refetches the JWKS once and retries — with a 60-second cooldown so a flood of bad tokens can't turn into a
+  flood of JWKS fetches. Logins recover on their own within seconds of a rotation.
 - **Adaptive proof-of-work.** The browser-check difficulty rises automatically under load/attack and relaxes when
   things calm down — the gate tunes its own cost without intervention.
 - **Overload shedding.** Under a flood the gate sheds load (configurable ceilings) rather than falling over, and
@@ -28,9 +33,15 @@ it** — not to restart itself from inside (which risks restart storms turning a
     off on purpose, e.g. a read-only tenants mount — a valid mode) / `missing` (the registry lost its backing
     file → degraded);
   - `metering` (per-tenant usage/quota, on in multi-tenant mode), `upstreams` (configured backends: the default
-    plus distinct per-tenant upstreams), `mfa_totp`, `audit_log`.
-  Only `store` down, no signing key, or a `missing` tenants file flip it to 503, so a transient feed/backend
-  blip doesn't flap liveness.
+    plus distinct per-tenant upstreams), `mfa_totp`, `audit_log`;
+  - the access-platform subsystems and their deeper signals: `mfa_webauthn`; `sso_oidc` + `oidc_discovery`
+    (`loaded`/`cold` — `cold` while enabled points at an unreachable IdP); `policy` + `policy_rules` (`0` while
+    policy is on means a misconfigured rules file); `siem` + `siem_dropped` (a rising count means the SIEM
+    collector is unreachable and events are being shed); `secrets_provider` (`env`/`file`/`vault`);
+    `egress_allowlist` + `egress_entries`; `config_version` (the fleet-convergence fingerprint).
+  Only `store` down, no signing key, or a `missing` tenants file flip it to 503, so a transient feed/backend/IdP
+  blip or a SIEM outage doesn't flap liveness — those surface as component signals for monitoring to act on,
+  not as a dead gate.
 - **`GET <READY>`** (`/readyz`) is store-probed and cached; wire it to your **readiness** probe so a copy with a
   dead store is taken out of rotation and returned when it recovers.
 - **`GET <HEALTH>`** (`/healthz`) is intentionally shallow; wire it to **liveness** so a transient store blip does

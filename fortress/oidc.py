@@ -104,11 +104,27 @@ async def _discovery():
     return meta
 
 
-async def _jwkset():
+# id_token signatures MUST be asymmetric. Pinning the algorithm set makes the classic "alg confusion" attack
+# (an HS256 token forged with the IdP's PUBLIC key as the HMAC secret) and the "alg: none" attack impossible,
+# regardless of what the JWT library would otherwise accept. No symmetric alg is ever considered.
+_ASYM_ALGS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"]
+_JWT = None
+_jwks_refetch_after = 0.0          # earliest a forced JWKS refetch is allowed (bounds refetch under a bad-token flood)
+
+
+def _jwt():
+    global _JWT
+    if _JWT is None:
+        from authlib.jose import JsonWebToken
+        _JWT = JsonWebToken(_ASYM_ALGS)
+    return _JWT
+
+
+async def _jwkset(force=False):
     from authlib.jose import JsonWebKey
     now = time.time()
     hit = _jwks_cache.get(OIDC_ISSUER)
-    if hit and hit[0] > now:
+    if hit and hit[0] > now and not force:
         return hit[1]
     meta = await _discovery()
     async with httpx.AsyncClient(timeout=5) as c:
@@ -116,6 +132,29 @@ async def _jwkset():
     keyset = JsonWebKey.import_key_set(raw)
     _jwks_cache[OIDC_ISSUER] = (now + 3600, keyset)
     return keyset
+
+
+async def _decode_id_token(id_token):
+    """Validate the id_token signature (asymmetric algs only) + iss/aud/exp. Self-heals IdP signing-key rotation:
+    if validation fails and the JWKS cache hasn't been force-refetched very recently, drop it, refetch once and
+    retry -- so a key rotation doesn't fail every login until the 1-hour cache expires. The cooldown stops a flood
+    of bad tokens from turning into a flood of JWKS fetches."""
+    global _jwks_refetch_after
+    jwt = _jwt()
+    opts = {"iss": {"essential": True, "value": OIDC_ISSUER},
+            "aud": {"essential": True, "value": OIDC_CLIENT_ID}}
+    try:
+        claims = jwt.decode(id_token, await _jwkset(), claims_options=opts)
+        claims.validate(leeway=60)
+        return claims
+    except Exception:
+        now = time.time()
+        if now < _jwks_refetch_after:
+            raise                                   # within cooldown: don't refetch, don't amplify
+        _jwks_refetch_after = now + 60
+        claims = jwt.decode(id_token, await _jwkset(force=True), claims_options=opts)
+        claims.validate(leeway=60)
+        return claims
 
 
 async def authorize_url(return_to):
@@ -147,7 +186,6 @@ def _authorized(claims):
 
 async def callback(code, state):
     """Finish the login. Returns (ok, return_to_or_None, reason, claims_or_None)."""
-    from authlib.jose import jwt as jose_jwt
     st = _rd_state(state)
     if not st:
         return False, None, "bad or expired state", None
@@ -170,11 +208,7 @@ async def callback(code, state):
         id_token = tok.get("id_token")
         if not id_token:
             return False, None, "no id_token", None
-        claims = jose_jwt.decode(id_token, await _jwkset(), claims_options={
-            "iss": {"essential": True, "value": OIDC_ISSUER},
-            "aud": {"essential": True, "value": OIDC_CLIENT_ID},
-        })
-        claims.validate(leeway=60)                      # exp / iat / nbf
+        claims = await _decode_id_token(id_token)       # asymmetric-only; self-heals JWKS rotation
     except Exception as e:
         log.warning("oidc callback failed (%s)", type(e).__name__)
         return False, None, "token exchange/validation failed", None

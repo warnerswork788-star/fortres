@@ -56,13 +56,23 @@ def _resolve(host):
         return []
 
 
+def _candidates(ip):
+    """The address plus any IPv4 it embeds -- so an IPv4-mapped (::ffff:169.254.169.254) or 6to4 address can't
+    smuggle a blocked v4 destination past the v6 checks."""
+    out = [ip]
+    v4 = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
+    if v4 is not None:
+        out.append(v4)
+    return out
+
+
 def _blocked_ip(ip):
-    return any(ip in n for n in _BLOCK_NETS)
+    return any(c in n for c in _candidates(ip) for n in _BLOCK_NETS)
 
 
 def check(url):
     """Return (ok, reason) for an outbound destination URL. ok=False means Fortress must not connect there."""
-    host = (urlsplit(url).hostname or "").lower()
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")      # trailing dot ("metadata.google.internal.") too
     if not host:
         return False, "no host"
     if host in _METADATA_HOSTS:

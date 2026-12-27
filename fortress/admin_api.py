@@ -97,6 +97,27 @@ async def admin(scope, receive, send, admin_ip):
             comp["siem"] = "on" if SIEM else "off"                         # SIEM export (syslog CEF/RFC5424/JSON)
             comp["secrets_provider"] = _secrets_source.provider()          # env | file | vault
             comp["egress_allowlist"] = "on" if EGRESS_ALLOW else "off"      # upstream egress allowlist (SSRF guard)
+            comp["egress_entries"] = len(EGRESS_ALLOW)
+            # Deeper, actionable signals for the newer subsystems. Diagnostics ONLY -- none of these flip liveness
+            # (a misconfigured OIDC or an unreachable SIEM must not take the whole gate down); they let monitoring
+            # and the self-repair tooling see trouble early. All guarded: a diagnostic must never raise.
+            try:
+                from . import oidc as _oidc_d
+                # "cold" = enabled but discovery not fetched yet; stays cold if the IdP is unreachable at login.
+                comp["oidc_discovery"] = ("loaded" if _oidc_d.OIDC_ISSUER in _oidc_d._meta_cache else "cold") \
+                    if OIDC else "-"
+            except Exception:   # noqa: BLE001
+                comp["oidc_discovery"] = None
+            try:
+                from . import policy as _pol_d
+                comp["policy_rules"] = len(_pol_d.RULES) if POLICY else 0    # 0 while policy on => misconfig
+            except Exception:   # noqa: BLE001
+                comp["policy_rules"] = None
+            try:
+                from . import siem as _siem_d
+                comp["siem_dropped"] = _siem_d.dropped() if SIEM else 0      # rising => collector unreachable
+            except Exception:   # noqa: BLE001
+                comp["siem_dropped"] = None
             comp["audit_log"] = "on" if AUDIT_LOG else "off"
             comp["metering"] = "on" if MULTI_TENANT else "off"            # per-tenant usage/quota (multi-tenant)
             # control plane: can tenant changes be persisted? A read-only tenants file (onboarding-by-API turned

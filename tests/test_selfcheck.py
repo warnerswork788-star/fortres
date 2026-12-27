@@ -33,6 +33,13 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["metering"] == "off"            # single-tenant test env
     assert "upstreams" in c
     assert "control_plane" not in c          # only present in multi-tenant mode
+    # deeper access-platform signals are reported (diagnostics, never flipping liveness):
+    assert c["mfa_webauthn"] in ("on", "off")
+    assert c["sso_oidc"] in ("on", "off") and c["oidc_discovery"] in ("loaded", "cold", "-")
+    assert c["policy"] in ("on", "off") and isinstance(c["policy_rules"], int)
+    assert c["siem"] in ("on", "off") and isinstance(c["siem_dropped"], int)
+    assert c["secrets_provider"] in ("env", "file", "vault")
+    assert c["egress_allowlist"] in ("on", "off") and isinstance(c["egress_entries"], int)
 
 
 def test_selfcheck_requires_admin(monkeypatch):
