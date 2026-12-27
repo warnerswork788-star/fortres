@@ -83,6 +83,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["gateway_mode"] = GATEWAY
             comp["multi_tenant"] = MULTI_TENANT
             comp["tenants"] = len(tenancy.registry.tenants)
+            comp["config_version"] = tenancy.registry.config_version() if MULTI_TENANT else "-"
             try:
                 from .feeds import Feeds
                 comp["blocklist_networks"] = sum(len(v) for v in getattr(Feeds, "lists", {}).values())
@@ -117,7 +118,9 @@ async def admin(scope, receive, send, admin_ip):
             return await reply(200 if healthy else 503, {"ok": healthy, "components": comp})
         if action == "tenants" and method == "GET":
             # Control-plane readout: every tenant, WITHOUT secrets. The dashboard is a separate client of this.
+            # config_version is the fleet-convergence fingerprint: poll every instance and confirm they match.
             return await reply(200, {"multi_tenant": MULTI_TENANT,
+                                     "config_version": tenancy.registry.config_version() if MULTI_TENANT else "-",
                                      "tenants": [t.to_dict() for t in tenancy.registry.tenants]})
         if action == "usage" and method == "GET":
             # Billing export: per-tenant request counts for the current day or month. A billing pipeline polls
@@ -172,9 +175,20 @@ async def admin(scope, receive, send, admin_ip):
                 done = "%s %s%s" % ("blocked" if kind == "block" else "allowlisted", net,
                                     " for %d s" % ttl if ttl else "")
             ACL.loaded = 0                     # this instance applies the change at once; others within seconds
-        elif action in ("tenant", "tenant-remove"):
+        elif action in ("tenant", "tenant-remove", "reload"):
             if not MULTI_TENANT:
                 return await reply(400, {"detail": "Multi-tenancy is not enabled (set MULTI_TENANT=1)."})
+            if action == "reload":
+                # Fleet config push: re-read TENANTS_FILE (updated out-of-band by GitOps / a ConfigMap / a shared
+                # volume) and swap the live table in, no restart. Returns the new config_version for convergence.
+                try:
+                    ver = tenancy.reload()
+                except (ValueError, OSError) as e:
+                    return await reply(400, {"detail": "reload refused (config unchanged): %s" % e})
+                security_event("admin", logging.WARNING, "admin from %s: reloaded tenants", admin_ip,
+                               admin=admin_ip, action="reload", config_version=ver)
+                return await reply(200, {"ok": True, "done": "reloaded tenants",
+                                         "config_version": ver, "tenants": len(tenancy.registry.tenants)})
             if action == "tenant":
                 try:                           # the POST body IS the tenant entry (id, hostnames, secret, ...)
                     t = tenancy.registry.upsert(data)
