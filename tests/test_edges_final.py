@@ -178,13 +178,19 @@ def test_https_app_reached_over_tls(monkeypatch):
     async def fake_open(host, port, ssl=None, server_hostname=None, limit=None):
         seen.append((host, port, ssl, server_hostname))
         raise OSError("not really")
+
+    async def fake_pin(host, port=0):
+        return "10.0.0.5"                       # connect-time pinning resolves the host to a validated IP
     monkeypatch.setattr(G.asyncio, "open_connection", fake_open)
+    monkeypatch.setattr(G.egress, "pinned_ip", fake_pin)
     up = G.Upstream("https://app.internal")
     for _ in range(2):
         with pytest.raises(G.UpstreamError):
             asyncio.run(up._open())
     import ssl
     assert all(isinstance(s[2], ssl.SSLContext) for s in seen) and seen[0][2] is seen[1][2]
+    # connect goes to the pinned IP, but TLS SNI / cert verification still use the real hostname
+    assert seen[0][0] == "10.0.0.5" and seen[0][3] == "app.internal"
     assert seen[0][3] == "app.internal" and seen[0][1] == 443
     seen.clear()
     with pytest.raises(G.UpstreamError):
