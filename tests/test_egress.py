@@ -34,6 +34,10 @@ def test_metadata_encoding_bypasses_are_refused():
     assert E.check("http://METADATA.GOOGLE.INTERNAL/")[0] is False     # case
     # an IPv4-mapped PUBLIC address is still fine (only link-local/metadata are always blocked)
     assert E.check("http://[::ffff:8.8.8.8]/")[0] is True
+    # NAT64 (64:ff9b::/96) embeds the real IPv4 in its last 32 bits -> metadata via NAT64 is refused, public ok
+    assert E.check("http://[64:ff9b::169.254.169.254]/")[0] is False
+    assert E.check("http://[64:ff9b::a9fe:a9fe]/")[0] is False
+    assert E.check("http://[64:ff9b::8.8.8.8]/")[0] is True
 
 
 def test_ordinary_backends_allowed_by_default(monkeypatch):

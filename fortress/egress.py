@@ -56,13 +56,18 @@ def _resolve(host):
         return []
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")      # well-known NAT64 prefix: last 32 bits are the real IPv4
+
+
 def _candidates(ip):
-    """The address plus any IPv4 it embeds -- so an IPv4-mapped (::ffff:169.254.169.254) or 6to4 address can't
-    smuggle a blocked v4 destination past the v6 checks."""
+    """The address plus any IPv4 it embeds -- so an IPv4-mapped (::ffff:169.254.169.254), 6to4, or NAT64
+    (64:ff9b::169.254.169.254) address can't smuggle a blocked v4 destination past the v6 checks."""
     out = [ip]
     v4 = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
     if v4 is not None:
         out.append(v4)
+    elif ip.version == 6 and ip in _NAT64:
+        out.append(ipaddress.ip_address(int(ip) & 0xFFFFFFFF))
     return out
 
 
