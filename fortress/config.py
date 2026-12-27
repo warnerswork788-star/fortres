@@ -106,6 +106,14 @@ MULTI_TENANT = _flag("MULTI_TENANT", False)
 TENANTS_FILE = os.getenv("TENANTS_FILE", "").strip()
 if MULTI_TENANT and not TENANTS_FILE:
     sys.exit("MULTI_TENANT=1 requires TENANTS_FILE (a JSON list of tenants).")
+# Signed, epoch-fenced config bundles. When CONFIG_SIGNING_KEY is set, TENANTS_FILE must be a signed bundle
+# {"epoch": N, "tenants": [...], "sig": "..."}: Fortress verifies the HMAC and refuses any bundle whose epoch is
+# older than the last one applied (monotonic fence) -- so a stale or compromised control-plane node can't roll
+# policy back to a pre-revocation state. OFF by default (a plain tenants array still works). Secret, so sourced
+# like the others.
+CONFIG_SIGNING_KEY = secrets_source.resolve("CONFIG_SIGNING_KEY")
+if CONFIG_SIGNING_KEY and len(CONFIG_SIGNING_KEY) < 32:
+    sys.exit("CONFIG_SIGNING_KEY must be at least 32 characters.")
 
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
