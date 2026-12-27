@@ -193,6 +193,20 @@ class Registry:
             json.dump(data, f, indent=2)
         os.replace(tmp, path)
 
+    def config_version(self):
+        """A short, stable fingerprint of the WHOLE tenant table (ids, hostnames, upstreams, policy and a digest
+        of the secrets). Two instances that agree on this string are serving identical tenant config -- the signal
+        a fleet uses to confirm every gateway converged after a config push. Only the digest is ever exposed."""
+        import hashlib
+        canon = json.dumps([t.to_dict(include_secrets=True) for t in sorted(self._by_id.values(), key=lambda x: x.id)],
+                           sort_keys=True)
+        return hashlib.sha256(canon.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+    def replace_with(self, other):
+        """Swap the whole table for another registry's (used by reload()). Single rebind: a concurrent resolve()
+        on the event loop sees either the old or the new table, never a half-applied one."""
+        self._by_id, self._by_host = other._by_id, other._by_host
+
 
 def _load():
     if not MULTI_TENANT:
@@ -208,6 +222,25 @@ def _load():
 
 
 registry = _load()
+
+
+def reload():
+    """Re-read TENANTS_FILE and atomically swap the live table in. Lets an external fleet config push (GitOps,
+    a Kubernetes ConfigMap, a shared volume) take effect WITHOUT a restart. Hostnames that left the file stop
+    resolving and leave the Host allowlist; new ones join it. Returns the new config_version. Raises (changing
+    nothing) if the file is missing or invalid, so a bad push can't blank the table."""
+    if not MULTI_TENANT:
+        return registry.config_version()
+    fresh = _load()                                   # reads + validates the file; raises on a bad file
+    old_hosts = set(registry._by_host)
+    registry.replace_with(fresh)
+    new_hosts = set(registry._by_host)
+    for h in old_hosts - new_hosts:
+        ALLOWED_HOSTS.discard(h)
+    ALLOWED_HOSTS.update(new_hosts)
+    log.info("multi-tenant: reloaded %d tenant(s); config_version=%s", len(registry.tenants),
+             registry.config_version())
+    return registry.config_version()
 
 # The tenant bound to the current request (None = single-tenant / unbound). ContextVar so it is correct under
 # asyncio concurrency: each request/task sees only its own value, never another in-flight request's.
