@@ -3,6 +3,7 @@ serves discovery/JWKS/token; oidc.callback() runs in-process against it. Covers 
 that matter for SSO: state tampering, code/state replay, nonce mismatch, wrong audience, expired token, and the
 allowlist. authlib does the token crypto."""
 import asyncio
+import json
 import os
 import secrets
 import socket
@@ -169,3 +170,35 @@ def test_gateway_redirects_unauthenticated_visitor_to_idp(idp):
             g.wait(5)
         except Exception:
             g.kill()
+
+
+# ---- hardening: algorithm pinning + JWKS rotation self-heal ------------------------------------------------
+def test_jwt_algorithms_are_pinned_to_asymmetric(idp):
+    import base64
+    keyset = _run(O._jwkset())           # the mock IdP's RS256 key set
+
+    def b64(o):
+        raw = json.dumps(o).encode() if isinstance(o, dict) else o
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    # alg confusion (HS256) and alg:none tokens must be rejected before any signature is even trusted
+    for alg in ("HS256", "none"):
+        tok = b64({"alg": alg, "kid": "test-key-1"}) + "." + b64({"sub": "x", "iss": idp}) + "." + b64(b"sig")
+        rejected = False
+        try:
+            O._jwt().decode(tok, keyset)
+        except Exception:
+            rejected = True
+        assert rejected, "alg %s was not rejected by the pinned JWT" % alg
+    assert "HS256" not in O._ASYM_ALGS and "none" not in O._ASYM_ALGS
+
+
+def test_jwks_rotation_self_heals(idp):
+    from authlib.jose import JsonWebKey
+    # prime the JWKS cache with an EMPTY key set, as if we held keys the IdP has since rotated away from
+    O._jwks_cache[idp] = (time.time() + 3600, JsonWebKey.import_key_set({"keys": []}))
+    O._jwks_refetch_after = 0.0
+    n = secrets.token_urlsafe(16)
+    ok, rt, reason, _id = _run(O.callback(_code(n), O._mk_state("/x", n)))
+    # first decode fails against the stale/empty set; the self-heal refetches the real JWKS and the login succeeds
+    assert ok is True, reason

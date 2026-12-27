@@ -25,6 +25,17 @@ def test_metadata_and_link_local_always_refused():
     assert E.check("http://169.254.169.254:80/")[0] is False
 
 
+def test_metadata_encoding_bypasses_are_refused():
+    # alternate encodings of 169.254.169.254 must not slip past the block
+    assert E.check("http://[::ffff:169.254.169.254]/")[0] is False     # IPv4-mapped IPv6
+    assert E.check("http://[::ffff:a9fe:a9fe]/")[0] is False           # same, hextet form
+    assert E.check("http://2852039166/")[0] is False                  # decimal integer
+    assert E.check("http://metadata.google.internal./")[0] is False   # trailing dot
+    assert E.check("http://METADATA.GOOGLE.INTERNAL/")[0] is False     # case
+    # an IPv4-mapped PUBLIC address is still fine (only link-local/metadata are always blocked)
+    assert E.check("http://[::ffff:8.8.8.8]/")[0] is True
+
+
 def test_ordinary_backends_allowed_by_default(monkeypatch):
     monkeypatch.setattr(E, "_ALLOW_HOSTS", set())
     monkeypatch.setattr(E, "_ALLOW_NETS", [])
