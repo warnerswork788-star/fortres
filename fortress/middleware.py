@@ -42,6 +42,7 @@ from . import totp as _totp
 from . import webauthn as _webauthn
 from . import oidc as _oidc
 from . import policy as _policy
+from . import tracing as _tracing
 from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
@@ -688,6 +689,7 @@ class Fortress:
                 ctx["open"] = ctx["upstream"] and _is_open(p, raw_path)
                 ctx["raw"] = raw_path
             ip = "unknown"
+            _otel_t0 = time.time_ns()           # start of the OTel gate-decision span
             try:      # identity + header parsing inside the guard too: a parsing bug must never skip the gate
                 ctx["addr"] = client_addr(scope)
                 ip = client_ip(scope)
@@ -702,6 +704,7 @@ class Fortress:
                 log.exception("gate error")
                 verdict = (400, "Bad request.")
             record_verdict(verdict[0] if verdict else None)
+            _tracing.record(scope, scope["method"], scope["path"], verdict, ctx, _otel_t0)   # OTel (no-op if off)
             if verdict and verdict[0] == "challenge":
                 return await gate_page(scope, send_w)
             if verdict and verdict[0] in ("totp", "webauthn"):

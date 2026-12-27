@@ -43,6 +43,7 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["egress_guard"] == "on"                           # SSRF block is unconditional
     assert c["oidc_jwks"] in ("loaded", "cold", "-")           # JWKS self-heal readiness
     assert c["shadow_mode"] == "off"                           # enforce by default in the test env
+    assert c["tracing"] in ("on", "off")                       # OpenTelemetry gate-decision spans
 
 
 def test_selfcheck_requires_admin(monkeypatch):
