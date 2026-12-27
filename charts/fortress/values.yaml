@@ -55,6 +55,10 @@ ingress:
     gatewayNamespace: istio-ingress          # where the gateway pods run (the AuthorizationPolicy goes there)
     gatewaySelector: {istio: ingress}        # their labels
     provider: fortress         # the envoyExtAuthzHttp extension provider's name in istiod's meshConfig
+    workloads: []              # optional east-west (service-to-service) authz. Each entry is
+                               #   {name: orders, namespace: apps, selector: {app: orders}}
+                               # and emits an AuthorizationPolicy (action CUSTOM -> the fortress provider) on that
+                               # workload's sidecars, so mesh-INTERNAL calls to it are authorized by Fortress too.
   className: ""                # default: the controller's usual class (nginx / traefik)
   host: ""                     # required when enabled: your domain
   tls: []                      # e.g. [{secretName: example-com-tls, hosts: [example.com]}]
