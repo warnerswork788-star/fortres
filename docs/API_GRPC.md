@@ -42,5 +42,5 @@ a raw socket listener into the ASGI app would be a shallow, worse version of a r
 
 **The right pattern for those:** keep Fortress as the **L7 auth/verification layer** and pair it with a
 layer-4/HTTP-2 proxy (Envoy, HAProxy, NGINX stream, or a cloud L4 load balancer) for native-gRPC/raw-TCP
-services — exactly the "integrate, don't reinvent" approach in `docs/PLATFORM_ROADMAP` (Tier 2). For the very
+services — exactly the "integrate, don't reinvent" approach in `docs/ROADMAP.md`. For the very
 common gRPC-*Web* case (browsers, and many service clients), Fortress fronts it directly today.

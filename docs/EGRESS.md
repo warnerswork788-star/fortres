@@ -34,6 +34,6 @@ export EGRESS_ALLOW='app.internal,backend.svc.cluster.local,10.0.0.0/8'
 - This hardens **Fortress's own upstream connections** (an ingress gateway's SSRF surface). It is **not**
   full outbound **DLP / egress filtering for the protected application** — Fortress sits at ingress and does not
   see the app's own outbound traffic. For that, run the app behind a forward proxy / egress firewall; that is a
-  separate control (and a separate product), noted on the platform roadmap.
+  separate control (and a separate product), noted in `docs/ROADMAP.md`.
 - Configuration-time DNS resolution is best-effort and does not defend against DNS-rebinding at connect time;
   host-level network egress rules remain the authoritative control. The guard is defense-in-depth on top of them.
