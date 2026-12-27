@@ -43,6 +43,9 @@ jobs:
       # Optional OIDC/SSO dep (authlib): installed so tests/test_oidc.py runs in the required unit check (it
       # importorskips when absent). Like WebAuthn, it stays OUT of the core requirements/lock.
       - run: pip install -r requirements-oidc.txt
+      # Optional OpenTelemetry deps: installed so tests/test_otel.py runs in the required unit check (it
+      # importorskips when absent). Like the others, kept OUT of the core requirements/lock.
+      - run: pip install -r requirements-otel.txt
       - run: TEST_STORE=${{ matrix.store }} python -m pytest -q
       - name: Deep fuzzing
         if: matrix.python == '3.13' && matrix.store == 'sqlite'

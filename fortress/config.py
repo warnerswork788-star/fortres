@@ -158,6 +158,19 @@ if SHADOW_MODE and EDGE:
                 "limits) are LOGGED as would-block but NOT enforced -- the gate is effectively open for those. "
                 "Use only for a canary rollout; turn it off to actually protect the app.")
 BIND_IP = _flag("BIND_IP", False)
+# OpenTelemetry tracing. When OTEL_TRACES=1, Fortress emits a `fortress.gate` span per request carrying the
+# policy DECISION (verdict, status, tenant, shadow, authenticated) and joining the caller's distributed trace
+# (W3C traceparent) when present -- so engineers see in Datadog/Tempo/Honeycomb exactly why a request was blocked
+# or slow at the gate. Export uses the standard OTEL_EXPORTER_OTLP_ENDPOINT. OFF by default; optional dependency.
+OTEL = _flag("OTEL_TRACES", False)
+OTEL_ENDPOINT = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+OTEL_SERVICE = os.getenv("OTEL_SERVICE_NAME", "fortress").strip() or "fortress"
+if OTEL:
+    try:
+        import opentelemetry.sdk.trace as _otel_check          # noqa: F401 - presence check only
+    except Exception:
+        sys.exit("OTEL_TRACES=1 needs the optional OpenTelemetry packages. "
+                 "Run: pip install -r requirements-otel.txt  (or unset OTEL_TRACES).")
 TRUST_UNIX = _flag("TRUST_UNIX_SOCKET", False)
 GLOBAL_RATE_MAX = _int("GLOBAL_RATE_MAX", 500, 1)     # unauthenticated requests/sec, all IPs combined
 GLOBAL_MINT_SOFT = _int("GLOBAL_MINT_SOFT", 300, 1)   # sessions minted/min before PoW gets harder
