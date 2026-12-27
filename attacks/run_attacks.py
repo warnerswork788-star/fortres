@@ -3835,7 +3835,9 @@ def _():
             client().get("/.git/config")
         time.sleep(2)
         n = len(alerts(t0, want=lambda a: a.get("event") == "ban" and "/.git/config" in a.get("path", "")))
-        expect(1 <= n <= 5, "%d ban alerts sent for 30 bans with ALERT_MAX=5" % n)
+        # The cap is per-minute, so a burst that straddles a minute boundary may legitimately span two windows
+        # (up to 2*ALERT_MAX). The point is that 30 bans are CAPPED to far fewer alerts, not the exact count.
+        expect(1 <= n <= 10, "%d ban alerts sent for 30 bans with ALERT_MAX=5 (cap is per-minute)" % n)
     finally:
         S.stop()
         S = keep
