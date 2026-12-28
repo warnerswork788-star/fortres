@@ -11,7 +11,7 @@ import time
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from starlette.datastructures import MutableHeaders
 from urllib.parse import unquote, urlsplit
-from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
+from .config import (ADMIN_PATH, SCIM_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
     COOKIE_NAME, CTRL, FAIL_OPEN, FORCED_RATE_MAX, FORWARD_AUTH, GATEWAY, GATEWAY_MAX_BODY, GATEWAY_METHODS, SHADOW_MODE,
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
@@ -34,7 +34,7 @@ def _shadow(verdict, path, method):
                    method=method, path=path, would=str(code))
     return None                                         # allow through (the request reaches the app, logged)
 from .stores import (StoreDown, store)
-from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN)
+from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN, SCIM_TOKEN)
 from .feeds import Feeds
 from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, client_addr, client_ip, cookie_value,
     forced_request, hostname, mfa_ok, parse_headers, security_headers, strike, suspicious)
@@ -43,6 +43,7 @@ from . import webauthn as _webauthn
 from . import oidc as _oidc
 from . import policy as _policy
 from . import cae as _cae
+from . import scim as _scim
 from . import tracing as _tracing
 from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
@@ -678,6 +679,18 @@ class Fortress:
                     log.error("admin request with the right token from %s refused: not in ADMIN_NETWORKS", who_ip)
                     return await reject(403, "Forbidden.")
                 return await admin(scope, receive, send_w, who_ip)
+        if SCIM_TOKEN and scope["path"].startswith(SCIM_PATH):
+            auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
+            if hmac.compare_digest(auth, ("Bearer " + SCIM_TOKEN).encode()):
+                try:
+                    who_ip = client_ip(scope)
+                except Exception:   # noqa: BLE001
+                    who_ip = "unknown"
+                if not _in_nets(who_ip, ADMIN_NETWORKS):
+                    log.error("SCIM request with the right token from %s refused: not in ADMIN_NETWORKS", who_ip)
+                    return await reject(403, "Forbidden.")
+                return await _scim.handle(scope, receive, send_w, who_ip)
+            # wrong/missing token: fall through to the normal gate (strikes/bans)
         if FORWARD_AUTH:
             if scope["path"] == SEC + "/auth" or (FORWARD_AUTH == "envoy" and (scope.get("raw_path") or b"")
                                                    .startswith(ENVOY_PREFIX.encode() + b"/")):
