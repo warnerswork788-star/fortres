@@ -1,0 +1,30 @@
+# OpenSSF Scorecard: supply-chain / repo security posture, published to the Security tab (code scanning) and the
+# public Scorecard API. Read-only analysis; it never gates merges. Actions are pinned to full commit SHAs to
+# satisfy the repo's supply-chain policy (tests/test_supply_chain.py::test_actions_pinned_by_sha).
+name: scorecard
+on:
+  branch_protection_rule:
+  schedule:
+    - cron: '41 6 * * 1'        # weekly, Monday — jittered minute
+  push:
+    branches: [main]
+permissions: read-all
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write     # upload results to the code-scanning dashboard
+      id-token: write             # publish to the public Scorecard API (OIDC)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1          # v4
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@62b2cac7ed8198b15735ed49ab1e5cf35480ba46     # v2.4.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+      - uses: github/codeql-action/upload-sarif@339bb1ca08f93a092d91fdfb25de14f6508398fa  # v3
+        with:
+          sarif_file: results.sarif
