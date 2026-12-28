@@ -108,15 +108,16 @@ def _path_matches(rule_path, path):
         rule_path if rule_path.endswith("/") else rule_path + "/")
 
 
-def decide(path, method, identity):
-    """Return (allow: bool, reason: str) for this request under the loaded policy."""
+def decide_with(rules, default, path, method, identity):
+    """Pure policy evaluation against an ARBITRARY ruleset -- the engine `decide()` uses, exposed so an offline
+    tool (tools/policy_check.py) can test/diff a candidate bundle without loading it as the live policy."""
     best = None
-    for r in RULES:
+    for r in rules:
         if _path_matches(r["path"], path) and ("*" in r.get("methods", ["*"]) or method in r.get("methods", ["*"])):
             if best is None or len(r["path"]) > len(best["path"]):
                 best = r
     if best is None:
-        return (POLICY_DEFAULT != "deny", "default")
+        return (default != "deny", "default")
     if _satisfies(identity, best.get("require", {})):
         return (True, "rule:" + best["path"])
     # The matched rule would DENY. If it is a shadow (audit-only) rule, allow anyway but flag it so the caller
@@ -125,3 +126,8 @@ def decide(path, method, identity):
     if best.get("shadow"):
         return (True, "shadow:rule:" + best["path"])
     return (False, "rule:" + best["path"])
+
+
+def decide(path, method, identity):
+    """Return (allow: bool, reason: str) for this request under the loaded policy."""
+    return decide_with(RULES, POLICY_DEFAULT, path, method, identity)

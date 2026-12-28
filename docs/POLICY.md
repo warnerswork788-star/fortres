@@ -83,3 +83,27 @@ is in `examples/policy.example.json`.
   conditions (time-of-day, request attributes, ABAC, external PDP/OPA) are a later step.
 - Identity today comes only from OIDC/SSO. API-key or mTLS-derived identity for policy is future work.
 - `selfcheck` reports `policy: on|off` so the self-repair system is aware of the subsystem.
+
+## Testing & diffing a policy before rollout (`tools/policy_check.py`)
+
+Signed, epoch-fenced bundles stop a *tampered* policy; this stops a *wrong* one. Evaluate a candidate policy
+file offline — against request fixtures or anonymised access logs — before you ship it.
+
+```
+# assert fixtures behave as expected (CI-friendly; non-zero exit on any mismatch)
+python -m tools.policy_check test policy.json fixtures.json
+
+# show exactly which routes/identities flip allow<->deny between the current and candidate policy
+python -m tools.policy_check diff old-policy.json new-policy.json requests.json
+# (exits non-zero if anything flips; re-run with --accept-flips once a reviewer has signed off)
+```
+
+A **fixture/request** is `{"path", "method"?, "identity"?, "expect"?}` where `identity` is `null` (anonymous) or
+`{"sub","email","groups","roles"}` — the shape `policy.identity_of` returns — and `expect` is `"allow"`/`"deny"`.
+`diff` prints `LOSES access` / `GAINS access` per flipped decision, so a reviewer sees the blast radius of a
+change at a glance. The shipped `examples/policy.example.json` + `examples/policy.fixtures.json` are checked in CI
+(the `static` job), so the documented behaviour can't silently drift.
+
+**Honest scope.** This replays the *authorization* decision (`policy.decide`) exactly as the gateway computes it;
+it does not model rate limits, MFA step-up, CAE revocation or the bot-defense gates — those are separate layers.
+Feed it real (anonymised) access logs converted to the request shape for the most realistic blast-radius preview.
