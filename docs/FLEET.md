@@ -41,6 +41,27 @@ and watch `config_version` converge.
 > to that instance's `TENANTS_FILE`. For a fleet, prefer the file-as-source-of-truth + `reload` flow so every
 > instance derives from the same artifact.
 
+## Signed, epoch-fenced bundles (tamper + rollback protection)
+
+Set **`CONFIG_SIGNING_KEY`** (a 32+ char secret, sourced like the others) and the tenants file must be a **signed
+bundle** instead of a plain array:
+
+```json
+{"epoch": 7, "tenants": [ … ], "sig": "…"}
+```
+
+On load and on every `reload`, Fortress verifies the HMAC signature and refuses any bundle whose **epoch is older
+than the last one it applied** — so a stale or compromised control-plane node can't replay an old bundle to roll
+policy back to a pre-revocation state. Produce bundles with **`CONFIG_SIGNING_KEY=… python -m tools.sign_config
+tenants.json --epoch N`**, bumping `--epoch` on every change. The admin control-plane (`tenant`/`reload`) keeps
+working under signing: `save` re-signs at the next epoch. `selfcheck` reports `config_signing` and the applied
+`config_epoch`. Without the key, a plain tenants array still works (unchanged default).
+
+**Honest limit:** this is HMAC signing + a **per-instance** monotonic epoch fence (persisted next to the tenants
+file). It stops signature tampering and stale-bundle rollback. A fleet-wide consensus store (Raft) for a single
+global epoch is a larger, separate system (`docs/ROADMAP.md`) — not built; per-instance fencing already defeats
+the core replay.
+
 ## Honest scope
 
 This is the **gateway side** of fleet management: a convergence signal and a no-restart reload that plug into

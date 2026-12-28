@@ -21,6 +21,13 @@ deliberate non-goal, explained at the end.
   things calm down — the gate tunes its own cost without intervention.
 - **Overload shedding.** Under a flood the gate sheds load (configurable ceilings) rather than falling over, and
   recovers when pressure drops.
+- **External transparency anchoring.** The audit log is a local hash chain; `audit.py` can also publish the
+  signed chain **head** every `AUDIT_ANCHOR_EVERY` records to an append-only witness at `AUDIT_ANCHOR_FILE`
+  (put it on WORM / object-lock storage in a different trust domain). `python -m tools.verify_anchor <log>
+  <anchors>` then detects a log that was **rewritten or truncated after being witnessed** — even by an attacker
+  who holds the signing key and forges an internally-consistent chain, because the already-witnessed heads are
+  immutable. `selfcheck` reports `audit_anchor`. (Rekor/transparency-log and webhook witnesses are a documented
+  follow-up; the append-only file sink is the buildable core.)
 
 ## 2. Self-diagnosis + orchestrator-driven restart (the safe "self-repair")
 The industry-safe way for a service to "repair itself" is to **report its health and let the orchestrator recycle

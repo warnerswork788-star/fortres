@@ -106,6 +106,14 @@ MULTI_TENANT = _flag("MULTI_TENANT", False)
 TENANTS_FILE = os.getenv("TENANTS_FILE", "").strip()
 if MULTI_TENANT and not TENANTS_FILE:
     sys.exit("MULTI_TENANT=1 requires TENANTS_FILE (a JSON list of tenants).")
+# Signed, epoch-fenced config bundles. When CONFIG_SIGNING_KEY is set, TENANTS_FILE must be a signed bundle
+# {"epoch": N, "tenants": [...], "sig": "..."}: Fortress verifies the HMAC and refuses any bundle whose epoch is
+# older than the last one applied (monotonic fence) -- so a stale or compromised control-plane node can't roll
+# policy back to a pre-revocation state. OFF by default (a plain tenants array still works). Secret, so sourced
+# like the others.
+CONFIG_SIGNING_KEY = secrets_source.resolve("CONFIG_SIGNING_KEY")
+if CONFIG_SIGNING_KEY and len(CONFIG_SIGNING_KEY) < 32:
+    sys.exit("CONFIG_SIGNING_KEY must be at least 32 characters.")
 
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
@@ -632,6 +640,15 @@ if SIEM:
 # continuation. The chain is per process (uvicorn workers each keep their own), so the path is suffixed with a
 # short instance id; point AUDIT_LOG at a directory's file and expect one file per worker.
 AUDIT_LOG = os.getenv("AUDIT_LOG", "").strip()
+# External transparency anchoring: periodically append the audit chain's signed HEAD (seq + head MAC) to an
+# append-only witness at AUDIT_ANCHOR_FILE -- ideally a WORM / object-lock bucket in a DIFFERENT trust domain.
+# Then even an attacker who gains write access to the audit log and re-MACs it (they have the key) cannot match
+# the heads already published to the immutable witness: `python -m tools.verify_anchor` flags the divergence.
+# OFF unless AUDIT_ANCHOR_FILE is set; needs AUDIT_LOG on. One anchor every AUDIT_ANCHOR_EVERY records.
+AUDIT_ANCHOR_FILE = os.getenv("AUDIT_ANCHOR_FILE", "").strip()
+AUDIT_ANCHOR_EVERY = _int("AUDIT_ANCHOR_EVERY", 100, 1)
+if AUDIT_ANCHOR_FILE and not AUDIT_LOG:
+    sys.exit("AUDIT_ANCHOR_FILE needs AUDIT_LOG (there is no audit chain to anchor without it).")
 
 # Production enforcement: the warnings above let a careless operator ship a bypass anyway. On a real,
 # internet-facing deployment (COOKIE_SECURE on and ALLOWED_HOSTS not purely local) the three dangerous
