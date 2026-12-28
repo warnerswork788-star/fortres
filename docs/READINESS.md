@@ -124,3 +124,21 @@ Ordered so the cheapest disqualifiers come first. **Gate 0 must pass before spen
   independent audit, a production track record, and the product/legal/operational layers a paid security service
   requires. Keep it **free / open-source / "beta"** until Gate 0 passes. Shipping a paid security service on
   "it passed our tests" would be selling an assurance that has not been independently established.
+
+## Gateway conformance probe (`tools/gateway_conformance.py`)
+
+A correct Fortress build can still be deployed behind a terminator that strips security headers, leaks a server
+banner, or exposes the internal decision endpoint. Operators run this black-box probe against their deployed edge
+to catch that before users do:
+
+```
+python -m tools.gateway_conformance --target https://edge.example.com [--sec-prefix /.fortress] [--insecure]
+```
+
+It checks the gate's own response for the required security headers (`X-Content-Type-Options`, `X-Frame-Options`,
+`Referrer-Policy`, `Content-Security-Policy`; plus HSTS on https), warns on a leaked `Server:` version banner,
+confirms any gate-set cookies are `HttpOnly`/`SameSite`/`Secure`, and verifies the forward-auth decision endpoint
+(`<sec-prefix>/auth`) is not usable from outside. Exits non-zero on any required failure (CI / post-deploy gate).
+Stdlib-only, no auth or secrets. **Honest scope:** a black-box HTTP probe of the deployed surface — it validates
+headers/exposure, not the correctness of your TLS cert chain or your terminator's H2 frame limits (use
+`tools/h2_conformance.py` for the latter).
