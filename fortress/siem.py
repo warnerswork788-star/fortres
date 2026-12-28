@@ -14,6 +14,7 @@ import threading
 import time
 
 from .config import (SIEM, SIEM_HOST, SIEM_PORT, SIEM_FORMAT, SIEM_PROTO, SIEM_FACILITY)
+from . import redact as _redact
 
 log = logging.getLogger("fortress.siem")
 _HOSTNAME = socket.gethostname()[:255]
@@ -37,6 +38,7 @@ def _cef_escape(v):
 
 def _format(kind, level, msg, fields):
     """Render one event in the configured wire format (without the syslog PRI framing)."""
+    fields, msg = _redact.fields(fields), _redact.text(msg)   # strip secrets/PII before they leave the process
     if SIEM_FORMAT == "json":
         return json.dumps(dict(fields, type=kind, msg=_scrub(msg),
                                level=logging.getLevelName(level)), separators=(",", ":"), default=str)

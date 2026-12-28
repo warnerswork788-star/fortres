@@ -7,7 +7,7 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, CONFIG_SIGNING_KEY, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
+from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, CONFIG_SIGNING_KEY, LOG_REDACT, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
                      SHADOW_MODE, SIEM, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
@@ -99,6 +99,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["cae"] = "on" if OIDC else "off"                          # Continuous Access Evaluation (revocation fan-out)
             comp["policy"] = "on" if POLICY else "off"                     # per-route authorization (ZTNA)
             comp["siem"] = "on" if SIEM else "off"                         # SIEM export (syslog CEF/RFC5424/JSON)
+            comp["log_redaction"] = "on" if LOG_REDACT else "off"          # scrub secrets/PII from logs/SIEM/traces
             comp["secrets_provider"] = _secrets_source.provider()          # env | file | vault
             comp["egress_allowlist"] = "on" if EGRESS_ALLOW else "off"      # upstream egress allowlist (SSRF guard)
             comp["egress_entries"] = len(EGRESS_ALLOW)

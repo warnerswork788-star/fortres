@@ -9,6 +9,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 from .config import (CTRL_ALL, FAIL_OPEN, UPSTREAM_URL, _int, log)
+from . import redact as _redact
 from .audit import AUDIT
 
 METRICS_TOKEN = os.getenv("METRICS_TOKEN", "")
@@ -97,8 +98,8 @@ class Alerts:
         if not self._allowed(now):
             return
         self.last[kind] = now
-        fields = {k: _alert_text(v) for k, v in fields.items()}
-        text = ":rotating_light: Fortress %s: %s" % (kind, _alert_text(summary, 400))
+        fields = _redact.fields({k: _alert_text(v) for k, v in fields.items()})
+        text = _redact.text(":rotating_light: Fortress %s: %s" % (kind, _alert_text(summary, 400)))
         if self.dropped:
             text += " (%d earlier alerts suppressed by ALERT_MAX)" % self.dropped
             self.dropped = 0
@@ -177,7 +178,8 @@ def upstream_down(why):
 def security_event(kind, level, msg, *args, **fields):
     """Log line with structured fields (LOG_FORMAT=json puts them under "event"). When an audit log is
     configured, the same event is appended to the tamper-evident hash chain."""
-    ev = dict(fields, type=kind)
+    ev = _redact.fields(dict(fields, type=kind))   # never log/store/export secrets or PII in event fields
+    args = tuple(_redact.text(a) if isinstance(a, str) else a for a in args)
     log.log(level, msg, *args, extra={"ev": ev})
     if AUDIT.enabled:
         AUDIT.record(ev)

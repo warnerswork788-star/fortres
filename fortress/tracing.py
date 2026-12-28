@@ -15,6 +15,7 @@ memory without a collector.
 import logging
 
 from .config import OTEL, OTEL_ENDPOINT, OTEL_SERVICE, SHADOW_MODE
+from . import redact as _redact
 
 log = logging.getLogger("fortress.tracing")
 _tracer = None
@@ -72,7 +73,7 @@ def record(scope, method, path, verdict, ctx, start_ns):
         else:                                              # numeric: 401/403/429/400/503...
             vd, status = "deny", code
         span.set_attribute("http.request.method", str(method)[:16])
-        span.set_attribute("url.path", str(path)[:1024])
+        span.set_attribute("url.path", _redact.text(str(path))[:1024])   # drop tokens/codes in the query string
         span.set_attribute("fortress.verdict", vd)
         span.set_attribute("fortress.shadow", bool(SHADOW_MODE))
         span.set_attribute("fortress.authenticated", bool(ctx.get("sid")))
