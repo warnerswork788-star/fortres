@@ -329,8 +329,9 @@ async def oidc_callback(request: Request):
     resp = RedirectResponse(return_to or "/", status_code=302)
     resp.set_cookie(COOKIE_NAME, token, max_age=SESSION_TTL, httponly=True,
                     secure=COOKIE_SECURE, samesite="lax", path="/")   # lax: cookie survives the IdP round-trip
-    # Identity cookie for the authorization policy engine: signed and bound to this exact session.
-    if _policy.enabled() and claims:
+    # Identity cookie: signed and bound to this exact session. Carries the subject for the policy engine AND for
+    # CAE revocation, so it is set whenever OIDC is on (not only when a policy file is loaded).
+    if claims:
         sid = hashlib.sha256(token.encode("ascii")).hexdigest()[:16]
         ident = _policy.issue_identity(sid, _policy.identity_from_claims(claims), ID_COOKIE_TTL)
         resp.set_cookie(ID_COOKIE_NAME, ident, max_age=ID_COOKIE_TTL, httponly=True,
