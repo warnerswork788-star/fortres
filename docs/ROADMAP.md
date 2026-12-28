@@ -142,8 +142,11 @@ relates to what exists and whether it fits the current architecture.
   H2/H3 settings (stream-concurrency cap, connection recycling for rapid-reset, header-count/size bounds, 0-RTT
   review); the shipped `examples/` are hardened and kept passing by CI + a unit test. See `docs/FRONTDOOR_H2.md`.
   *Not* an H2/H3 termination rewrite — that remains correctly the front door's job.
-- **gRPC & SSE/streaming abuse controls** — per-stream frame-rate caps, backpressure-aware concurrency,
-  trace-context propagation across reconnects. *Extends the streaming support + OTel.*
+- **gRPC & SSE/streaming abuse controls** — ✅ **Delivered** (`fortress/stream.py`): per-stream idle timeout,
+  max-duration and byte caps, plus a per-identity concurrency cap for SSE (`text/event-stream`) and gRPC
+  (`application/grpc*`) responses — the same discipline WebSockets already had. `selfcheck` reports
+  `stream_guard`; see `docs/API_GRPC.md`. (Backpressure is inherent in the ASGI relay — `send()` awaits.)
+  *Still open:* trace-context propagation across SSE reconnects.
 - **Behavioural / sequence bot defense** — cross-request timing/Markov models, credential-stuffing velocity,
   escalate PoW/WebAuthn only on ambiguous cohorts. *Complements JA4/JA4H + PoW.*
 - **Egress DNS-rebinding / TOCTOU + SNI/TLS pinning** — resolver-pinned IP checks (no gap between the DNS check

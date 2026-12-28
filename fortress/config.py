@@ -350,6 +350,12 @@ WS_MAX_MESSAGE = _int("WS_MAX_MESSAGE_BYTES", 1024 * 1024, 1, 64 * 1024 * 1024)
 WS_RATE_MAX = _int("WS_RATE_MAX", 100, 1)                 # client messages per 10 seconds per connection
 WS_IDLE_TIMEOUT = _int("WS_IDLE_TIMEOUT", 300, 1)         # seconds without a message in either direction
 WS_PER_SESSION = _int("WS_PER_SESSION", 8, 1)             # open WebSockets per session (per process)
+
+# Per-stream abuse controls for long-lived SSE / gRPC responses (see fortress/stream.py). Mirrors the WS guards.
+STREAM_IDLE_TIMEOUT = _int("STREAM_IDLE_TIMEOUT", 300, 0)     # seconds with no bytes from the backend (0 = off)
+STREAM_MAX_DURATION = _int("STREAM_MAX_DURATION", 0, 0)       # hard wall-clock ceiling per stream (0 = unlimited)
+STREAM_MAX_BYTES = _int("STREAM_MAX_BYTES", 0, 0)            # most bytes relayed in one stream (0 = unlimited)
+STREAM_CONCURRENCY_MAX = _int("STREAM_CONCURRENCY_MAX", 0, 0)  # concurrent SSE/gRPC streams per identity (0 = off)
 WS_PER_IP = _int("WS_PER_IP", 32, 1)                      # open WebSockets per client address (per process)
 
 
