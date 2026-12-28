@@ -14,7 +14,7 @@ from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
 from . import tenancy
 from .stores import (StoreDown, store)
-from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, _too_broad)
+from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, SCIM_TOKEN, _too_broad)
 from .helpers import (BAN_CACHE, normalize_ip)
 
 def _in_nets(ip, nets):
@@ -98,6 +98,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["mfa_webauthn"] = "on" if WEBAUTHN else "off"
             comp["sso_oidc"] = "on" if OIDC else "off"                     # OIDC/SSO forward-auth (gateway mode)
             comp["cae"] = "on" if OIDC else "off"                          # Continuous Access Evaluation (revocation fan-out)
+            comp["scim"] = "on" if (SCIM_TOKEN and OIDC) else "off"        # SCIM 2.0 deprovisioning -> CAE revoke
             comp["policy"] = "on" if POLICY else "off"                     # per-route authorization (ZTNA)
             comp["siem"] = "on" if SIEM else "off"                         # SIEM export (syslog CEF/RFC5424/JSON)
             comp["log_redaction"] = "on" if LOG_REDACT else "off"          # scrub secrets/PII from logs/SIEM/traces
