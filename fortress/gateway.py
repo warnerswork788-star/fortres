@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from .config import (ALLOWED_HOSTS, COOKIE_SECURE, FAIL_OPEN, GATEWAY_OPEN_PATHS, GATEWAY_SECRET, GATEWAY_TIMEOUT,
     LOGIN_MAX_BODY, LOGIN_WINDOW, MAX_HEADER_BYTES, SEC, UPSTREAM_CA, UPSTREAM_CLIENT_CERT, UPSTREAM_CLIENT_KEY,
     UPSTREAM_SOCKET, UPSTREAM_TLS_VERIFY, UPSTREAM_URL, WS_IDLE_TIMEOUT, WS_MAX_MESSAGE, WS_RATE_MAX, _PLAIN_PATH,
-    log)
+    DPOP_COOKIE, SESSION_TTL, log)
 from .observability import (gauge, upstream_down)
 from .helpers import (BAN_CACHE, SlidingCount, client_addr, client_ip, hostname, safe_strike)
 from .stores import StoreDown
@@ -418,6 +418,10 @@ async def proxy(scope, receive, send, reject, ctx):
         for name, v in defaults.items():
             if name not in seen:
                 headers.append((name.encode(), v.encode()))
+        if ctx.get("dpop_bind"):        # DPoP: bind the session to the client's key on its first protected request
+            _dpop_attrs = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax%s" % (
+                DPOP_COOKIE, ctx["dpop_bind"], SESSION_TTL, "; Secure" if COOKIE_SECURE else "")
+            headers.append((b"set-cookie", _dpop_attrs.encode("latin1")))
         # Long-lived SSE/gRPC responses get per-stream abuse controls (idle/duration/byte caps + a per-identity
         # concurrency cap). A client over the concurrency cap is refused BEFORE the body starts.
         skind = _stream.classify(resp.headers)

@@ -96,6 +96,29 @@ fleet-wide fan-out; with the in-memory store it is per-process (single-worker de
 adapter verifies the IdP's signature and calls `cae-revoke` — and is documented as the integration point rather
 than baked into the gate, so any IdP's event format can drive it.
 
+## DPoP: sender-constrained sessions (RFC 9449)
+
+A cookie is a bearer token: whoever copies it is you. **DPoP** binds a session to a key the client holds
+privately, so a stolen cookie is useless from another machine. Enable it per-path:
+
+```
+DPOP_PATHS=/api,/account        # path prefixes that require a DPoP proof (needs the optional authlib dep)
+DPOP_LEEWAY=30                  # seconds a proof's iat may differ from now (replay window)
+```
+
+On each request to a protected path the client sends a `DPoP` header — a short-lived JWT ("proof") signed by its
+private key, carrying `htm` (method), `htu` (this URL), `iat` and a unique `jti`, with its **public** key in the
+JWT header. Fortress verifies: the signature (asymmetric algs only — never `none`/HS), `typ: dpop+jwt`, that
+`htm`/`htu` match this exact request (a proof can't be replayed elsewhere), that `iat` is fresh, and that the
+`jti` hasn't been seen (store-backed replay guard, **fail-closed** if the store is down). It then computes the
+JWK thumbprint (`jkt`, RFC 7638) and **binds the session to it**: the first protected request sets a signed
+`zt_dpop` cookie carrying the `jkt`; every later request must present a proof from the **same** key, or it's
+refused. `selfcheck` reports `dpop` (`on`, `off`, or `degraded` if `DPOP_PATHS` is set but authlib is absent).
+
+**Honest scope.** This sender-constrains the session cookie against replay from another device; it is not a full
+OAuth DPoP access-token issuer, and it needs a client that actually generates a key and signs proofs (browsers
+via the WebCrypto/`DPoP` fetch pattern, or an SDK). Paths without `DPOP_PATHS` are unaffected. DBSC (Device Bound
+Session Credentials) and mTLS client-cert binding remain future options (`docs/ROADMAP.md`).
 ## SCIM 2.0 deprovisioning -> CAE revocation
 
 Pair the IdP's **lifecycle** signal with CAE: when Okta / Entra ID deprovisions or deactivates a user, their

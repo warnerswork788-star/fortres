@@ -617,7 +617,7 @@ Security fixes in v8 (vs v7):
 # crawlers, login, gateway, admin_api, middleware, protocol, routes). This module stays the entry point and re-exports every name, so
 # `uvicorn fortress_app:app --http fortress_app:GuardedH11Protocol` and `import fortress_app` keep working.
 # To replace something at runtime (tests), patch it in the fortress module that uses it, not here.
-from fortress import (acl, admin_api, apikeys, config, crawlers, feeds, gateway, helpers, login,  # noqa: F401
+from fortress import (acl, admin_api, apikeys, config, crawlers, dpop, feeds, gateway, helpers, login,  # noqa: F401
                       middleware, networks, observability, protocol, routes, stores)
 
 MODULES = (config, observability, stores, acl, feeds, networks, apikeys, helpers, crawlers, login, gateway, admin_api,

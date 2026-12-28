@@ -530,6 +530,12 @@ if WEBAUTHN:
                  "Run: pip install -r requirements-webauthn.txt  (or unset WEBAUTHN_RP_ID).")
 MFA_COOKIE_NAME = "__Host-zt_mfa" if COOKIE_SECURE else "zt_mfa"
 
+# DPoP (RFC 9449) sender-constrained sessions: bind a session to a client-held key so a stolen cookie is useless.
+# OFF unless DPOP_PATHS lists path prefixes to protect (e.g. "/api,/account"); needs the optional authlib dep.
+DPOP_PATHS = tuple(p.strip() for p in os.getenv("DPOP_PATHS", "").split(",") if p.strip())
+DPOP_LEEWAY = _int("DPOP_LEEWAY", 30, 1)          # seconds a proof's iat may differ from now (replay window)
+DPOP_COOKIE = "__Host-zt_dpop" if COOKIE_SECURE else "zt_dpop"
+
 # --- OIDC / SSO forward-auth (gateway mode) --------------------------------------------------------------------
 # Delegate the first factor to an identity provider (Entra ID / Okta / Google / any OIDC IdP). An unauthenticated
 # visitor to an OIDC_PATHS path is redirected to the IdP; on return Fortress validates the id_token and mints a

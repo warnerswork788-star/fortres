@@ -12,6 +12,7 @@ from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, CONFIG_SIGNING_KE
                      STREAM_CONCURRENCY_MAX, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
+from . import dpop as _dpop
 from . import tenancy
 from .stores import (StoreDown, store)
 from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, SCIM_TOKEN, _too_broad)
@@ -99,6 +100,8 @@ async def admin(scope, receive, send, admin_ip):
             comp["sso_oidc"] = "on" if OIDC else "off"                     # OIDC/SSO forward-auth (gateway mode)
             comp["cae"] = "on" if OIDC else "off"                          # Continuous Access Evaluation (revocation fan-out)
             comp["scim"] = "on" if (SCIM_TOKEN and OIDC) else "off"        # SCIM 2.0 deprovisioning -> CAE revoke
+            comp["dpop"] = ("on" if _dpop.enabled() else                   # DPoP (RFC 9449) sender-constrained sessions
+                            ("degraded" if _dpop.DPOP_PATHS and not _dpop.available() else "off"))
             comp["policy"] = "on" if POLICY else "off"                     # per-route authorization (ZTNA)
             comp["siem"] = "on" if SIEM else "off"                         # SIEM export (syslog CEF/RFC5424/JSON)
             comp["log_redaction"] = "on" if LOG_REDACT else "off"          # scrub secrets/PII from logs/SIEM/traces
