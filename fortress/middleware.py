@@ -16,7 +16,7 @@ from .config import (ADMIN_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, A
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT,
-    TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, ID_COOKIE_NAME, log)
+    TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, ID_COOKIE_NAME, DPOP_COOKIE, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, security_event, store_down)
 
 
@@ -43,6 +43,7 @@ from . import webauthn as _webauthn
 from . import oidc as _oidc
 from . import policy as _policy
 from . import cae as _cae
+from . import dpop as _dpop
 from . import tracing as _tracing
 from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
@@ -355,6 +356,20 @@ class Fortress:
         if _identity and _cae.enabled() and await _cae.is_revoked(_identity.get("sub")):
             await S(store.set("rev:" + sid, SESSION_TTL + 60), None)   # also kill this session id locally
             return ("challenge",) if nav else (401, "Session revoked; sign in again.")
+        # DPoP (RFC 9449) sender-constraint: on a protected path, require a valid proof-of-possession and bind
+        # the session to the client's key, so a stolen cookie is useless from another machine.
+        if upstream and _dpop.required(path):
+            try:
+                _jkt = await _dpop.verify(method, path, h, store)
+            except _dpop.DpopError as e:
+                log.info("dpop refused %s %s: %s", method, path, e)
+                return 401, "DPoP proof of possession required."
+            _bound = _dpop.bound_jkt(cookie_value(h.get("cookie", ""), DPOP_COOKIE))
+            if _bound and _bound != _jkt:
+                log.info("dpop key mismatch on %s %s", method, path)
+                return 401, "DPoP key mismatch; sign in again."
+            if not _bound:
+                ctx["dpop_bind"] = _dpop.bind_cookie(_jkt)   # first protected request: bind on the response
         if upstream and _policy.enabled():
             identity = _identity
             allow, why = _policy.decide(path, method, identity)
