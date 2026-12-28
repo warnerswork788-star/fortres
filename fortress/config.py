@@ -633,6 +633,13 @@ if SIEM:
         sys.exit("SIEM_SYSLOG must be host:port, e.g. siem.internal:514.")
     SIEM_HOST, SIEM_PORT = _hp[0], int(_hp[1])
 
+# Redaction of secrets/PII from everything Fortress emits (SIEM, OpenTelemetry spans, structured logs, alerts).
+# ON by default -- a log pipeline is a copy of your traffic, so bearer tokens / OAuth codes / reset tokens /
+# cookies must not ride along into it. Set LOG_REDACT=0 only in a locked-down dev box. LOG_REDACT_EXTRA is a
+# comma-separated list of extra field-name substrings to treat as sensitive. See fortress/redact.py.
+LOG_REDACT = _flag("LOG_REDACT", True)
+LOG_REDACT_EXTRA = os.getenv("LOG_REDACT_EXTRA", "").strip()
+
 # Tamper-evident audit log. When AUDIT_LOG is a writable path, every security event is also appended there as a
 # keyed hash-chained JSON line: each record carries the MAC of the one before it, so a line cannot be edited,
 # reordered or removed without breaking the chain -- detectable by `python -m tools.verify_audit`. The chain is

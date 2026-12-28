@@ -165,8 +165,10 @@ relates to what exists and whether it fits the current architecture.
 - **Policy-as-code formal checks & simulation** — static/SMT/property checks on policy rules (shadowed rules,
   over-broad wildcards, escalation paths) + replay-based diffing before rollout. *Builds on the policy engine +
   the shadow report tool.*
-- **PII/secret redaction at the gate** — scrub tokens/cookies/authorization headers before SIEM/OTel export, with
-  schema-validated log contracts. *Extends `siem` + `tracing`; relatively near-term.*
+- **PII/secret redaction at the gate** — ✅ **Delivered.** `fortress/redact.py` scrubs secret field keys
+  (authorization/cookie/token/password/secret/api-key/jsessionid/…) and secret-bearing URL/query patterns
+  (`token=`, `code=`, `Bearer …`, `;jsessionid=`) out of SIEM, OpenTelemetry spans, structured logs and alerts.
+  On by default (`LOG_REDACT`); `selfcheck` reports `log_redaction`. See `docs/SIEM.md`.
 
 ### 5. Supply chain, packaging & adversarial testing
 - **Reproducible builds & VEX/KEV gating** — fail CI on exploited (KEV) / reachability-confirmed CVEs, attach VEX

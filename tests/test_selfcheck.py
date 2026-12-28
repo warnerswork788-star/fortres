@@ -48,6 +48,7 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["cae"] in ("on", "off")                           # Continuous Access Evaluation (revocation fan-out)
     assert c["audit_anchor"] in ("on", "off")                  # external transparency anchoring
     assert c["config_signing"] in ("on", "off")                # signed + epoch-fenced tenant bundles
+    assert c["log_redaction"] in ("on", "off")                 # secret/PII scrubbing on logs/SIEM/traces
 
 
 def test_selfcheck_requires_admin(monkeypatch):

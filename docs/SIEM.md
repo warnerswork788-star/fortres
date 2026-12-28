@@ -46,3 +46,26 @@ events shed under queue pressure.
 - Transport is syslog (UDP/TCP). **TLS syslog and OTLP/OpenTelemetry** exporters are a later step; for now, run
   TCP syslog over a trusted network segment or a local forwarding agent that adds TLS.
 - Delivery is at-most-once (best-effort): the audit log remains the durable, tamper-evident record of record.
+
+## Secret / PII redaction (log contracts)
+
+A log pipeline is a copy of your traffic, so Fortress **scrubs secrets and PII out of everything it emits** —
+SIEM events, OpenTelemetry spans, structured logs, and Slack alerts — **on by default**. See `fortress/redact.py`.
+
+Two kinds of leak are masked:
+
+- **Sensitive field keys** — any field whose name ends in `authorization`, `cookie`/`set-cookie`, `token`,
+  `access_token`/`refresh_token`/`id_token`, `password`, `secret`/`client_secret`, `api_key`, `jsessionid`,
+  `otp`, `credential`, … has its **value** replaced with `***`. Ordinary fields (`ip`, `status_code`, `sid` —
+  already a hash, `reason`, `rule`) are kept.
+- **Secret-bearing patterns inside strings** (request paths, query strings, messages) — `token=…`, `code=…`,
+  `access_token=…`, `client_secret=…`, `password=…`, `apikey=…`, `Bearer …`/`Basic …`, `;jsessionid=…` — have
+  just the **secret** masked, leaving the rest for debugging: `/reset?token=***&uid=7`.
+
+Config: `LOG_REDACT=0` disables it (locked-down dev only); `LOG_REDACT_EXTRA=field1,field2` adds extra
+field-name substrings to treat as sensitive. `selfcheck` reports `log_redaction`.
+
+**Honest scope.** This is deterministic key/pattern redaction, not a general ML PII classifier. It targets the
+credentials and tokens that actually flow through a gateway (auth headers, cookies, OAuth/reset tokens in URLs).
+Free-form PII in an arbitrary request body is out of scope — Fortress does not log request bodies. Add any
+app-specific field names via `LOG_REDACT_EXTRA`.
