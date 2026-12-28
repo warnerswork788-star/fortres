@@ -179,8 +179,12 @@ relates to what exists and whether it fits the current architecture.
 ### 5. Supply chain, packaging & adversarial testing
 - **Reproducible builds & VEX/KEV gating** — fail CI on exploited (KEV) / reachability-confirmed CVEs, attach VEX
   to releases, verify reproducible digests across deb/rpm/brew. *Extends the existing SBOM/provenance + CI audit.*
-- **Differential & protocol fuzzing** — compare Fortress's parser/normalisation against Envoy/nginx/Go net/http
-  to catch smuggling/canonicalisation discrepancies. *Extends the coverage-guided fuzzing.*
+- **Differential & protocol fuzzing** — ✅ **Delivered** (`tools/diff_fuzz.py`): structural invariants on
+  `canon()` (idempotent, lowercased, no `;`/`//`/`\` residue) over a large crafted+random corpus, gated in CI
+  (`static`); a conservative backend-normalisation reference flags divergences informationally; and a
+  `--live-nginx` mode runs the ground-truth differential against a real nginx→echo. It already found and fixed a
+  real bypass — `canon()` not folding `\`→`/` (servlet/Windows backends route `\` as `/`). *Still open:* wiring
+  the live differential against Envoy/Go net/http into CI.
 - **Ephemeral/distroless runtime** — non-root, read-only rootfs, seccomp/AppArmor, no shell/package managers in
   release images, memory-safe isolation for untrusted plugins. *Extends the Docker/packaging layer.*
 
