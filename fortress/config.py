@@ -297,6 +297,7 @@ SEC = "/.fortress" if EDGE else "/security"
 HEALTH = SEC + "/healthz" if EDGE else "/healthz"
 READY = SEC + "/readyz" if EDGE else "/readyz"    # readiness (store reachable), vs HEALTH = liveness (process up)
 ADMIN_PATH = SEC + "/admin/"             # admin API: ADMIN_TOKEN + ADMIN_NETWORKS
+SCIM_PATH = (os.getenv("SCIM_PATH", SEC + "/scim/v2").strip() or SEC + "/scim/v2").rstrip("/")  # SCIM 2.0 receiver
 METRICS_PATH = SEC + "/metrics"           # served only with METRICS_TOKEN, to a scraper presenting it
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
 PUBLIC = _OWN | {HEALTH, READY} | (set() if EDGE else {"/", "/robots.txt"})

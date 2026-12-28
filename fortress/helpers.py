@@ -164,6 +164,8 @@ def canon(path):
     affects what Fortress classifies on, never what is forwarded (the raw path is proxied unchanged)."""
     for _ in range(2):
         path = unquote(path)
+    path = path.replace("\\", "/")      # servlet/Windows backends treat '\' as '/': fold it so /a\..\admin,
+    #                                     matched here as a single opaque segment, can't dodge trap/login checks
     path = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
     path = posixpath.normpath("/" + path.lstrip("/"))
     return path.lower().rstrip("/") or "/"

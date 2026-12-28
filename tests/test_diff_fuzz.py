@@ -1,0 +1,38 @@
+"""Differential / parser-divergence fuzzing of canon() (tools/diff_fuzz.py). Guards that Fortress's path
+normalisation stays structurally sound over a large crafted+random corpus, and pins the backslash-folding fix
+that the differential harness discovered."""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("SERVER_SECRET", "test-fortress-server-secret-0123456789abcdef")
+os.environ.setdefault("ALLOWED_HOSTS", "*")
+sys.path.insert(0, ROOT)
+
+from fortress.helpers import canon        # noqa: E402
+from tools import diff_fuzz                # noqa: E402
+
+
+def test_no_gating_bugs_over_large_corpus():
+    # idempotent, lowercased, no ';'/'//'/'\' residue -- for 5000+ crafted & random targets.
+    _targets, bugs, _info = diff_fuzz.run(n=5000, seed=20240607)
+    assert bugs == [], bugs[:10]
+
+
+def test_backslash_fold_closes_the_bypass():
+    # the divergence the harness found: '\' must fold to '/' so a backend that routes /admin can't be reached
+    # under a path canon() classified as one opaque segment.
+    assert canon("/a\\..\\admin") == "/admin"
+    assert canon("/login\\x=y") == "/login/x=y"      # the 'login' segment is now visible to login matching
+    assert canon("/%5c..%5cadmin") == "/admin"       # encoded backslash too (decoded then folded)
+
+
+def test_canon_is_idempotent_and_clean_on_corpus():
+    for t in diff_fuzz.CORPUS:
+        c = canon(diff_fuzz._path_only(t))
+        assert canon(c) == c and c == c.lower()
+        assert ";" not in c and "//" not in c and "\\" not in c
+
+
+def test_main_runs_and_exits_zero():
+    assert diff_fuzz.main(["--n", "500"]) == 0     # no gating bugs -> exit 0

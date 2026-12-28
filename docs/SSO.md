@@ -119,3 +119,27 @@ refused. `selfcheck` reports `dpop` (`on`, `off`, or `degraded` if `DPOP_PATHS` 
 OAuth DPoP access-token issuer, and it needs a client that actually generates a key and signs proofs (browsers
 via the WebCrypto/`DPoP` fetch pattern, or an SDK). Paths without `DPOP_PATHS` are unaffected. DBSC (Device Bound
 Session Credentials) and mTLS client-cert binding remain future options (`docs/ROADMAP.md`).
+## SCIM 2.0 deprovisioning -> CAE revocation
+
+Pair the IdP's **lifecycle** signal with CAE: when Okta / Entra ID deprovisions or deactivates a user, their
+Fortress sessions are evicted everywhere within seconds. Point the IdP's SCIM app at:
+
+```
+<SCIM_PATH>/Users         (default /.fortress/scim/v2/Users)   Authorization: Bearer <SCIM_TOKEN>
+```
+
+Enabled only when `SCIM_TOKEN` is set **and** OIDC is on (CAE needs a subject); source-restricted by
+`ADMIN_NETWORKS`. `selfcheck` reports `scim`.
+
+**What it does.** Fortress is a gateway, not a user directory, so it stores **no** SCIM users. It consumes the
+lifecycle operations only: a `PATCH active:false`, a `PUT/POST` with `active:false`, or a `DELETE /Users/{id}`
+triggers `cae.revoke(subject)` (the #89 fan-out). Creates/updates of active users are acknowledged as no-ops;
+`GET` lookups return not-found / empty so the IdP proceeds to provision normally. `ServiceProviderConfig` is
+served so the IdP's connection test passes.
+
+**Subject mapping (important).** With no user store, the subject revoked is, in order: the resource's `userName`,
+its primary/first email, else the `{id}` in the URL. Configure the IdP's SCIM `userName` to the **same
+identifier Fortress sees as the OIDC subject** (usually email) so a `DELETE /Users/<id>` revokes the right person.
+
+**Honest scope.** This is a deprovisioning *receiver*, not full SCIM CRUD or directory sync; it exists to close
+the loop from "disabled in the IdP" to "evicted at the gate." Provisioning *into* an app is the app's / IdP's job.

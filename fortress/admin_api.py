@@ -15,7 +15,7 @@ from . import secrets_source as _secrets_source
 from . import dpop as _dpop
 from . import tenancy
 from .stores import (StoreDown, store)
-from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, _too_broad)
+from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, SCIM_TOKEN, _too_broad)
 from .helpers import (BAN_CACHE, normalize_ip)
 
 def _in_nets(ip, nets):
@@ -99,6 +99,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["mfa_webauthn"] = "on" if WEBAUTHN else "off"
             comp["sso_oidc"] = "on" if OIDC else "off"                     # OIDC/SSO forward-auth (gateway mode)
             comp["cae"] = "on" if OIDC else "off"                          # Continuous Access Evaluation (revocation fan-out)
+            comp["scim"] = "on" if (SCIM_TOKEN and OIDC) else "off"        # SCIM 2.0 deprovisioning -> CAE revoke
             comp["dpop"] = ("on" if _dpop.enabled() else                   # DPoP (RFC 9449) sender-constrained sessions
                             ("degraded" if _dpop.DPOP_PATHS and not _dpop.available() else "off"))
             comp["policy"] = "on" if POLICY else "off"                     # per-route authorization (ZTNA)

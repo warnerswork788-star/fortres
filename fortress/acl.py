@@ -12,6 +12,11 @@ ADMIN_TOKEN = secrets_source.resolve("ADMIN_TOKEN")
 if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
     sys.exit("ADMIN_TOKEN must be at least 32 characters (it can unban and allowlist).")
 
+# SCIM 2.0 deprovisioning receiver (bearer token from the IdP). OFF unless set; source-restricted by ADMIN_NETWORKS.
+SCIM_TOKEN = secrets_source.resolve("SCIM_TOKEN")
+if SCIM_TOKEN and len(SCIM_TOKEN) < 32:
+    sys.exit("SCIM_TOKEN must be at least 32 characters (it drives session revocation).")
+
 
 _V4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")       # IPv4-mapped IPv6 space (::ffff:a.b.c.d)
 
