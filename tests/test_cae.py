@@ -10,6 +10,14 @@ import sys
 import time
 
 import httpx
+import pytest
+
+# The end-to-end checks run a gateway subprocess with OIDC on (so sessions carry a subject). OIDC needs authlib,
+# which some CI jobs (e.g. coverage) don't install -- without it the gateway exits at startup. Skip those two
+# there; the in-process revoke/is_revoked unit test needs no OIDC and runs everywhere.
+import importlib.util   # noqa: E402
+_needs_oidc = pytest.mark.skipif(importlib.util.find_spec("authlib") is None,
+                                 reason="needs authlib (OIDC) for the gateway subprocess")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECRET = "root-secret-0123456789abcdefghijklmnop"
@@ -68,6 +76,7 @@ def _echo(port):
         "uvicorn.run(app,host='127.0.0.1',port=%d,log_level='critical')" % port])
 
 
+@_needs_oidc
 def test_cae_evicts_a_revoked_subject_end_to_end():
     pb, pg = _free_port(), _free_port()
     backend = _echo(pb)
@@ -109,6 +118,7 @@ def test_cae_evicts_a_revoked_subject_end_to_end():
                 p.kill()
 
 
+@_needs_oidc
 def test_cae_revoke_requires_subject_and_admin():
     pg = _free_port()
     env = dict(os.environ, SERVER_SECRET=SECRET, COOKIE_SECURE="false", ALLOWED_HOSTS="127.0.0.1",
