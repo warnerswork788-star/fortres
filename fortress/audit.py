@@ -23,7 +23,7 @@ import secrets
 import threading
 import time
 
-from .config import AUDIT_LOG, SECRETS, log
+from .config import AUDIT_ANCHOR_EVERY, AUDIT_ANCHOR_FILE, AUDIT_LOG, SECRETS, log
 
 _ZERO = "0" * 64
 # Dedicated chain keys, one derived from each key on the signing keyring (so the audit key is never the raw
@@ -46,6 +46,19 @@ def _mac_with(key, prev, seq, ts, instance, event):
 def mac(prev, seq, ts, instance, event):
     """Sign a record with the primary audit key (the newest)."""
     return _mac_with(_KEYS[0], prev, seq, ts, instance, event)
+
+
+def anchor_sig(instance, seq, head):
+    """Sign a transparency anchor (the chain head) with the primary audit key."""
+    body = b"fortress-anchor-v1\n%s\n%d\n%s" % (instance.encode("ascii"), seq, head.encode("ascii"))
+    return hmac.new(_KEYS[0], body, hashlib.sha256).hexdigest()
+
+
+def anchor_verify(expected, instance, seq, head):
+    """True if `expected` matches the anchor MAC under ANY audit key (rotation-safe), constant-time per compare."""
+    return any(hmac.compare_digest(str(expected),
+               hmac.new(k, b"fortress-anchor-v1\n%s\n%d\n%s" % (instance.encode("ascii"), seq, head.encode("ascii")),
+                        hashlib.sha256).hexdigest()) for k in _KEYS)
 
 
 def mac_verify(expected, prev, seq, ts, instance, event):
@@ -94,6 +107,26 @@ class Audit:
                 log.error("audit log disabled: cannot write %s (%s)", self.path, e)
                 return
             self.seq, self.prev = seq + 1, m
+            if AUDIT_ANCHOR_FILE and self.seq % AUDIT_ANCHOR_EVERY == 0:
+                self._anchor()          # publish the chain head to the external append-only witness
+
+    def head(self):
+        """(records-written, head-MAC, instance) -- the current chain head, i.e. the MAC of the last record."""
+        return self.seq, self.prev, self.instance
+
+    def _anchor(self):
+        """Append the signed chain head to the witness. Best-effort: a witness write failure must never break the
+        request path (the local hash chain is still intact); it is logged and skipped."""
+        rec = {"instance": self.instance, "seq": self.seq, "head": self.prev, "ts": int(time.time())}
+        rec["sig"] = anchor_sig(self.instance, self.seq, self.prev)
+        try:
+            fd = os.open(AUDIT_ANCHOR_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (json.dumps(rec, default=str) + "\n").encode("utf-8", "surrogatepass"))
+            finally:
+                os.close(fd)
+        except OSError as e:   # noqa: BLE001 handled by narrowing to OSError
+            log.warning("audit anchor write failed (%s): %s", AUDIT_ANCHOR_FILE, e)
 
 
 AUDIT = Audit(AUDIT_LOG)
@@ -128,3 +161,50 @@ def verify_file(path):
     except OSError as e:
         return False, n, "cannot read %s (%s)" % (path, e)
     return True, n, None
+
+
+def verify_anchors(audit_path, anchor_path):
+    """Cross-check an audit log against the external anchors published for it. Returns (ok, message). Detects a
+    log that was REWRITTEN (its head at an anchored seq no longer matches the witnessed head) or TRUNCATED below
+    an anchored point -- even when the rewritten chain re-verifies internally (an attacker with the key), because
+    the immutable witnessed heads can't be changed."""
+    heads, prev, n, inst = {0: _ZERO}, _ZERO, 0, None
+    try:
+        with open(audit_path, "r", encoding="utf-8") as fh:
+            for lineno, raw in enumerate(fh, 1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                rec = json.loads(raw)
+                if inst is None:
+                    inst = rec.get("instance")
+                if rec.get("prev") != prev or rec.get("seq") != n or not mac_verify(
+                        rec.get("mac"), rec.get("prev"), rec.get("seq"), rec.get("ts"), rec.get("instance"),
+                        rec.get("event")):
+                    return False, "audit chain is itself broken at line %d (run verify first)" % lineno
+                prev, n = rec["mac"], n + 1
+                heads[n] = prev
+    except (OSError, ValueError) as e:
+        return False, "cannot read audit log: %s" % e
+    checked = 0
+    try:
+        with open(anchor_path, "r", encoding="utf-8") as fh:
+            for lineno, raw in enumerate(fh, 1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                a = json.loads(raw)
+                if a.get("instance") != inst:
+                    continue                    # an anchor for a different instance's log
+                if not anchor_verify(a.get("sig"), a.get("instance"), a.get("seq"), a.get("head")):
+                    return False, "anchor line %d signature is invalid" % lineno
+                if a["seq"] not in heads:
+                    return False, ("anchor line %d witnesses seq %d but the log has only %d records -- the log "
+                                   "was TRUNCATED below an anchored point" % (lineno, a["seq"], n))
+                if heads[a["seq"]] != a["head"]:
+                    return False, ("anchor line %d head does not match the log at seq %d -- the log was REWRITTEN "
+                                   "after it was witnessed" % (lineno, a["seq"]))
+                checked += 1
+    except (OSError, ValueError) as e:
+        return False, "cannot read anchors: %s" % e
+    return True, "ok: %d records, %d anchors all match the witnessed heads" % (n, checked)
