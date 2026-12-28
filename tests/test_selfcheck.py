@@ -49,6 +49,7 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["audit_anchor"] in ("on", "off")                  # external transparency anchoring
     assert c["config_signing"] in ("on", "off")                # signed + epoch-fenced tenant bundles
     assert c["log_redaction"] in ("on", "off")                 # secret/PII scrubbing on logs/SIEM/traces
+    assert c["stream_guard"] in ("on", "off")                  # SSE/gRPC per-stream abuse controls
 
 
 def test_selfcheck_requires_admin(monkeypatch):

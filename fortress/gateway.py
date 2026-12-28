@@ -17,6 +17,7 @@ from .helpers import (BAN_CACHE, SlidingCount, client_addr, client_ip, hostname,
 from .stores import StoreDown
 from . import tenancy
 from . import egress
+from . import stream as _stream
 from . import login as _login
 from . import breach as _breach
 from . import fingerprint as _fingerprint
@@ -417,14 +418,28 @@ async def proxy(scope, receive, send, reject, ctx):
         for name, v in defaults.items():
             if name not in seen:
                 headers.append((name.encode(), v.encode()))
-        scope["state"]["proxied"] = True
-        await send({"type": "http.response.start", "status": resp.status_code, "headers": headers})
-        head = scope["method"] == "HEAD"
-        # Read a HEAD answer to its end too (it has no body): the connection to your app can then be reused.
-        async for chunk in resp.aiter_raw():
-            if not head:
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        # Long-lived SSE/gRPC responses get per-stream abuse controls (idle/duration/byte caps + a per-identity
+        # concurrency cap). A client over the concurrency cap is refused BEFORE the body starts.
+        skind = _stream.classify(resp.headers)
+        stream_ident = None
+        if skind and _stream.concurrency_enabled():
+            stream_ident = ctx.get("sid") or client_ip(scope)
+            if not _stream.acquire(stream_ident):
+                log.info("stream refused: concurrency cap for %s (kind=%s)", stream_ident, skind)
+                return await reject(429, "Too many concurrent streams. Close some and retry.")
+        try:
+            scope["state"]["proxied"] = True
+            await send({"type": "http.response.start", "status": resp.status_code, "headers": headers})
+            head = scope["method"] == "HEAD"
+            body = _stream.guard(resp.aiter_raw(), skind) if (skind and not head) else resp.aiter_raw()
+            # Read a HEAD answer to its end too (it has no body): the connection to your app can then be reused.
+            async for chunk in body:
+                if not head:
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            if stream_ident is not None:
+                _stream.release(stream_ident)
     finally:
         await resp.aclose()
 
