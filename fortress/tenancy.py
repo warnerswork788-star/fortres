@@ -23,12 +23,63 @@ life of the request. Two independent isolation layers then apply automatically, 
 from __future__ import annotations
 
 import contextvars
+import hashlib
+import hmac
 import json
 import os
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .config import ALLOWED_HOSTS, MULTI_TENANT, TENANTS_FILE, _looks_weak, log
+from .config import ALLOWED_HOSTS, CONFIG_SIGNING_KEY, MULTI_TENANT, TENANTS_FILE, _looks_weak, log
+
+
+def _bundle_sig(epoch, tenants):
+    """HMAC over the epoch + canonical tenants JSON (sort_keys), keyed by CONFIG_SIGNING_KEY. Hex."""
+    body = b"fortress-config-v1\n%d\n%s" % (epoch, json.dumps(tenants, sort_keys=True,
+                                                             separators=(",", ":")).encode("utf-8", "surrogatepass"))
+    return hmac.new(CONFIG_SIGNING_KEY.encode("utf-8", "surrogatepass"), body, hashlib.sha256).hexdigest()
+
+
+def _epoch_file():
+    return TENANTS_FILE + ".epoch"
+
+
+def _epoch_highwater():
+    """The highest config epoch this instance has applied (persisted next to TENANTS_FILE). -1 if none yet."""
+    try:
+        with open(_epoch_file(), encoding="utf-8") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return -1
+
+
+def _set_epoch_highwater(epoch):
+    tmp = _epoch_file() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(str(int(epoch)))
+    os.replace(tmp, _epoch_file())
+
+
+def _bundle_tenants(raw):
+    """Return the list of tenant entries from the TENANTS_FILE text. With CONFIG_SIGNING_KEY set, the file must be
+    a signed bundle {epoch, tenants, sig}: the signature is verified and the epoch must be >= the last applied
+    (rollback refused). Without the key, a plain array (or an unsigned {tenants:[...]} wrapper) is accepted."""
+    doc = json.loads(raw)
+    if not CONFIG_SIGNING_KEY:
+        if isinstance(doc, dict) and isinstance(doc.get("tenants"), list):
+            return doc["tenants"]
+        return doc
+    if not (isinstance(doc, dict) and isinstance(doc.get("epoch"), int) and not isinstance(doc.get("epoch"), bool)
+            and isinstance(doc.get("tenants"), list) and isinstance(doc.get("sig"), str)):
+        raise ValueError("TENANTS_FILE must be a signed bundle {epoch, tenants, sig} (CONFIG_SIGNING_KEY is set)")
+    if not hmac.compare_digest(doc["sig"], _bundle_sig(doc["epoch"], doc["tenants"])):
+        raise ValueError("config bundle signature is invalid")
+    hw = _epoch_highwater()
+    if doc["epoch"] < hw:
+        raise ValueError("config bundle epoch %d is older than the last applied %d (rollback refused)"
+                         % (doc["epoch"], hw))
+    _set_epoch_highwater(doc["epoch"])
+    return doc["tenants"]
 
 
 @dataclass(frozen=True)
@@ -114,7 +165,7 @@ def _parse(raw):
     """Parse + validate the tenants document into {id: Tenant} and {hostname: Tenant}. Raises ValueError on any
     malformed, duplicate or ambiguous entry -- a misconfigured tenant table must stop startup, never silently
     route or merge two tenants."""
-    data = json.loads(raw)
+    data = _bundle_tenants(raw)             # verifies signature + epoch fence when CONFIG_SIGNING_KEY is set
     if not isinstance(data, list) or not data:
         raise ValueError("TENANTS_FILE must be a non-empty JSON array of tenant objects")
     by_id, by_host = {}, {}
@@ -188,9 +239,17 @@ class Registry:
         """Persist the current tenants (WITH secrets) to `path` atomically, so a restart reloads this same table.
         Written via a temp file + rename so a crash mid-write can't leave a half-written tenants file."""
         data = [t.to_dict(include_secrets=True) for t in self._by_id.values()]
+        if CONFIG_SIGNING_KEY:
+            # keep admin-API onboarding working under signing: write a freshly signed bundle at the next epoch so
+            # other instances that reload the file see a strictly newer, verifiable config.
+            epoch = _epoch_highwater() + 1
+            payload = {"epoch": epoch, "tenants": data, "sig": _bundle_sig(epoch, data)}
+            _set_epoch_highwater(epoch)
+        else:
+            payload = data
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            json.dump(payload, f, indent=2)
         os.replace(tmp, path)
 
     def config_version(self):
