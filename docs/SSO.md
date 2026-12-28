@@ -67,3 +67,31 @@ endpoint reports `sso_oidc`, `mfa_totp` and `mfa_webauthn` so the self-repair sy
 - **PKCE** is not added on top of the confidential-client secret yet (defense-in-depth; planned).
 - Group/role-based authorization beyond the email/domain/sub allowlist belongs to the planned **policy engine**
   (delivered — see `docs/POLICY.md` and `docs/ROADMAP.md`), not here.
+
+## Continuous Access Evaluation (CAE) / revocation fan-out
+
+A valid session normally lives until its cookie expires. CAE lets an identity provider evict a user's sessions
+**immediately** — on disable, group change, impossible-travel, or any risk signal — instead of waiting out the
+TTL.
+
+**How it works.** An IdP / Shared-Signals (SSF) receiver / SCIM webhook posts the revoked subject to the admin
+API (authenticated with the admin token):
+
+```
+POST <ADMIN_PATH>cae-revoke        Authorization: Bearer <ADMIN_TOKEN>
+{"subject": "alice@acme.com", "ttl": 43200}     # ttl optional; defaults to a full session lifetime
+```
+
+Fortress records it as a short-lived **presence key in the shared store**, keyed by a MAC of the subject (the
+subject itself never appears in the store). Every instance in the fleet reads the same store, so the revocation
+**fans out within seconds**: the next request on any instance carrying that subject's identity cookie is refused
+(`401`, forced re-auth), and its session id is killed locally too. The key expires after `ttl`, by which point
+the original cookies have also expired.
+
+Needs **OIDC** (so sessions carry a subject). `selfcheck` reports `cae`. Works with a shared Redis store for true
+fleet-wide fan-out; with the in-memory store it is per-process (single-worker dev), like all other gate state.
+
+**Honest scope.** Fortress exposes the *revocation mechanism* and an admin endpoint. Parsing a full SSF **SET**
+(Security Event Token, a signed JWT) and SCIM event shapes is a thin **adapter** in front of this endpoint — the
+adapter verifies the IdP's signature and calls `cae-revoke` — and is documented as the integration point rather
+than baked into the gate, so any IdP's event format can drive it.

@@ -127,10 +127,18 @@ relates to what exists and whether it fits the current architecture.
   anomalous bursts. *Extends the policy engine + fingerprint + network signals.*
 
 ### 2. Protocol & edge blind spots
-- **HTTP/2 & HTTP/3 (QUIC) hardening** — if H2/H3 is terminated at the edge: CONTINUATION-flood guards,
-  HPACK/QPACK bomb limits, rapid-reset (CVE-2023-44487 class) mitigation, 0-RTT replay protection. *Today
-  Fortress is HTTP/1.1 (ASGI); H2/H3 termination is a larger, separate effort — highest-leverage per the order
-  below.*
+- **HTTP/2 & HTTP/3 (QUIC) hardening** — CONTINUATION-flood guards, HPACK/QPACK bomb limits, rapid-reset
+  (CVE-2023-44487 class) mitigation, 0-RTT replay protection. **Architectural assessment (honest):** Fortress is
+  an **ASGI app served over HTTP/1.1** (uvicorn + the custom `GuardedH11Protocol` slowloris guard). It does **not
+  terminate** H2/H3 — in every supported deployment a front door does (nginx / Envoy / Istio / a cloud L7 LB),
+  and that is exactly where the H2/H3 frame-level mitigations belong and already exist (e.g. nginx
+  `http2_max_concurrent_streams` + patched rapid-reset, Envoy `max_concurrent_streams` / overload manager). So
+  re-implementing an H2/H3 stack inside Fortress would *duplicate* the terminator's job and add a large new
+  attack surface for no real gain. The correct, buildable deliverable here is **front-door hardening guidance +
+  a CI conformance check** (document and lint the required H2/H3 limits for each supported terminator), not an
+  in-process H2/H3 server. The in-process guards that *do* apply at L7 — request/header-size caps, slowloris
+  timeouts, body limits, per-stream SSE/gRPC caps — are already implemented. *Reclassified: guidance + optional
+  conformance lint, not an H2/H3 termination rewrite.*
 - **gRPC & SSE/streaming abuse controls** — per-stream frame-rate caps, backpressure-aware concurrency,
   trace-context propagation across reconnects. *Extends the streaming support + OTel.*
 - **Behavioural / sequence bot defense** — cross-request timing/Markov models, credential-stuffing velocity,

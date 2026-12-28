@@ -96,6 +96,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["mfa_totp"] = "on" if TOTP_PATHS else "off"
             comp["mfa_webauthn"] = "on" if WEBAUTHN else "off"
             comp["sso_oidc"] = "on" if OIDC else "off"                     # OIDC/SSO forward-auth (gateway mode)
+            comp["cae"] = "on" if OIDC else "off"                          # Continuous Access Evaluation (revocation fan-out)
             comp["policy"] = "on" if POLICY else "off"                     # per-route authorization (ZTNA)
             comp["siem"] = "on" if SIEM else "off"                         # SIEM export (syslog CEF/RFC5424/JSON)
             comp["secrets_provider"] = _secrets_source.provider()          # env | file | vault
@@ -164,6 +165,24 @@ async def admin(scope, receive, send, admin_ip):
             return await reply(200, {"period": period, "usage": await metering.snapshot(tenancy.registry, period)})
         if method != "POST":
             return await reply(405, {"detail": "Method not allowed."})
+        if action == "cae-revoke":
+            # Continuous Access Evaluation: an IdP / SSF receiver / SCIM webhook posts a revoked subject here (with
+            # the admin token). Fortress evicts that subject's sessions fleet-wide at once. Needs OIDC.
+            from . import cae
+            if not cae.enabled():
+                return await reply(400, {"detail": "CAE needs OIDC (OIDC_ISSUER) so sessions carry a subject."})
+            subject = data.get("subject") or data.get("sub")
+            if not isinstance(subject, str) or not subject.strip():
+                return await reply(400, {"detail": "subject (the OIDC sub or email to revoke) is required."})
+            ttl = data.get("ttl")
+            if ttl is not None and (not isinstance(ttl, int) or isinstance(ttl, bool) or ttl < 1):
+                return await reply(400, {"detail": "ttl must be a positive whole number of seconds."})
+            used = await cae.revoke(subject.strip(), ttl)
+            done = "revoked subject for %d s (CAE)" % used
+            security_event("admin", logging.WARNING, "admin from %s: %s", admin_ip, done, admin=admin_ip,
+                           action="cae-revoke")
+            ALERTS.notify("cae-revoke", "a subject's sessions were revoked (by %s)" % admin_ip, admin=admin_ip)
+            return await reply(200, {"ok": True, "done": done, "ttl": used})
         if action == "unban":
             who = str(data.get("who", ""))
             if not _WHO_RE.fullmatch(who):

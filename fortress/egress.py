@@ -117,11 +117,16 @@ _PIN_TTL = 30.0
 _pin_cache = {}        # host -> (expiry, ip)
 
 
+_RESOLVE_TIMEOUT = 5.0
+_PIN_CACHE_MAX = 4096
+
+
 async def _resolve_async(host, port):
-    """All IPs `host` resolves to (async, non-blocking). Overridable in tests. [] on failure."""
+    """All IPs `host` resolves to (async, non-blocking). Overridable in tests. [] on failure or timeout -- a slow
+    or malicious resolver must not stall the connect coroutine, so the lookup itself is time-bounded."""
     try:
-        infos = await asyncio.get_running_loop().getaddrinfo(host, port or None)
-    except (OSError, UnicodeError):
+        infos = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, port or None), _RESOLVE_TIMEOUT)
+    except (OSError, UnicodeError, asyncio.TimeoutError):
         return []
     out = []
     for ai in infos:
@@ -153,5 +158,10 @@ async def pinned_ip(host, port=0):
     if any(_blocked_ip(ip) for ip in ips):          # ANY blocked answer -> refuse (defeats mixed-answer rebinding)
         raise EgressBlocked("link-local / metadata address")
     chosen = str(ips[0])
+    if len(_pin_cache) >= _PIN_CACHE_MAX:            # bound memory: drop expired, then clear if still full
+        for k in [k for k, (exp, _) in _pin_cache.items() if exp <= now]:
+            del _pin_cache[k]
+        if len(_pin_cache) >= _PIN_CACHE_MAX:
+            _pin_cache.clear()
     _pin_cache[host] = (now + _PIN_TTL, chosen)
     return chosen

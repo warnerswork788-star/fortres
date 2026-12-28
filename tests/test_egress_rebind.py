@@ -117,3 +117,27 @@ def test_gateway_refuses_metadata_upstream():
             g.wait(5)
         except Exception:
             g.kill()
+
+
+def test_resolution_is_time_bounded(monkeypatch):
+    # a slow/hanging resolver must not stall the connect: the lookup times out -> no IPs -> blocked
+    import asyncio as _a
+
+    async def go():
+        loop = _a.get_running_loop()
+
+        async def _slow(*a, **k):
+            await _a.sleep(1)
+            return []
+        monkeypatch.setattr(loop, "getaddrinfo", _slow)
+        monkeypatch.setattr(E, "_RESOLVE_TIMEOUT", 0.05)
+        return await E._resolve_async("slow.example", 0)
+    assert _a.new_event_loop().run_until_complete(go()) == []
+
+
+def test_pin_cache_is_bounded(monkeypatch):
+    monkeypatch.setattr(E, "_PIN_CACHE_MAX", 5)
+    E._pin_cache.clear()
+    for i in range(1, 30):
+        _run(E.pinned_ip("45.33.%d.%d" % (i, i), 80))        # distinct public literal IPs
+    assert len(E._pin_cache) <= 5, len(E._pin_cache)

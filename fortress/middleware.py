@@ -42,6 +42,7 @@ from . import totp as _totp
 from . import webauthn as _webauthn
 from . import oidc as _oidc
 from . import policy as _policy
+from . import cae as _cae
 from . import tracing as _tracing
 from . import fingerprint as _fingerprint
 from .crawlers import (crawler_claim, verified_crawler)
@@ -346,8 +347,16 @@ class Fortress:
         # Authorization policy (ZTNA): does THIS identity get to reach THIS path+method? Identity comes from the
         # session-bound OIDC identity cookie; an anonymous (or non-SSO) visitor has none and can satisfy only
         # rules that ask for nothing. Runs on app paths once the visitor is past the session/second-factor gates.
+        _identity = None
+        if sid and upstream and (_policy.enabled() or _cae.enabled()):
+            _identity = _policy.identity_of(cookie_value(h.get("cookie", ""), ID_COOKIE_NAME), sid)
+        # Continuous Access Evaluation: if the IdP revoked this subject (CAE/SSF fan-out), evict the session NOW
+        # -- every instance sees the shared revocation within seconds -- instead of waiting out the cookie TTL.
+        if _identity and _cae.enabled() and await _cae.is_revoked(_identity.get("sub")):
+            await S(store.set("rev:" + sid, SESSION_TTL + 60), None)   # also kill this session id locally
+            return ("challenge",) if nav else (401, "Session revoked; sign in again.")
         if upstream and _policy.enabled():
-            identity = _policy.identity_of(cookie_value(h.get("cookie", ""), ID_COOKIE_NAME), sid) if sid else None
+            identity = _identity
             allow, why = _policy.decide(path, method, identity)
             if not allow:
                 log.info("policy denied %s %s (%s)", method, path, why)
