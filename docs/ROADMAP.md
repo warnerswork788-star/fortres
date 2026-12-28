@@ -137,8 +137,11 @@ relates to what exists and whether it fits the current architecture.
   attack surface for no real gain. The correct, buildable deliverable here is **front-door hardening guidance +
   a CI conformance check** (document and lint the required H2/H3 limits for each supported terminator), not an
   in-process H2/H3 server. The in-process guards that *do* apply at L7 — request/header-size caps, slowloris
-  timeouts, body limits, per-stream SSE/gRPC caps — are already implemented. *Reclassified: guidance + optional
-  conformance lint, not an H2/H3 termination rewrite.*
+  timeouts, body limits, per-stream SSE/gRPC caps — are already implemented. ✅ **Delivered as guidance + a
+  conformance lint**: `tools/h2_conformance.py` checks a terminator config (nginx/Envoy/Istio) for the required
+  H2/H3 settings (stream-concurrency cap, connection recycling for rapid-reset, header-count/size bounds, 0-RTT
+  review); the shipped `examples/` are hardened and kept passing by CI + a unit test. See `docs/FRONTDOOR_H2.md`.
+  *Not* an H2/H3 termination rewrite — that remains correctly the front door's job.
 - **gRPC & SSE/streaming abuse controls** — per-stream frame-rate caps, backpressure-aware concurrency,
   trace-context propagation across reconnects. *Extends the streaming support + OTel.*
 - **Behavioural / sequence bot defense** — cross-request timing/Markov models, credential-stuffing velocity,

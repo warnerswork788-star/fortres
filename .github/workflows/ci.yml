@@ -62,6 +62,8 @@ jobs:
       - run: pip install bandit==1.9.4 pip-audit==2.10.1 ruff==0.17.6
       - run: ruff check --select E9,F,B --output-format concise .
       - run: bandit -q -r fortress_app.py fortress/ tools/ integrations/
+      # Front-door H2/H3 hardening lint: the shipped terminator examples must keep the required settings.
+      - run: python -m tools.h2_conformance examples/nginx.conf examples/envoy.yaml
       - run: pip-audit -r requirements.txt
       - run: pip-audit --require-hashes --disable-pip -r requirements-ai.lock
       # The real published block lists still parse (a publisher's format change would silently block nothing).
