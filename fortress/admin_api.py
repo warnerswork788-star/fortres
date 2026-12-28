@@ -7,7 +7,7 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
+from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, CONFIG_SIGNING_KEY, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
                      SHADOW_MODE, SIEM, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
@@ -84,6 +84,9 @@ async def admin(scope, receive, send, admin_ip):
             comp["multi_tenant"] = MULTI_TENANT
             comp["tenants"] = len(tenancy.registry.tenants)
             comp["config_version"] = tenancy.registry.config_version() if MULTI_TENANT else "-"
+            comp["config_signing"] = "on" if CONFIG_SIGNING_KEY else "off"   # signed + epoch-fenced tenant bundles
+            if MULTI_TENANT and CONFIG_SIGNING_KEY:
+                comp["config_epoch"] = tenancy._epoch_highwater()            # last applied bundle epoch (rollback fence)
             try:
                 from .feeds import Feeds
                 comp["blocklist_networks"] = sum(len(v) for v in getattr(Feeds, "lists", {}).values())
