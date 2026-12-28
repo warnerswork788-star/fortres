@@ -51,5 +51,7 @@ API · upstream credentials (mTLS, API keys) · the backend application behind t
 
 ## Supply-chain posture
 Signed releases + SLSA provenance + SBOM; hash-pinned dependencies audited in CI (`pip-audit`); CodeQL; weekly
-patched-image rebuild; and the **OpenSSF Scorecard** workflow (`.github/workflows/scorecard.yml`) publishing posture
-to the Security tab. Target: Scorecard ≥ 9/10 and the OpenSSF Best Practices badge (criteria tracked in CI/docs).
+patched-image rebuild. An **OpenSSF Scorecard** workflow is planned; the repo's supply-chain policy
+(`tests/test_supply_chain.py`) requires every GitHub Action to be pinned to a full commit SHA, so adding it means
+pinning `ossf/scorecard-action` (and any helper actions) by SHA. Target: Scorecard ≥ 9/10 and the OpenSSF Best
+Practices badge.
