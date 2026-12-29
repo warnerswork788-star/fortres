@@ -7,7 +7,7 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, AI_SCRAPER_POLICY, CLIENT_INTEGRITY, CONFIG_SIGNING_KEY, FIPS_MODE, RISK_SCORING, FORTRESS_PROFILE, JA4_ATTEST_KEY, JA4_UA_CHECK, LOG_REDACT, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
+from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, AI_SCRAPER_POLICY, CAE_FRESH_SECONDS, CAE_STEPUP_PATHS, CLIENT_INTEGRITY, CONFIG_SIGNING_KEY, FIPS_MODE, RISK_SCORING, FORTRESS_PROFILE, JA4_ATTEST_KEY, JA4_UA_CHECK, LOG_REDACT, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
                      SHADOW_MODE, SIEM, STREAM_IDLE_TIMEOUT, STREAM_MAX_DURATION, STREAM_MAX_BYTES,
                      STREAM_CONCURRENCY_MAX, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from . import hsm as _hsm
@@ -113,6 +113,7 @@ async def admin(scope, receive, send, admin_ip):
             comp["mfa_webauthn"] = "on" if WEBAUTHN else "off"
             comp["sso_oidc"] = "on" if OIDC else "off"                     # OIDC/SSO forward-auth (gateway mode)
             comp["cae"] = "on" if OIDC else "off"                          # Continuous Access Evaluation (revocation fan-out)
+            comp["cae_stepup"] = ("%ds" % CAE_FRESH_SECONDS) if CAE_STEPUP_PATHS else "off"  # fresh-reverify budget on sensitive routes
             comp["scim"] = "on" if (SCIM_TOKEN and OIDC) else "off"        # SCIM 2.0 deprovisioning -> CAE revoke
             comp["dpop"] = ("on" if _dpop.enabled() else                   # DPoP (RFC 9449) sender-constrained sessions
                             ("degraded" if _dpop.DPOP_PATHS and not _dpop.available() else "off"))

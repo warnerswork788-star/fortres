@@ -59,9 +59,10 @@ def identity_from_claims(claims):
 
 def issue_identity(sid, identity, ttl):
     """A signed, session-bound identity cookie value. Bound to sid, so it is useless with any other session."""
+    now = int(time.time())
     payload = _b64e(json.dumps({"s": identity.get("sub", ""), "e": identity.get("email", ""),
                                 "g": list(identity.get("groups", [])), "r": list(identity.get("roles", [])),
-                                "exp": int(time.time()) + ttl}, separators=(",", ":")).encode())
+                                "iat": now, "exp": now + ttl}, separators=(",", ":")).encode())
     return payload + "." + _h("identity", sid, payload)
 
 
@@ -77,7 +78,7 @@ def identity_of(token, sid):
     if not isinstance(d, dict) or int(d.get("exp", 0)) < int(time.time()):
         return None
     return {"sub": d.get("s") or "", "email": (d.get("e") or "").lower(),
-            "groups": d.get("g") or [], "roles": d.get("r") or []}
+            "groups": d.get("g") or [], "roles": d.get("r") or [], "iat": int(d.get("iat", 0) or 0)}
 
 
 def _satisfies(identity, require):

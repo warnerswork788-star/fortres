@@ -55,7 +55,8 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["client_integrity"] in ("on", "off")
     assert c["risk_scoring"] in ("on", "off")
     assert c["ai_scraper_policy"] in ("off","allow","limit","tarpit","block")  # AI scraper class                  # risk-scored friction budget              # browser automation/headless friction
-    assert c["cae"] in ("on", "off")                           # Continuous Access Evaluation (revocation fan-out)
+    assert c["cae"] in ("on", "off")
+    assert c["cae_stepup"] == "off" or c["cae_stepup"].endswith("s")   # CAE step-up freshness budget                           # Continuous Access Evaluation (revocation fan-out)
     assert c["profile"] in ("full", "edge-lite", "iap")        # deployment profile
     assert c["scim"] in ("on", "off")                          # SCIM 2.0 deprovisioning -> CAE revoke
     assert c["dpop"] in ("on", "off", "degraded")              # DPoP (RFC 9449) sender-constrained sessions
