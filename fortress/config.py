@@ -150,6 +150,13 @@ POW_BITS = _int("POW_BITS", 4 * _int("POW_DIFFICULTY", 4, 1, 8), 1, 32)   # lead
 SESSION_TTL = _int("SESSION_TTL", 28800 if EDGE else 1800, 60)
 COOKIE_SECURE = _flag("COOKIE_SECURE", True)
 FAIL_OPEN = _flag("FAIL_OPEN", False)
+
+# FIPS mode: run Fortress using only FIPS-approved algorithms. Deploy on a Python/OpenSSL 3 build with the FIPS
+# provider enabled (that is the validated module; see docs/FIPS.md) -- this flag makes FORTRESS itself avoid the
+# one non-approved primitive it would otherwise use: the bare SHA-1 in the HIBP breached-password range API is
+# turned off (the offline common-password list still applies). Session/CSRF/audit HMAC-SHA256, TOTP HMAC-SHA1
+# (an approved MAC per SP 800-107) and the asymmetric-only OIDC alg pin are all FIPS-approved already.
+FIPS_MODE = _flag("FIPS_MODE", False)
 if FAIL_OPEN and EDGE:
     log.warning("FAIL_OPEN=true: if the security store (Redis/SQLite) becomes unavailable, requests are ALLOWED "
                 "THROUGH UNCHECKED instead of refused. This trades the gate for availability -- a store outage "
