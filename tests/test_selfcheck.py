@@ -49,6 +49,7 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["fastpath"] in ("rust", "python")                 # optional CIDR-match accelerator
     assert c["fips"] in ("on", "off")                          # FIPS-approved algorithms only
     assert c["hsm"] in ("pkcs11", "off")                       # PKCS#11/HSM-backed signer
+    assert c["vault_transit"] in ("vault", "off")              # Vault Transit signer
     assert c["cae"] in ("on", "off")                           # Continuous Access Evaluation (revocation fan-out)
     assert c["profile"] in ("full", "edge-lite", "iap")        # deployment profile
     assert c["scim"] in ("on", "off")                          # SCIM 2.0 deprovisioning -> CAE revoke

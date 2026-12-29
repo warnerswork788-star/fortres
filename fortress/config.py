@@ -124,6 +124,18 @@ PKCS11_TOKEN_LABEL = os.environ.get("PKCS11_TOKEN_LABEL", "")
 PKCS11_KEY_LABEL = os.environ.get("PKCS11_KEY_LABEL", "fortress-sign")
 PKCS11_PIN = secrets_source.resolve("PKCS11_PIN")
 
+# Optional Vault Transit signer (fortress/vault_transit.py). A KMS-style alternative to the HSM signer: the MAC
+# is computed by HashiCorp Vault's transit engine, so the signing key never leaves Vault. Off by default; uses
+# httpx (already a core dep), not on the per-request hot path. VAULT_TOKEN is a secret, sourced like the others.
+VAULT_ADDR = os.environ.get("VAULT_ADDR", "")
+VAULT_TOKEN = secrets_source.resolve("VAULT_TOKEN")
+VAULT_TRANSIT_MOUNT = os.environ.get("VAULT_TRANSIT_MOUNT", "transit")
+VAULT_TRANSIT_KEY = os.environ.get("VAULT_TRANSIT_KEY", "fortress-sign")
+try:
+    VAULT_TIMEOUT = float(os.environ.get("VAULT_TIMEOUT", "5"))
+except ValueError:
+    VAULT_TIMEOUT = 5.0
+
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
 UPSTREAM_URL = os.getenv("UPSTREAM_URL", "").strip()
