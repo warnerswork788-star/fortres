@@ -15,6 +15,7 @@ Two layers:
 Usage:  python -m tools.diff_fuzz [--live-nginx] [--seed N] [--n N]
 Exit non-zero if any divergence/invariant violation is found.
 """
+import os
 import posixpath
 import random  # nosec B311 - fuzz corpus seeding, not cryptographic
 import sys
@@ -96,75 +97,157 @@ def run(n=2000, seed=1337):
     return targets, bugs, info
 
 
-def _live_nginx(targets):   # pragma: no cover - best-effort, only with --live-nginx and nginx installed
-    import shutil
+def _free_port():
     import socket
-    import subprocess  # nosec B404 - best-effort live nginx differential
-    import tempfile
-    import time
-    if not shutil.which("nginx"):
-        print("nginx not installed; skipping live differential")
-        return []
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
-    def _port():
-        s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-    echo, ng = _port(), _port()
-    backend = subprocess.Popen([sys.executable, "-c",  # nosec B603 - fixed args, no user input
+
+def _echo(port):
+    """A uvicorn echo that reports, in X-Seen, the raw path the proxy in front forwarded to it."""
+    import subprocess  # nosec B404 - best-effort live differential
+    return subprocess.Popen([sys.executable, "-c",  # nosec B603 - fixed args, no user input
         "import uvicorn\n"
         "async def app(s,r,sd):\n"
         " p=s['raw_path'].decode('latin1','replace')\n"
-        " await sd({'type':'http.response.start','status':200,'headers':[(b'x-seen',p.encode()),(b'content-length',b'1')]})\n"
+        " await sd({'type':'http.response.start','status':200,'headers':[(b'x-seen',p.encode('latin1','replace')),(b'content-length',b'1')]})\n"
         " await sd({'type':'http.response.body','body':b'x'})\n"
-        "uvicorn.run(app,host='127.0.0.1',port=%d,log_level='critical')" % echo])
+        "uvicorn.run(app,host='127.0.0.1',port=%d,log_level='critical')" % port])
+
+
+def _probe(proxy_port, targets, label):
+    """Send each raw target through the proxy at `proxy_port`, read back X-Seen (the path it forwarded or parsed),
+    and flag any case where canon(path) disagrees with canon(what the proxy produced) -- a classification bypass."""
+    import socket
+    findings = []
+    for t in targets:
+        try:
+            s = socket.create_connection(("127.0.0.1", proxy_port), 2)
+            s.sendall(("GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" % t).encode("latin1", "replace"))
+            data = b""
+            while True:
+                b = s.recv(4096)
+                if not b:
+                    break
+                data += b
+            s.close()
+        except OSError:
+            continue
+        seen = None
+        for line in data.split(b"\r\n"):
+            if line.lower().startswith(b"x-seen:"):
+                seen = line.split(b":", 1)[1].strip().decode("latin1")
+        if seen is not None and canon(_path_only(t)) != canon(seen):
+            findings.append(("LIVE", t, "canon(path)=%r but %s produced %r (canon=%r)"
+                             % (canon(_path_only(t)), label, seen, canon(seen))))
+    return findings
+
+
+def _live_nginx(targets):   # pragma: no cover - best-effort, only with nginx installed
+    import shutil
+    import subprocess  # nosec B404
+    import tempfile
+    import time
+    if not shutil.which("nginx"):
+        print("nginx not installed; skipping")
+        return []
+    echo, ng = _free_port(), _free_port()
+    backend = _echo(echo)
     d = tempfile.mkdtemp()
     conf = d + "/n.conf"
     open(conf, "w").write(
         "daemon off; pid %s/p; error_log /dev/null; events{} http{ access_log off;\n"
         "server{ listen 127.0.0.1:%d; location / { proxy_pass http://127.0.0.1:%d; } } }" % (d, ng, echo))
-    nproc = subprocess.Popen(["nginx", "-c", conf, "-p", d])  # nosec B603 B607 - local differential only
-    findings = []
+    nproc = subprocess.Popen(["nginx", "-c", conf, "-p", d])  # nosec B603 B607
     try:
         time.sleep(1.5)
-        for t in targets:
-            try:
-                s = socket.create_connection(("127.0.0.1", ng), 2)
-                s.sendall(("GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" % t).encode("latin1", "replace"))
-                data = b""
-                while True:
-                    b = s.recv(4096)
-                    if not b:
-                        break
-                    data += b
-                s.close()
-            except OSError:
-                continue
-            seen = None
-            for line in data.split(b"\r\n"):
-                if line.lower().startswith(b"x-seen:"):
-                    seen = line.split(b":", 1)[1].strip().decode("latin1")
-            # Compare what Fortress classifies on (canon of the PATH -- never the query, which ASGI splits off)
-            # against canon of the path nginx actually forwarded. A disagreement is a real classification bypass.
-            if seen is not None and canon(_path_only(t)) != canon(seen):
-                findings.append(("LIVE", t, "canon(path)=%r but nginx forwarded %r (canon=%r)"
-                                 % (canon(_path_only(t)), seen, canon(seen))))
+        return _probe(ng, targets, "nginx")
     finally:
         nproc.terminate(); backend.terminate()
-    return findings
+
+
+def _live_go(targets):   # pragma: no cover - best-effort, only with the Go toolchain installed
+    """Differential against Go's net/url path parsing -- a bare http.Handler (no ServeMux, so no redirect
+    cleaning) reports r.URL.EscapedPath(), i.e. how Go re-serialises the request-target it parsed."""
+    import shutil
+    import subprocess  # nosec B404
+    import tempfile
+    import time
+    if not shutil.which("go"):
+        print("go not installed; skipping")
+        return []
+    port = _free_port()
+    d = tempfile.mkdtemp()
+    open(d + "/go.mod", "w").write("module diffgo\n\ngo 1.21\n")
+    open(d + "/main.go", "w").write(
+        'package main\nimport ("net/http";"os")\n'
+        'func main(){ h:=http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){'
+        'w.Header().Set("X-Seen", r.URL.EscapedPath()); w.Write([]byte("x")) });'
+        ' (&http.Server{Addr:"127.0.0.1:"+os.Args[1],Handler:h}).ListenAndServe() }\n')
+    env = dict(os.environ, GOFLAGS="-mod=mod", GOCACHE=d + "/.cache")
+    proc = subprocess.Popen(["go", "run", ".", str(port)], cwd=d, env=env,  # nosec B603 B607
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(8)       # first `go run` compiles
+        return _probe(port, targets, "go net/http")
+    finally:
+        proc.terminate()
+
+
+def _live_envoy(targets):   # pragma: no cover - best-effort, only with docker + the Envoy image
+    import shutil
+    import subprocess  # nosec B404
+    import tempfile
+    import time
+    image = os.getenv("ENVOY_IMAGE", "envoyproxy/envoy:v1.36-latest")
+    if not shutil.which("docker"):
+        print("docker not available; skipping envoy")
+        return []
+    if subprocess.run(["docker", "image", "inspect", image],  # nosec B603 B607
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        print("envoy image %s not present (docker pull it to run); skipping" % image)
+        return []
+    echo, ep = _free_port(), _free_port()
+    backend = _echo(echo)
+    d = tempfile.mkdtemp()
+    open(d + "/envoy.yaml", "w").write(
+        "static_resources:\n listeners:\n - address: {socket_address: {address: 0.0.0.0, port_value: %d}}\n"
+        "   filter_chains:\n   - filters:\n     - name: envoy.filters.network.http_connection_manager\n"
+        "       typed_config:\n"
+        "        \"@type\": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager\n"
+        "        stat_prefix: d\n        route_config:\n         virtual_hosts:\n         - name: v\n"
+        "           domains: [\"*\"]\n           routes:\n           - match: {prefix: \"/\"}\n"
+        "             route: {cluster: e}\n        http_filters:\n        - name: envoy.filters.http.router\n"
+        "          typed_config: {\"@type\": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}\n"
+        " clusters:\n - name: e\n   type: STATIC\n   load_assignment:\n    cluster_name: e\n    endpoints:\n"
+        "    - lb_endpoints:\n      - endpoint: {address: {socket_address: {address: 127.0.0.1, port_value: %d}}}\n"
+        % (ep, echo))
+    cproc = subprocess.Popen(["docker", "run", "--rm", "--network", "host",  # nosec B603 B607
+                              "-v", d + "/envoy.yaml:/c.yaml:ro", image, "-c", "/c.yaml", "--log-level", "error"])
+    try:
+        time.sleep(4)
+        return _probe(ep, targets, "envoy")
+    finally:
+        cproc.terminate(); backend.terminate()
+
+
+_LIVE = {"--live-nginx": _live_nginx, "--live-go": _live_go, "--live-envoy": _live_envoy}
 
 
 def main(argv):
-    live = "--live-nginx" in argv
     seed = int(argv[argv.index("--seed") + 1]) if "--seed" in argv else 1337
     n = int(argv[argv.index("--n") + 1]) if "--n" in argv else 2000
     targets, bugs, info = run(n, seed)
-    live_bugs = _live_nginx(targets) if live else []
+    live_bugs, live_on = [], [flag[len("--live-"):] for flag in _LIVE if flag in argv]
+    for flag, fn in _LIVE.items():
+        if flag in argv:
+            live_bugs += fn(targets)
     for _kind, t, detail in info:
         print("INFO  %-30r %s" % (t, detail))
     for _kind, t, detail in bugs + live_bugs:
         print("BUG   %-30r %s" % (t, detail))
     print("\n%d targets, %d gating bug(s), %d informational ref-divergence(s)%s"
           % (len(targets), len(bugs) + len(live_bugs), len(info),
-             " (live nginx)" if live else ""))
+             (" (live: %s)" % ",".join(live_on)) if live_on else ""))
     return 1 if (bugs or live_bugs) else 0
 
 

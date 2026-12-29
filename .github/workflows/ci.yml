@@ -548,3 +548,17 @@ jobs:
       - name: Logs
         if: always()
         run: for c in $(docker ps -aq --filter label=com.docker.compose.project=qs); do docker logs "$c" 2>&1 | tail -50; done
+
+  # Non-required: end-to-end proxy-chain differential -- the smuggling/desync corpus through REAL nginx and Go
+  # net/http, asserting canon() agrees with what each actually forwards/parses (a disagreement is a bypass).
+  proxy-diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx-light golang-go
+      - run: pip install -r requirements.txt
+      - run: SERVER_SECRET=ci-proxydiff-secret-0123456789abcdef ALLOWED_HOSTS=127.0.0.1 python -m tools.diff_fuzz --live-nginx --live-go --n 3000

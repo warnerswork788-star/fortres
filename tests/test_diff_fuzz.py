@@ -47,3 +47,27 @@ def test_live_nginx_proxy_chain_no_divergence():
         pytest.skip("nginx not installed")
     findings = diff_fuzz._live_nginx(list(diff_fuzz.CORPUS))
     assert findings == [], findings
+
+
+def test_live_go_proxy_chain_no_divergence():
+    # Differential against Go's net/url path parsing. Skips where the Go toolchain isn't installed.
+    import shutil
+    if not shutil.which("go"):
+        import pytest
+        pytest.skip("go toolchain not installed")
+    assert diff_fuzz._live_go(list(diff_fuzz.CORPUS)) == []
+
+
+def test_live_envoy_proxy_chain_no_divergence():
+    # Differential through a real Envoy (docker image). Skips unless docker + the pinned image are present.
+    import shutil
+    import subprocess
+    if not shutil.which("docker"):
+        import pytest
+        pytest.skip("docker not available")
+    img = os.environ.get("ENVOY_IMAGE", "envoyproxy/envoy:v1.36-latest")
+    if subprocess.run(["docker", "image", "inspect", img], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode != 0:
+        import pytest
+        pytest.skip("envoy image not present")
+    assert diff_fuzz._live_envoy(list(diff_fuzz.CORPUS)) == []
