@@ -636,7 +636,7 @@ def test_header_parsing():
 def test_hostname_and_canon():
     assert FH.hostname("[::1]:8080") == "[::1]"
     assert FH.hostname("Example.COM.:443") == "example.com"
-    assert FH.canon("/a%252525") == "/a%25"                     # decoded exactly twice
+    assert FH.canon("/a%252525") == "/a%"                       # decoded to a fixed point (%2525->%25->%)
     assert FH.canon("/A/./b/../%252egit/") == "/a/.git"
     # servlet containers drop ;matrix params before routing, so canon must too or /login;x dodges is_login
     assert FH.canon("/login;jsessionid=abc") == "/login"
