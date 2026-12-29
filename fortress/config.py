@@ -236,6 +236,15 @@ NOTES_TOTAL = _int("NOTES_TOTAL", 100000, 1)
 NOTES_PER_IP_HOUR = _int("NOTES_PER_IP_HOUR", 300, 1)
 STORE_KIND = os.getenv("STORE", "").lower()
 STORE_TIMEOUT = _int("STORE_TIMEOUT", 2, 1, 60)       # seconds a store call may take before failing closed (503)
+# Store circuit breaker: after STORE_CB_FAILS consecutive store failures a worker short-circuits store calls for
+# STORE_CB_COOLDOWN seconds (serving the FAIL_OPEN/closed decision locally) instead of making every request pay
+# STORE_TIMEOUT against a dead backend and hammering it -- so a Redis blip degrades gracefully, per worker,
+# without a thundering herd. A probe after the cooldown closes the breaker on first success. 0 disables.
+STORE_CB_FAILS = _int("STORE_CB_FAILS", 5, 0, 1000)
+try:
+    STORE_CB_COOLDOWN = float(os.environ.get("STORE_CB_COOLDOWN", "3"))
+except ValueError:
+    STORE_CB_COOLDOWN = 3.0
 MAX_CHALLENGE_LEN = 256
 HEADER_TIMEOUT = _int("HEADER_TIMEOUT", 10, 1, 300)      # seconds to send a complete request head
 BODY_TIMEOUT = _int("BODY_TIMEOUT", 10, 1, 300)          # max seconds between request body chunks

@@ -8,7 +8,8 @@ import sqlite3
 import sys
 import threading
 import time
-from .config import (APP_DB, NOTES_PER_OWNER, NOTES_TOTAL, STORE_KIND, STORE_PATH, STORE_TIMEOUT, log)
+from .config import (APP_DB, NOTES_PER_OWNER, NOTES_TOTAL, STORE_CB_COOLDOWN, STORE_CB_FAILS, STORE_KIND,
+                     STORE_PATH, STORE_TIMEOUT, log)
 
 class StoreDown(Exception):
     """Raised for any backend failure, so 'fail open' can never cover logic bugs."""
@@ -430,6 +431,19 @@ class Guarded:
 
     def __init__(self, inner):
         self.i = inner
+        self._cb_fails = 0            # consecutive store failures (per worker process)
+        self._cb_open_until = 0.0     # monotonic time until which the breaker short-circuits
+
+    def breaker_state(self):
+        """Circuit-breaker state for selfcheck/metrics: open (short-circuiting), half-open (cooldown elapsed,
+        probing), or closed (healthy). Disabled (STORE_CB_FAILS=0) always reports closed."""
+        if not STORE_CB_FAILS:
+            return "closed"
+        if time.monotonic() < self._cb_open_until:
+            return "open"
+        if self._cb_fails >= STORE_CB_FAILS:
+            return "half-open"
+        return "closed"
 
     def __getattr__(self, name):
         fn = getattr(self.i, name)
@@ -445,9 +459,21 @@ class Guarded:
                         a = ([(op[0], p + op[1]) + tuple(op[2:]) for op in a[0]],) + a[1:]
                     else:
                         a = (p + a[0],) + a[1:]
+            # Circuit breaker: once the store has failed STORE_CB_FAILS times in a row, short-circuit for a
+            # cooldown instead of making every request pay STORE_TIMEOUT against a dead backend (and hammering
+            # it). The fast StoreDown is handled exactly like any other store outage (FAIL_OPEN decides), so a
+            # Redis blip degrades gracefully per-worker without a thundering herd. A probe after the cooldown
+            # (half-open) closes the breaker on the first success.
+            if STORE_CB_FAILS and time.monotonic() < self._cb_open_until:
+                raise StoreDown("circuit breaker open")
             try:        # a hung store must not hold requests (and connections) open: fail closed, fast
-                return await asyncio.wait_for(fn(*a, **k), STORE_TIMEOUT)
+                r = await asyncio.wait_for(fn(*a, **k), STORE_TIMEOUT)
+                self._cb_fails = 0        # success closes the breaker
+                return r
             except Exception as e:
+                self._cb_fails += 1
+                if STORE_CB_FAILS and self._cb_fails >= STORE_CB_FAILS:
+                    self._cb_open_until = time.monotonic() + STORE_CB_COOLDOWN
                 raise StoreDown(str(e)) from e
         return call
 

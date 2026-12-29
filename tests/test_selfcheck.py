@@ -25,6 +25,7 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert j["ok"] is True
     c = j["components"]
     assert c["store"] == "ok"
+    assert c["store_breaker"] in ("closed", "half-open", "open")   # store circuit breaker (degrade-safe)
     assert c["signing_keys"] >= 1
     assert "multi_tenant" in c and "tenants" in c
     # newer subsystems are reported:

@@ -84,6 +84,7 @@ async def admin(scope, receive, send, admin_ip):
                 await store.delete("__selfcheck__")
             except StoreDown:
                 comp["store"] = "down"
+            comp["store_breaker"] = store.breaker_state()               # closed|half-open|open (degrade-safe)
             comp["signing_keys"] = len(SECRETS)
             comp["gateway_mode"] = GATEWAY
             comp["fips"] = "on" if FIPS_MODE else "off"                          # FIPS-approved algorithms only
