@@ -28,3 +28,14 @@ outage never silently flips a protected route open.
 Automated weekly fault injection — killing Redis mid-flight, clock skew on JWT/DPoP/epoch checks, DNS blackholes
 on egress, disk-full on the audit log — with published recovery metrics is the next step (`docs/SOAK_PLAN.md`).
 The invariants above are unit/integration-tested today; the *continuous* chaos CI is not yet wired.
+
+## Store circuit breaker (degrade-safe, per worker)
+
+A store outage no longer makes every request pay `STORE_TIMEOUT`. After `STORE_CB_FAILS` (default 5) consecutive
+store failures, a worker **opens a circuit breaker** for `STORE_CB_COOLDOWN` seconds (default 3): store calls
+short-circuit to a fast `StoreDown` instead of waiting the timeout and hammering the dead backend. The fast
+`StoreDown` is handled exactly like any other store outage — `FAIL_OPEN` decides degrade-safe (allow, counters
+skipped) vs fail-closed (503) — so a Redis blip degrades gracefully **per worker, without a thundering herd**.
+After the cooldown the breaker goes **half-open**; the first successful probe **closes** it. `selfcheck` reports
+`store_breaker: closed|half-open|open`; set `STORE_CB_FAILS=0` to disable. This bounds the blast radius of a
+store partition to one timeout per worker per cooldown window, not one per request.
