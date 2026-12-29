@@ -16,7 +16,7 @@ from .config import (ADMIN_PATH, SCIM_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPE
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT, JA4_UA_CHECK,
-    CLIENT_INTEGRITY,
+    CLIENT_INTEGRITY, RISK_SCORING,
     TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, ID_COOKIE_NAME, DPOP_COOKIE, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, security_event, store_down)
 
@@ -49,6 +49,7 @@ from . import scim as _scim
 from . import tracing as _tracing
 from . import fingerprint as _fingerprint
 from . import client_integrity as _client_integrity
+from . import risk as _risk
 from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
 from .admin_api import (_in_nets, admin)
@@ -283,15 +284,30 @@ class Fortress:
         # JA4<->UA consistency: a browser User-Agent whose TLS fingerprint isn't a browser's (headless Python/Go/
         # curl) gets the HARDER (appeal-level) challenge -- friction, never a block, so a false positive only
         # costs a tougher puzzle. Needs the terminator to pass the client JA4 in JA4_HEADER.
-        if JA4_UA_CHECK and not sid and _fingerprint.ja4_ua_mismatch(h, _fingerprint.attested_ja4(h)):
-            ctx["appeal"] = True
-            METRICS.inc("fortress_ja4_ua_mismatch_total")
-
-        # Browser client-integrity: a client the JS collector scored as automation gets the HARDER (appeal-level)
-        # challenge for its unauthenticated requests -- friction, never a block (same contract as JA4<->UA).
-        if CLIENT_INTEGRITY and not sid and await _client_integrity.is_flagged(ip):
-            ctx["appeal"] = True
-            METRICS.inc("fortress_client_integrity_bot_total")
+        # Risk-scored friction budget (opt-in): compose the soft signals + route sensitivity into one tier, so a
+        # read stays cheap but auth/write/export with bot/JA4/hosting/feed signals escalates to appeal-level PoW.
+        if RISK_SCORING and not sid:
+            mm = bool(JA4_UA_CHECK and _fingerprint.ja4_ua_mismatch(h, _fingerprint.attested_ja4(h)))
+            bot = bool(CLIENT_INTEGRITY and await _client_integrity.is_flagged(ip))
+            if mm:
+                METRICS.inc("fortress_ja4_ua_mismatch_total")
+            if bot:
+                METRICS.inc("fortress_client_integrity_bot_total")
+            a = _risk.assess(bot=bot, ja4_mismatch=mm, hosting=(owner_verdict(exact) == "hosting"),
+                             feed_bad=bool(Feeds.blocked(exact)), has_session=False,
+                             sensitivity=_risk.sensitivity_from_config(path, method))
+            METRICS.inc("fortress_risk_tier_total", tier=a["tier"])
+            if a["tier"] == "high":
+                ctx["appeal"] = True
+        elif not sid:
+            if JA4_UA_CHECK and _fingerprint.ja4_ua_mismatch(h, _fingerprint.attested_ja4(h)):
+                ctx["appeal"] = True
+                METRICS.inc("fortress_ja4_ua_mismatch_total")
+            # Browser client-integrity: a client the JS collector scored as automation gets the HARDER
+            # (appeal-level) challenge for its unauthenticated requests -- friction, never a block.
+            if CLIENT_INTEGRITY and await _client_integrity.is_flagged(ip):
+                ctx["appeal"] = True
+                METRICS.inc("fortress_client_integrity_bot_total")
 
         p = canon(path)
         if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
