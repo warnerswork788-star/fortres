@@ -1,0 +1,153 @@
+"""Fortress load-test harness -- throughput + latency percentiles under concurrency.
+
+Self-contained (asyncio + httpx; no external load tool needed). Two modes:
+  * --url http://host:port   drive an already-running Fortress over real HTTP (realistic numbers);
+  * --asgi                   drive the ASGI app IN-PROCESS via httpx (no socket -- deterministic, CI-safe);
+  * (default, no --url)      boot a local `uvicorn fortress_app:app` on an ephemeral port and drive that.
+
+Reports requests, wall time, throughput (req/s), error rate, latency p50/p90/p95/p99/max (ms) and a status
+histogram, as a human table and (with --json) a machine-readable blob.
+
+IMPORTANT (honesty): numbers are RELATIVE to the machine they run on -- a shared sandbox is not a benchmark host.
+Use this to compare configs / spot regressions, and to produce ABSOLUTE figures run it on a fixed, known,
+isolated host (see docs/LOADTEST.md). This does not publish numbers.
+
+  python -m tools.loadtest --asgi --duration 3 --concurrency 32 --path /.fortress/healthz --json
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+
+
+def _percentile(sorted_ms, q):
+    if not sorted_ms:
+        return 0.0
+    i = min(len(sorted_ms) - 1, int(q * len(sorted_ms)))
+    return sorted_ms[i]
+
+
+async def _run(client, path, duration, concurrency):
+    stop = time.monotonic() + duration
+    lat_ms: list[float] = []
+    status: dict[int, int] = {}
+    errors = 0
+
+    async def worker():
+        nonlocal errors
+        while time.monotonic() < stop:
+            t0 = time.perf_counter()
+            try:
+                r = await client.get(path)
+                lat_ms.append((time.perf_counter() - t0) * 1000.0)
+                status[r.status_code] = status.get(r.status_code, 0) + 1
+            except Exception:                       # noqa: BLE001 - count transport errors, keep going
+                errors += 1
+
+    try:                                            # warm up (app/lifespan/connection) so cold start isn't an outlier
+        await client.get(path)
+    except Exception:                               # noqa: BLE001  # nosec B110 - warmup failure is irrelevant; timed loop records real errors
+        pass
+    t_start = time.monotonic()
+    await asyncio.gather(*[worker() for _ in range(concurrency)])
+    wall = time.monotonic() - t_start
+    lat_ms.sort()
+    n = len(lat_ms)
+    return {
+        "requests": n, "errors": errors, "wall_s": round(wall, 3),
+        "throughput_rps": round(n / wall, 1) if wall else 0.0,
+        "error_rate": round(errors / (n + errors), 4) if (n + errors) else 0.0,
+        "latency_ms": {"p50": round(_percentile(lat_ms, 0.50), 2), "p90": round(_percentile(lat_ms, 0.90), 2),
+                       "p95": round(_percentile(lat_ms, 0.95), 2), "p99": round(_percentile(lat_ms, 0.99), 2),
+                       "max": round(lat_ms[-1], 2) if lat_ms else 0.0},
+        "status": {str(k): v for k, v in sorted(status.items())},
+    }
+
+
+async def _with_asgi(path, duration, concurrency):
+    import httpx
+
+    os.environ.setdefault("SERVER_SECRET", "loadtest-fortress-secret-0123456789abcdef")
+    os.environ.setdefault("ALLOWED_HOSTS", "*")
+    from fortress_app import app
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://lt.local", timeout=10) as c:
+        return await _run(c, path, duration, concurrency)
+
+
+async def _with_url(url, path, duration, concurrency):
+    import httpx
+
+    async with httpx.AsyncClient(base_url=url, timeout=10, verify=False) as c:  # nosec B501 - local load test
+        return await _run(c, path, duration, concurrency)
+
+
+def run(url=None, asgi=False, path="/.fortress/healthz", duration=3.0, concurrency=16):
+    """Programmatic entry (used by tests). Returns the report dict."""
+    if asgi or (url is None):
+        if url is None and not asgi:
+            raise ValueError("pass --url or --asgi (no auto-boot from the programmatic entry)")
+        return asyncio.run(_with_asgi(path, duration, concurrency))
+    return asyncio.run(_with_url(url, path, duration, concurrency))
+
+
+def _format(rep, cfg):
+    la = rep["latency_ms"]
+    return (
+        "Fortress load test  (%s, %gs wall)\n" % (cfg, rep["wall_s"]) +
+        "  requests      %d  (errors %d, error-rate %.2f%%)\n" % (rep["requests"], rep["errors"], rep["error_rate"] * 100) +
+        "  throughput    %.1f req/s\n" % rep["throughput_rps"] +
+        "  latency ms    p50 %.2f  p90 %.2f  p95 %.2f  p99 %.2f  max %.2f\n"
+        % (la["p50"], la["p90"], la["p95"], la["p99"], la["max"]) +
+        "  status        %s\n" % rep["status"] +
+        "  NOTE: relative to THIS host; not a published benchmark (see docs/LOADTEST.md).")
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="loadtest")
+    ap.add_argument("--url", default=None)
+    ap.add_argument("--asgi", action="store_true")
+    ap.add_argument("--path", default="/.fortress/healthz")
+    ap.add_argument("--duration", type=float, default=3.0)
+    ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+
+    booted = None
+    url = a.url
+    if not a.asgi and url is None:
+        import socket
+        import subprocess  # nosec B404 - boots a local uvicorn for the benchmark
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+        env = dict(os.environ, SERVER_SECRET=os.environ.get("SERVER_SECRET", "loadtest-fortress-secret-0123456789abcdef"),
+                   ALLOWED_HOSTS="*")
+        booted = subprocess.Popen([sys.executable, "-m", "uvicorn", "fortress_app:app",  # nosec B603 B607
+                                   "--host", "127.0.0.1", "--port", str(port), "--log-level", "error"], env=env)
+        url = "http://127.0.0.1:%d" % port
+        for _ in range(50):
+            try:
+                import httpx
+                if httpx.get(url + "/.fortress/readyz", timeout=1).status_code in (200, 503):
+                    break
+            except Exception:       # noqa: BLE001
+                time.sleep(0.2)
+    try:
+        rep = run(url=url, asgi=a.asgi, path=a.path, duration=a.duration, concurrency=a.concurrency)
+    finally:
+        if booted:
+            booted.terminate()
+    cfg = "asgi" if a.asgi else url
+    if a.json:
+        print(json.dumps({"config": {"mode": cfg, "path": a.path, "duration_s": a.duration,
+                                     "concurrency": a.concurrency}, "result": rep}, indent=2))
+    else:
+        print(_format(rep, cfg))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
