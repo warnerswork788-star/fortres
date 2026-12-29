@@ -36,6 +36,8 @@ def test_bad_profile_name_refused():
 
 
 def test_edge_lite_refuses_oidc():
+    import pytest
+    pytest.importorskip("authlib")   # without authlib, config exits on OIDC before the profile check runs
     rc, err = _import({"FORTRESS_PROFILE": "edge-lite", "OIDC_ISSUER": "https://idp.example.com",
                        "OIDC_CLIENT_ID": "c", "OIDC_CLIENT_SECRET": "s",
                        "OIDC_REDIRECT_URL": "https://x/.fortress/oidc/callback"})
@@ -59,6 +61,8 @@ def test_edge_lite_allows_bot_defense_features():
 
 
 def test_iap_allows_oidc_but_refuses_multi_tenant():
+    import pytest
+    pytest.importorskip("authlib")   # the "allows OIDC" half needs authlib present to validate OIDC config
     rc, err = _import({"FORTRESS_PROFILE": "iap", "OIDC_ISSUER": "https://idp.example.com",
                        "OIDC_CLIENT_ID": "c", "OIDC_CLIENT_SECRET": "s",
                        "OIDC_REDIRECT_URL": "https://x/.fortress/oidc/callback"})
