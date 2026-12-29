@@ -36,3 +36,14 @@ def test_canon_is_idempotent_and_clean_on_corpus():
 
 def test_main_runs_and_exits_zero():
     assert diff_fuzz.main(["--n", "500"]) == 0     # no gating bugs -> exit 0
+
+
+def test_live_nginx_proxy_chain_no_divergence():
+    # Proxy-chain differential: send the corpus through a REAL nginx -> echo and assert canon() agrees with the
+    # path nginx forwards (no parser disagreement a smuggler could exploit). Skips where nginx isn't installed.
+    import shutil
+    if not shutil.which("nginx"):
+        import pytest
+        pytest.skip("nginx not installed")
+    findings = diff_fuzz._live_nginx(list(diff_fuzz.CORPUS))
+    assert findings == [], findings
