@@ -16,7 +16,7 @@ from .config import (ADMIN_PATH, SCIM_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPE
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
     SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT, JA4_UA_CHECK,
-    CLIENT_INTEGRITY, RISK_SCORING,
+    CLIENT_INTEGRITY, RISK_SCORING, AI_SCRAPER_POLICY, AI_SCRAPER_UAS, AI_SCRAPER_RATE, AI_SCRAPER_TARPIT,
     TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, ID_COOKIE_NAME, DPOP_COOKIE, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, security_event, store_down)
 
@@ -50,6 +50,7 @@ from . import tracing as _tracing
 from . import fingerprint as _fingerprint
 from . import client_integrity as _client_integrity
 from . import risk as _risk
+from . import crawlers as _crawlers
 from .crawlers import (crawler_claim, verified_crawler)
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
 from .admin_api import (_in_nets, admin)
@@ -342,6 +343,25 @@ class Fortress:
         if suspicious(path) or suspicious(h.get("x-query", "")):
             await hit(3, "suspicious-pattern")
             return 400, "Bad request."
+
+        # AI training / RAG scrapers: a distinct, self-identifying policy class (not verified search, not generic
+        # bots). Govern on their own terms -- allow / rate-limit / tarpit / block -- per AI_SCRAPER_POLICY.
+        if AI_SCRAPER_POLICY != "off" and path not in (HEALTH, READY):
+            ai = _crawlers.ai_scraper_claim(ua, AI_SCRAPER_UAS)
+            if ai:
+                ctx["ai_scraper"] = ai
+                if AI_SCRAPER_POLICY == "block":
+                    METRICS.inc("fortress_ai_scraper_total", name=ai, action="block")
+                    return 403, "Automated AI access not permitted."
+                if AI_SCRAPER_POLICY == "limit":
+                    if await S(store.incr("ai:%s:%s" % (ai, ip), 60), 0) > AI_SCRAPER_RATE:
+                        METRICS.inc("fortress_ai_scraper_total", name=ai, action="limit")
+                        return 429, "Rate limit (AI scraper).", 60
+                elif AI_SCRAPER_POLICY == "tarpit":
+                    METRICS.inc("fortress_ai_scraper_total", name=ai, action="tarpit")
+                    await asyncio.sleep(AI_SCRAPER_TARPIT)
+                else:
+                    METRICS.inc("fortress_ai_scraper_total", name=ai, action="allow")
 
         if path not in PUBLIC and not open_path:
             # Your app's own forms can't send our CSRF header; there, forced requests are refused above instead.

@@ -211,6 +211,21 @@ RISK_HIGH = _int("RISK_HIGH", 70, 1, 1000)        # score at/above which frictio
 RISK_ELEVATED = _int("RISK_ELEVATED", 40, 1, 1000)   # score at/above which the tier is 'elevated'
 RISK_EXPORT_PATHS = tuple(x.strip().lower() for x in os.getenv("RISK_EXPORT_PATHS", "").split(",") if x.strip())
 
+# AI training / RAG scrapers as their own policy class (fortress/crawlers.py::ai_scraper_claim). These bots
+# self-identify by User-Agent; govern them on their own terms instead of a generic bot block. off (default, no
+# change) | allow (let through, skip bot friction) | limit (AI_SCRAPER_RATE requests/min per IP, else 429) |
+# tarpit (delay AI_SCRAPER_TARPIT seconds) | block (403). AI_SCRAPER_UAS extends the built-in token list.
+AI_SCRAPER_POLICY = os.getenv("AI_SCRAPER_POLICY", "off").strip().lower()
+if AI_SCRAPER_POLICY not in ("off", "allow", "limit", "tarpit", "block"):
+    sys.exit("AI_SCRAPER_POLICY must be off|allow|limit|tarpit|block.")
+AI_SCRAPER_UAS = tuple(x.strip() for x in os.getenv("AI_SCRAPER_UAS", "").split(",") if x.strip())
+AI_SCRAPER_RATE = _int("AI_SCRAPER_RATE", 60, 1, 100000)     # requests/min/IP for the 'limit' policy
+try:
+    AI_SCRAPER_TARPIT = float(os.environ.get("AI_SCRAPER_TARPIT", "1.0"))
+except ValueError:
+    AI_SCRAPER_TARPIT = 1.0
+AI_SCRAPER_TARPIT = max(0.0, min(AI_SCRAPER_TARPIT, 30.0))
+
 # Browser client-integrity signals (fortress/client_integrity.py). When on, Fortress serves a tiny collector at
 # <SEC>/ci.js that posts passive automation/headless tells to <SEC>/ci; a likely-automation verdict RAISES
 # challenge friction (a harder PoW) for that client's unauthenticated requests -- never a hard block. Heuristic,
