@@ -596,6 +596,30 @@ POLICY = bool(POLICY_FILE)
 POLICY_DEFAULT = os.getenv("POLICY_DEFAULT", "allow").strip().lower()
 POLICY_GROUPS_CLAIM = os.getenv("POLICY_GROUPS_CLAIM", "groups").strip() or "groups"
 POLICY_ROLES_CLAIM = os.getenv("POLICY_ROLES_CLAIM", "roles").strip() or "roles"
+
+# --- Deployment profiles ---------------------------------------------------------------------------------------
+# Explicit minimal profiles so an operator carries only the risk they need. A profile REFUSES to start if a
+# feature outside it is switched on -- the active surface is bounded by configuration, not just left off by
+# default. Enforced here for the config-level feature flags; SCIM/CAE are gated transitively (they need OIDC).
+#   full      (default)  everything is permitted.
+#   edge-lite            bot-defense CDN edge only: NO identity/access stack (OIDC, MFA, policy, DPoP),
+#                        NO multi-tenancy/metering/control-plane. Keeps challenge/PoW, bans, crawler checks,
+#                        fingerprinting, egress guard, SIEM, audit, redaction, stream guard.
+#   iap                  identity-aware proxy: identity + access stack ON, but single-tenant (NO multi-tenancy).
+FORTRESS_PROFILE = os.getenv("FORTRESS_PROFILE", "full").strip().lower() or "full"
+if FORTRESS_PROFILE not in ("full", "edge-lite", "iap"):
+    sys.exit("FORTRESS_PROFILE must be 'full', 'edge-lite' or 'iap'.")
+_PROFILE_FORBIDS = {
+    "edge-lite": [("OIDC (OIDC_ISSUER)", OIDC), ("MFA/TOTP (TOTP_PATHS)", bool(TOTP_PATHS)),
+                  ("MFA/WebAuthn (WEBAUTHN_RP_ID)", WEBAUTHN), ("policy (POLICY_FILE)", POLICY),
+                  ("DPoP (DPOP_PATHS)", bool(DPOP_PATHS)), ("multi-tenancy (MULTI_TENANT)", MULTI_TENANT)],
+    "iap": [("multi-tenancy (MULTI_TENANT)", MULTI_TENANT)],
+    "full": [],
+}
+_profile_violations = [name for name, on in _PROFILE_FORBIDS[FORTRESS_PROFILE] if on]
+if _profile_violations:
+    sys.exit("FORTRESS_PROFILE=%s does not include: %s. Unset them, or use FORTRESS_PROFILE=full."
+             % (FORTRESS_PROFILE, ", ".join(_profile_violations)))
 ID_COOKIE_NAME = "__Host-zt_id" if COOKIE_SECURE else "zt_id"
 ID_COOKIE_TTL = _int("ID_COOKIE_TTL", SESSION_TTL, 60)
 if POLICY:

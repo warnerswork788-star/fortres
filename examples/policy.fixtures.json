@@ -1,0 +1,10 @@
+[
+  {"path": "/health", "method": "GET", "identity": null, "expect": "allow"},
+  {"path": "/", "identity": null, "expect": "deny"},
+  {"path": "/", "identity": {"sub": "u1", "email": "a@acme.com"}, "expect": "allow"},
+  {"path": "/admin", "identity": {"email": "a@acme.com", "groups": ["admins"]}, "expect": "allow"},
+  {"path": "/admin", "identity": {"email": "a@other.com", "groups": ["admins"]}, "expect": "deny"},
+  {"path": "/admin", "identity": {"email": "a@acme.com", "groups": ["staff"]}, "expect": "deny"},
+  {"path": "/reports", "method": "GET", "identity": {"sub": "u2", "roles": ["analyst"]}, "expect": "allow"},
+  {"path": "/reports", "method": "GET", "identity": {"sub": "u3", "roles": ["viewer"]}, "expect": "deny"}
+]

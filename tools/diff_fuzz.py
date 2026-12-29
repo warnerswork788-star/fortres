@@ -29,6 +29,11 @@ CORPUS = [
     "/foo%2Fbar", "/foo%255cbar", "/foo\\bar", "/./%2e/./", "/..%2f..%2fetc/passwd", "/admin%00.php",
     "/admin%09", "/admin%20", "/trap/%2e", "/%41dmin", "/a/b/c/../../../../etc", "/LOGIN;X=Y/../admin",
     "/app/..;/admin", "/%u002e%u002e/admin", "/.%2e/.%2e/admin", "/foo?a=../b", "/foo#/../bar",
+    # smuggling / desync / ambiguous-separator corpus (through a real proxy with --live-nginx)
+    "/admin/./", "/admin/.", "//admin", "/%2e/admin", "/a/%2e%2e/%2e%2e/admin", "/a/..%2F..%2Fadmin",
+    "/a%2f%2e%2e%2fadmin", "/%2e%2e%2f%2e%2e%2fadmin", "/login%2f..%2fadmin", "/login/..%5cadmin",
+    "/login/..%255cadmin", "/.%2F.%2Fadmin", "/admin%2e", "/admin.", "/admin%20/", "/admin/%2e%2e/login",
+    "/ADMIN/../Login", "/a/b/%2e%2e/%2e%2e/%2e%2e/admin", "/%2f%2fadmin", "/login;a=1;b=2/../admin",
 ]
 
 
@@ -42,9 +47,10 @@ def backend_model(target):
 
 
 def _path_only(target):
-    """canon() is only ever handed scope['path'] -- never the query/fragment (ASGI splits them off). Mirror that
-    so the harness doesn't invent false divergences from '?a=..' or '#...'."""
-    return target.split("?", 1)[0].split("#", 1)[0]
+    """canon() is only ever handed scope['path'] -- the query is split off by ASGI, so drop it. A '#' is NOT a
+    fragment on the wire (fragments never leave the browser); if it appears in a raw request target the server
+    receives it as a literal path character, so it is kept."""
+    return target.split("?", 1)[0]
 
 
 # GATING invariants: structural properties canon() must satisfy for EVERY input, or trap/login matching is
@@ -136,9 +142,11 @@ def _live_nginx(targets):   # pragma: no cover - best-effort, only with --live-n
             for line in data.split(b"\r\n"):
                 if line.lower().startswith(b"x-seen:"):
                     seen = line.split(b":", 1)[1].strip().decode("latin1")
-            if seen is not None and canon(t) != canon(seen):
-                findings.append(("LIVE", t, "canon(raw)=%r but nginx forwarded %r (canon=%r)"
-                                 % (canon(t), seen, canon(seen))))
+            # Compare what Fortress classifies on (canon of the PATH -- never the query, which ASGI splits off)
+            # against canon of the path nginx actually forwarded. A disagreement is a real classification bypass.
+            if seen is not None and canon(_path_only(t)) != canon(seen):
+                findings.append(("LIVE", t, "canon(path)=%r but nginx forwarded %r (canon=%r)"
+                                 % (canon(_path_only(t)), seen, canon(seen))))
     finally:
         nproc.terminate(); backend.terminate()
     return findings
