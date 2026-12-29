@@ -1,0 +1,45 @@
+# Load testing
+
+Fortress ships a self-contained harness plus standard k6 / wrk scripts.
+
+> **Honesty first.** Load numbers are **relative to the machine** that runs them. A shared container is **not** a
+> benchmark host. Use these to **compare configs and catch regressions**; for **absolute, publishable** figures
+> run on a fixed, known, isolated host (pinned CPU/RAM, nothing else contending) and report that host's spec.
+> Fortress does not publish numbers it cannot reproduce.
+
+## 1. Built-in harness (no external tool) — `tools/loadtest.py`
+```
+# raw gate throughput, in-process (deterministic, CI-safe)
+python -m tools.loadtest --asgi --duration 5 --concurrency 32 --path /.fortress/healthz --json
+
+# against a running instance over real HTTP
+python -m tools.loadtest --url http://127.0.0.1:8000 --duration 30 --concurrency 100 --path /
+
+# no --url and no --asgi: boots a local `uvicorn fortress_app:app` and drives it
+python -m tools.loadtest --duration 10 --concurrency 64
+```
+Reports requests, throughput (req/s), error rate, latency **p50/p90/p95/p99/max** and a **status histogram**.
+
+**Interpreting the status mix:** a single client IP hammering Fortress will quickly see `429`/`403` — that is the
+**per-source abuse defense working as designed**, not an error. So a single-source run measures the **gate's
+decision/reject throughput under flood**, which is exactly what you want to size for a volumetric attack. To
+measure the **success path** (`200`s), drive it the way real traffic arrives: many source IPs (k6/distributed) or
+authenticated sessions, and point `--path` at a route your policy allows.
+
+## 2. k6 (recommended for a fixed host) — `deploy/loadtest/fortress.js`
+```
+k6 run -e TARGET=https://fortress.example -e PATH=/.fortress/healthz \
+       -e VUS=200 -e HOLD=2m -e MAX_P95_MS=250 deploy/loadtest/fortress.js
+```
+k6's virtual users come from many connections, avoiding the single-source abuse trip, and the run **fails** if
+p95 latency or the error rate breach the thresholds — drop it into CI against a staging host for SLO gating.
+
+## 3. wrk — `deploy/loadtest/fortress.lua`
+```
+FORTRESS_PATH=/.fortress/healthz wrk -t4 -c100 -d30s -s deploy/loadtest/fortress.lua https://fortress.example
+```
+
+## What to measure
+- **Reject throughput** under single-source flood (abuse path) — the built-in harness, one source.
+- **Success throughput + latency** under realistic distributed load — k6 with many VUs against a staging host.
+- **Regression gating** — same config, same host, compare runs; fail CI on a p95/error-rate regression.
