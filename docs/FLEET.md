@@ -69,3 +69,28 @@ GitOps / ConfigMaps / shared volumes. A **central control-plane server** (a web 
 store, push orchestration, a fleet health dashboard) is a separate product and is intentionally **not** built
 into the gateway — the deliberate "integrate, don't reinvent" choice. The pieces here are what make that
 external tooling (or plain GitOps) able to drive a Fortress fleet safely.
+
+## Canary rollout with auto-rollback (`tools/rollout.py`)
+
+Signed, epoch-fenced bundles make a change *authentic*; this makes rolling it out *safe*. Promote a candidate,
+watch Fortress's own metrics for a short window, and auto-roll-back if the gate's health regresses:
+
+```
+python -m tools.rollout --metrics-url http://edge:9/.fortress/metrics \
+    --promote-cmd 'kubectl set image deploy/fortress fortress=...:NEW' \
+    --rollback-cmd 'kubectl rollout undo deploy/fortress' \
+    [--window 60] [--poll 5] [--max-5xx 0.02] [--deny-factor 3.0] [--metrics-token T]
+```
+
+It snapshots a baseline, runs `--promote-cmd`, then polls `/metrics` every `--poll` s for `--window` s and
+compares cumulative deltas to the baseline. It **rolls back** (runs `--rollback-cmd`, exits non-zero) on the
+first breach: **5xx rate** over the window `> --max-5xx`, a **policy-deny spike** (`> --deny-factor ×` the
+baseline deny rate), or any **security-store errors** appearing after the promote. A quiet window (too few new
+requests) is never judged, so low traffic can't trip it.
+
+**Important:** the epoch fence refuses an *older* epoch, so your `--rollback-cmd` must re-apply the last-good
+config as a **new, higher** epoch (e.g. redeploy the previous image, or re-sign the known-good bundle at
+epoch+1) — not replay the old bundle. **Honest scope:** metrics-driven and side-effect-free except the two
+commands you supply; it reads the counters Fortress already exposes (`fortress_requests_total`,
+`fortress_store_errors_total`). It is not itself an orchestrator — it drives yours (kubectl, a deploy script,
+the admin API) through the promote/rollback hooks.
