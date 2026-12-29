@@ -70,6 +70,8 @@ jobs:
       - run: |
           EVIDENCE_SIGNING_KEY=ci-evidence-key-0123456789abcdef python -m tools.evidence_bundle build --out /tmp/evidence.json
           EVIDENCE_SIGNING_KEY=ci-evidence-key-0123456789abcdef python -m tools.evidence_bundle verify /tmp/evidence.json
+      # Threat-model assumptions ledger: every "enforced" claim must still point to a real module + test.
+      - run: python -m tools.assumptions check
       # Policy test: the shipped example policy must keep behaving as its fixtures document.
       - run: SERVER_SECRET=ci-policy-secret-0123456789abcdefghij ALLOWED_HOSTS=127.0.0.1 python -m tools.policy_check test examples/policy.example.json examples/policy.fixtures.json
       - run: pip-audit -r requirements.txt
