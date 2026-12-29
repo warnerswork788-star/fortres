@@ -183,9 +183,9 @@ relates to what exists and whether it fits the current architecture.
   `canon()` (idempotent, lowercased, no `;`/`//`/`\` residue) over a large crafted+random corpus, gated in CI
   (`static`); a conservative backend-normalisation reference flags divergences informationally; and a
   `--live-nginx` mode runs the ground-truth differential against a real nginx→echo. It already found and fixed a
-  real bypass — `canon()` not folding `\`→`/` (servlet/Windows backends route `\` as `/`). The **proxy-chain** differential (a smuggling/desync corpus through a real nginx->echo) now runs in the
-  test suite (`tests/test_diff_fuzz.py`, skipped where nginx is absent); *still open:* the same against Envoy /
-  Go net/http.
+  real bypass — `canon()` not folding `\`→`/` (servlet/Windows backends route `\` as `/`). The **proxy-chain** differential (a smuggling/desync corpus) now runs against real **nginx, Go net/http
+  and Envoy** (`tests/test_diff_fuzz.py`, skipped where a binary is absent) and in a non-required CI job
+  (`proxy-diff`, nginx+Go); canon() agrees with all three on the corpus.
 - **Ephemeral/distroless runtime** — non-root, read-only rootfs, seccomp/AppArmor, no shell/package managers in
   release images, memory-safe isolation for untrusted plugins. *Extends the Docker/packaging layer.*
 
