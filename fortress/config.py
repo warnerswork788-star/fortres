@@ -202,6 +202,15 @@ JA4_UA_CHECK = _flag("JA4_UA_CHECK", False) and bool(JA4_HEADER)
 # header smuggling) can't forge a browser-like JA4 to dodge the JA4<->UA check. Secret, sourced like the others.
 JA4_ATTEST_KEY = secrets_source.resolve("JA4_ATTEST_KEY")
 
+# Risk-scored continuous friction budget (fortress/risk.py). When on, Fortress composes client-integrity, the
+# JA4<->UA mismatch, hosting/blocked ASN, threat-feed hits, session presence and ROUTE SENSITIVITY into one score
+# -> friction tier (high=appeal-level PoW). Reads stay cheap; auth/write/export escalate. OFF by default: when
+# off, the individual JA4/client-integrity triggers behave exactly as before.
+RISK_SCORING = _flag("RISK_SCORING", False)
+RISK_HIGH = _int("RISK_HIGH", 70, 1, 1000)        # score at/above which friction is raised to appeal level
+RISK_ELEVATED = _int("RISK_ELEVATED", 40, 1, 1000)   # score at/above which the tier is 'elevated'
+RISK_EXPORT_PATHS = tuple(x.strip().lower() for x in os.getenv("RISK_EXPORT_PATHS", "").split(",") if x.strip())
+
 # Browser client-integrity signals (fortress/client_integrity.py). When on, Fortress serves a tiny collector at
 # <SEC>/ci.js that posts passive automation/headless tells to <SEC>/ci; a likely-automation verdict RAISES
 # challenge friction (a harder PoW) for that client's unauthenticated requests -- never a hard block. Heuristic,

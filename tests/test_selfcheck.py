@@ -52,7 +52,8 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["fips"] in ("on", "off")                          # FIPS-approved algorithms only
     assert c["hsm"] in ("pkcs11", "off")                       # PKCS#11/HSM-backed signer
     assert c["vault_transit"] in ("vault", "off")              # Vault Transit signer
-    assert c["client_integrity"] in ("on", "off")              # browser automation/headless friction
+    assert c["client_integrity"] in ("on", "off")
+    assert c["risk_scoring"] in ("on", "off")                  # risk-scored friction budget              # browser automation/headless friction
     assert c["cae"] in ("on", "off")                           # Continuous Access Evaluation (revocation fan-out)
     assert c["profile"] in ("full", "edge-lite", "iap")        # deployment profile
     assert c["scim"] in ("on", "off")                          # SCIM 2.0 deprovisioning -> CAE revoke
