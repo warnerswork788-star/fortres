@@ -158,12 +158,20 @@ def hostname(value):
     return value.split(":")[0].rstrip(".")       # "example.com." is the same host
 
 def canon(path):
-    """Canonical form for trap/login matching: decode twice, drop ;matrix params per segment, collapse // . ..
+    """Canonical form for trap/login matching: decode to a fixed point, drop ;matrix params per segment, collapse // . ..
     and case. Servlet containers (Tomcat, Jetty) strip ';params' before routing, so /login;x=y reaches the app
     as /login; dropping them here keeps is_login/honeypot matching from being dodged with a ';' suffix. This only
     affects what Fortress classifies on, never what is forwarded (the raw path is proxied unchanged)."""
-    for _ in range(2):
-        path = unquote(path)
+    i = path.find("://")                # absolute-URI / authority-form request target (GET http://host/p): real
+    if i > 0 and path[0].isalpha() and all(c.isalnum() or c in "+-." for c in path[:i]):
+        rest = path[i + 3:]             # servers route on the PATH, not the authority -- strip scheme://authority
+        slash = rest.find("/")          # so trap/login matching can't be dodged by hiding the path behind a host
+        path = rest[slash:] if slash != -1 else "/"
+    for _ in range(8):                  # decode to a FIXED POINT (cap 8): a backend that percent-decodes N times
+        dec = unquote(path)             # would otherwise see traversal that a fixed 2-pass decode leaves encoded
+        if dec == path:                 # (e.g. %25252e%25252e -> .. on the 3rd pass), dodging trap/login matching
+            break
+        path = dec
     path = path.replace("\\", "/")      # servlet/Windows backends treat '\' as '/': fold it so /a\..\admin,
     #                                     matched here as a single opaque segment, can't dodge trap/login checks
     path = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
