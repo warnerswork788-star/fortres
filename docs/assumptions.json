@@ -1,0 +1,27 @@
+{
+  "schema": "fortress-assumptions/1",
+  "note": "The threat-model assumptions ledger. Each entry states who guarantees a property: 'enforced' means Fortress itself enforces it (evidence points to the module + test that do); the others state what Fortress RELIES ON its deployment to provide. Validated by tools/assumptions.py (every 'enforced' evidence path must exist), so a claim can't reference a defense that was deleted.",
+  "boundaries": ["enforced", "required_terminator", "required_operator", "required_idp"],
+  "assumptions": [
+    {"id": "canon", "boundary": "enforced", "claim": "Trap/login/honeypot classification resists path-normalization and smuggling tricks (multi-encoding, backslash, matrix params, absolute-URI).", "evidence": ["fortress/helpers.py", "tests/test_diff_fuzz.py"]},
+    {"id": "session-integrity", "boundary": "enforced", "claim": "Session and CSRF tokens are keyed-MAC bound and tenant-scoped; forged or cross-tenant tokens are rejected.", "evidence": ["fortress/helpers.py", "tests/test_gate.py"]},
+    {"id": "rate-ban", "boundary": "enforced", "claim": "Per-IP/session/network rate limits and bans throttle floods and credential stuffing.", "evidence": ["fortress/helpers.py", "fortress/middleware.py", "tests/test_gate.py"]},
+    {"id": "ssrf-egress", "boundary": "enforced", "claim": "Outbound requests to link-local/cloud-metadata/private addresses are refused, with connect-time IP pinning against DNS rebinding.", "evidence": ["fortress/egress.py", "tests/test_egress.py"]},
+    {"id": "cae-revocation", "boundary": "enforced", "claim": "A revoked subject is evicted fleet-wide within store-visibility, checked every request; sensitive routes can demand fresh re-verification.", "evidence": ["fortress/cae.py", "tests/test_cae_stepup.py"]},
+    {"id": "oidc-alg-pin", "boundary": "enforced", "claim": "id_token signatures are verified with an asymmetric-only pinned alg set; alg-confusion and alg:none are impossible.", "evidence": ["fortress/oidc.py", "tests/test_oidc.py"]},
+    {"id": "audit-chain", "boundary": "enforced", "claim": "Security events are hash-chained and (optionally) externally anchored; tampering is detectable.", "evidence": ["fortress/audit.py", "tests/test_audit.py"]},
+    {"id": "fail-closed-store", "boundary": "enforced", "claim": "A store outage fails closed by default (or degrade-safe with FAIL_OPEN) and a circuit breaker prevents a thundering herd.", "evidence": ["fortress/stores.py", "tests/test_store_breaker.py"]},
+
+    {"id": "tls-termination", "boundary": "required_terminator", "claim": "TLS is terminated with a sound cipher/version policy. Fortress is an L7 app and does not terminate TLS in a typical deployment.", "evidence": []},
+    {"id": "sole-ingress", "boundary": "required_terminator", "claim": "In gateway mode the upstream app is reachable ONLY through Fortress (private network / firewall); nothing bypasses the gate.", "evidence": []},
+    {"id": "ja4-authenticity", "boundary": "required_terminator", "claim": "The JA4 header is set by the terminator and client-supplied copies are stripped -- unless JA4_ATTEST_KEY is set, in which case Fortress verifies the signature itself.", "evidence": ["fortress/fingerprint.py"]},
+    {"id": "client-ip", "boundary": "required_terminator", "claim": "The real client IP reaches Fortress via a trusted proxy header from a trusted hop; spoofed forwarded-for from untrusted sources is not believed.", "evidence": ["fortress/helpers.py"]},
+    {"id": "h2h3-pseudoheaders", "boundary": "required_terminator", "claim": "HTTP/2 and HTTP/3 pseudo-headers are normalized/validated at the terminator; Fortress lints the shipped terminator configs but does not itself terminate H2/H3.", "evidence": ["tools/h2_conformance.py"]},
+
+    {"id": "secret-strength", "boundary": "required_operator", "claim": "SERVER_SECRET (and signing keys) are high-entropy, kept secret, and rotated; optionally backed by HSM/Vault.", "evidence": []},
+    {"id": "cookie-secure", "boundary": "required_operator", "claim": "COOKIE_SECURE=true in production over HTTPS so cookies get __Host- and HSTS.", "evidence": []},
+    {"id": "store-availability", "boundary": "required_operator", "claim": "The shared store (Redis/SQLite) is available and access-controlled; its outage behaviour is chosen via FAIL_OPEN.", "evidence": []},
+
+    {"id": "idp-claims", "boundary": "required_idp", "claim": "The IdP issues correct id_token claims and emits lifecycle/revocation signals (CAE/SSF, SCIM) that Fortress fans out.", "evidence": []}
+  ]
+}

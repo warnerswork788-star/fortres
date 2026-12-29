@@ -71,3 +71,21 @@ def test_live_envoy_proxy_chain_no_divergence():
         import pytest
         pytest.skip("envoy image not present")
     assert diff_fuzz._live_envoy(list(diff_fuzz.CORPUS)) == []
+
+
+def test_canon_decodes_to_fixed_point():
+    # triple/quadruple percent-encoded traversal must fold like a backend that decodes N times would see it
+    from fortress.helpers import canon
+    assert canon("/%25252e%25252e/admin") == "/admin"
+    assert canon("/%2525252e/admin") == "/admin"
+    assert canon(canon("/%25252e%25252e/admin")) == canon("/%25252e%25252e/admin")   # idempotent
+
+
+def test_canon_strips_absolute_uri_authority():
+    # an absolute-URI / authority-form request target must classify on the PATH, like nginx/Go route it
+    from fortress.helpers import canon
+    assert canon("http://evil.example/admin") == "/admin"
+    assert canon("https://u:p@evil.example/..%2fadmin") == "/admin"
+    assert canon("ftp://host/a/../b") == "/b"
+    # a normal path containing '://' later is NOT treated as absolute-form (scheme must be the leading token)
+    assert canon("/foo://bar") == "/foo:/bar"

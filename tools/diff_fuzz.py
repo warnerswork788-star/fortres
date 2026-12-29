@@ -35,6 +35,16 @@ CORPUS = [
     "/a%2f%2e%2e%2fadmin", "/%2e%2e%2f%2e%2e%2fadmin", "/login%2f..%2fadmin", "/login/..%5cadmin",
     "/login/..%255cadmin", "/.%2F.%2Fadmin", "/admin%2e", "/admin.", "/admin%20/", "/admin/%2e%2e/login",
     "/ADMIN/../Login", "/a/b/%2e%2e/%2e%2e/%2e%2e/admin", "/%2f%2fadmin", "/login;a=1;b=2/../admin",
+    # multi-pass percent-decoding (triple/quadruple) and mixed encodings
+    "/%25252e%25252e/admin", "/%2525252e/admin", "/%252e%2e/admin", "/%c0%ae%c0%ae/admin", "/%e0%80%ae/admin",
+    # absolute-URI / authority-form request targets (a target is not always origin-form): path must not grow an
+    # embedded scheme or authority that trap/login matching could be fooled by
+    "http://evil.example/admin", "//evil.example/admin", "/\\evil.example/admin", "/%5c%5cevil/admin",
+    "https://u:p@evil.example/..%2fadmin", "/@evil.example/../admin",
+    # control-char / separator smuggling in encoded form (CR, LF, TAB, NUL, vertical tab, form feed)
+    "/admin%0d%0ax", "/admin%0a/login", "/admin%09/..%2flogin", "/admin%0b", "/admin%0c", "/login%00/../admin",
+    # obs-fold / chunked-trailer shaped artifacts that a lenient backend might re-split on
+    "/admin%20HTTP/1.1", "/a/..%2f..%2f..%2f..%2f..%2fetc%2fpasswd", "/login/%2e%2e;/%2e%2e;/admin",
 ]
 
 
@@ -67,6 +77,10 @@ def gating(target):
         out.append(("matrix", "matrix-param residue in %r" % c))
     if "//" in c or "\\" in c:
         out.append(("slash", "slash residue in %r" % c))
+    if not c.startswith("/") or "://" in c:
+        # canon must never emit an embedded scheme/authority: an absolute-URI or authority-form request target
+        # must collapse to an origin-form path, or trap/login/honeypot matching could be dodged via the authority
+        out.append(("authority", "embedded scheme/authority in %r" % c))
     return out
 
 

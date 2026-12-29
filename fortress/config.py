@@ -226,6 +226,12 @@ except ValueError:
     AI_SCRAPER_TARPIT = 1.0
 AI_SCRAPER_TARPIT = max(0.0, min(AI_SCRAPER_TARPIT, 30.0))
 
+# CAE step-up: on these high-sensitivity routes an OIDC identity older than CAE_FRESH_SECONDS must re-verify at
+# the IdP before the route is served, so a claims change bounds to the budget instead of the cookie TTL (async
+# revocation is already per-request). OFF unless CAE_STEPUP_PATHS is set. See docs/CAE.md.
+CAE_STEPUP_PATHS = tuple(x.strip().lower() for x in os.getenv("CAE_STEPUP_PATHS", "").split(",") if x.strip())
+CAE_FRESH_SECONDS = _int("CAE_FRESH_SECONDS", 300, 1, 86400)
+
 # Browser client-integrity signals (fortress/client_integrity.py). When on, Fortress serves a tiny collector at
 # <SEC>/ci.js that posts passive automation/headless tells to <SEC>/ci; a likely-automation verdict RAISES
 # challenge friction (a harder PoW) for that client's unauthenticated requests -- never a hard block. Heuristic,
