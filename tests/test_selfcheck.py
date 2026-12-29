@@ -46,7 +46,8 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["oidc_jwks"] in ("loaded", "cold", "-")           # JWKS self-heal readiness
     assert c["shadow_mode"] == "off"                           # enforce by default in the test env
     assert c["tracing"] in ("on", "off")                       # OpenTelemetry gate-decision spans
-    assert c["ja4_ua_check"] in ("on", "off")                  # JA4(TLS)<->User-Agent consistency friction
+    assert c["ja4_ua_check"] in ("on", "off")
+    assert c["ja4_attest"] in ("on", "off")                    # signed JA4 header attestation                  # JA4(TLS)<->User-Agent consistency friction
     assert c["fastpath"] in ("rust", "python")                 # optional CIDR-match accelerator
     assert c["fips"] in ("on", "off")                          # FIPS-approved algorithms only
     assert c["hsm"] in ("pkcs11", "off")                       # PKCS#11/HSM-backed signer

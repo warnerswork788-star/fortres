@@ -196,6 +196,11 @@ SHADOW_MODE = _flag("SHADOW_MODE", False)
 # so a false positive only costs a harder puzzle. OFF unless both are set. See fortress/fingerprint.py.
 JA4_HEADER = os.getenv("JA4_HEADER", "").strip().lower()
 JA4_UA_CHECK = _flag("JA4_UA_CHECK", False) and bool(JA4_HEADER)
+# JA4 attestation: a JA4 header is only as trustworthy as whoever can set it. When JA4_ATTEST_KEY is set, the
+# terminator must sign the fingerprint -- JA4_HEADER value is "<ja4>|<hex HMAC-SHA256(key, ja4)>" -- and Fortress
+# IGNORES any JA4 whose signature is missing or wrong. So a client that can inject the header (shared infra,
+# header smuggling) can't forge a browser-like JA4 to dodge the JA4<->UA check. Secret, sourced like the others.
+JA4_ATTEST_KEY = secrets_source.resolve("JA4_ATTEST_KEY")
 
 # Browser client-integrity signals (fortress/client_integrity.py). When on, Fortress serves a tiny collector at
 # <SEC>/ci.js that posts passive automation/headless tells to <SEC>/ci; a likely-automation verdict RAISES

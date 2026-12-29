@@ -21,7 +21,9 @@ Format:  ja4h_a _ ja4h_b _ ja4h_c _ ja4h_d
 """
 from __future__ import annotations
 import hashlib
+import hmac
 
+from .config import JA4_ATTEST_KEY, JA4_HEADER
 from .observability import METRICS
 
 _ZERO = "000000000000"
@@ -89,6 +91,25 @@ def _ja4_browser_tls(ja4):
     if ver not in ("10", "11", "12", "13"):
         return None
     return ver in ("12", "13") and alpn == "h2"
+
+
+def attested_ja4(h):
+    """The client's JA4 (TLS) fingerprint from JA4_HEADER -- but only if it can be trusted.
+
+    With JA4_ATTEST_KEY set, the header value must be '<ja4>|<hex HMAC-SHA256(key, ja4)>'; a missing or wrong
+    signature returns "" (the JA4 is ignored), so a client who can inject the header cannot forge a browser-like
+    JA4 to dodge the JA4<->UA check. Without an attest key, the header is trusted as-is (the terminator sets it
+    and strips client-supplied copies). Returns the bare JA4 string, or "" when absent/untrusted."""
+    raw = h.get(JA4_HEADER, "") if JA4_HEADER else ""
+    if not raw or not JA4_ATTEST_KEY:
+        return raw
+    ja4, sep, sig = raw.rpartition("|")
+    if sep and hmac.compare_digest(
+            hmac.new(JA4_ATTEST_KEY.encode(), ja4.encode("utf-8", "replace"), hashlib.sha256).hexdigest(),
+            sig.strip().lower()):
+        return ja4
+    METRICS.inc("fortress_ja4_attest_fail_total")      # present but unsigned/forged -> not trusted
+    return ""
 
 
 def ja4_ua_mismatch(h, ja4):
