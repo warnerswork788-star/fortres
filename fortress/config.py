@@ -115,6 +115,15 @@ CONFIG_SIGNING_KEY = secrets_source.resolve("CONFIG_SIGNING_KEY")
 if CONFIG_SIGNING_KEY and len(CONFIG_SIGNING_KEY) < 32:
     sys.exit("CONFIG_SIGNING_KEY must be at least 32 characters.")
 
+# Optional PKCS#11 / HSM-backed signer (fortress/hsm.py). When PKCS11_MODULE points at a PKCS#11 provider .so
+# (SoftHSM for testing, a real HSM/Cloud-KMS PKCS#11 bridge in production), Fortress can sign artifacts with an
+# HMAC-SHA256 key that never leaves the token. Off by default; the per-request keyed MAC does NOT use it (far too
+# slow) -- it is for low-frequency, high-value signing (release/config/audit artifacts). See docs/HSM.md.
+PKCS11_MODULE = os.environ.get("PKCS11_MODULE", "")
+PKCS11_TOKEN_LABEL = os.environ.get("PKCS11_TOKEN_LABEL", "")
+PKCS11_KEY_LABEL = os.environ.get("PKCS11_KEY_LABEL", "fortress-sign")
+PKCS11_PIN = secrets_source.resolve("PKCS11_PIN")
+
 # Gateway mode: set UPSTREAM_URL and Fortress guards ANY web app (any language) by forwarding only requests
 # that pass the gate. Your app must be reachable ONLY through Fortress (private network / firewall).
 UPSTREAM_URL = os.getenv("UPSTREAM_URL", "").strip()
