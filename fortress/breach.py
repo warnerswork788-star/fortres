@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import logging
 
-from .config import (BREACH_API, BREACH_FAIL_OPEN, BREACH_MIN_COUNT, BREACH_MIN_LENGTH, BREACH_TIMEOUT,
+from .config import (BREACH_API, BREACH_FAIL_OPEN, BREACH_MIN_COUNT, BREACH_MIN_LENGTH, BREACH_TIMEOUT, FIPS_MODE,
                      PASSWORD_FIELDS, REGISTER_PATHS, log)
 from .helpers import canon
 from .login import MalformedLogin, _parse_pairs
@@ -114,6 +114,11 @@ async def screen(password):
     if reason:
         METRICS.inc("fortress_breach_total", result="weak")
         return reason
+    if FIPS_MODE:
+        # The HIBP range API is defined over SHA-1 of the password -- a security use a FIPS provider forbids. In
+        # FIPS mode we skip it and rely on the offline common-password list (already applied above).
+        METRICS.inc("fortress_breach_total", result="fips-skip")
+        return None
     count = await _hibp_count(password)
     if count is None:                               # HIBP unknown
         METRICS.inc("fortress_breach_total", result="unknown")
