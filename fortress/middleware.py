@@ -408,6 +408,17 @@ class Fortress:
         if _identity and _cae.enabled() and await _cae.is_revoked(_identity.get("sub")):
             await S(store.set("rev:" + sid, SESSION_TTL + 60), None)   # also kill this session id locally
             return ("challenge",) if nav else (401, "Session revoked; sign in again.")
+        # CAE step-up: a high-sensitivity route demands a FRESH identity. If the OIDC identity is older than the
+        # freshness budget, force a re-trip to the IdP (which re-reflects current claims / any revocation) -- so a
+        # claims change is bounded to CAE_FRESH_SECONDS here, not the cookie TTL.
+        if _identity and _cae.enabled() and _cae.needs_stepup(path) and not _cae.fresh(_identity):
+            METRICS.inc("fortress_cae_stepup_total")
+            if nav and _oidc.enabled():
+                try:
+                    return ("redirect", await _oidc.authorize_url(path))
+                except Exception:          # noqa: BLE001 - IdP unreachable: refuse rather than serve stale
+                    log.warning("cae step-up: could not build authorize URL")
+            return 401, "Re-verification required for this resource."
         # DPoP (RFC 9449) sender-constraint: on a protected path, require a valid proof-of-possession and bind
         # the session to the client's key, so a stolen cookie is useless from another machine.
         if upstream and _dpop.required(path):
