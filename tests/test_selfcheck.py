@@ -46,6 +46,7 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["shadow_mode"] == "off"                           # enforce by default in the test env
     assert c["tracing"] in ("on", "off")                       # OpenTelemetry gate-decision spans
     assert c["ja4_ua_check"] in ("on", "off")                  # JA4(TLS)<->User-Agent consistency friction
+    assert c["fastpath"] in ("rust", "python")                 # optional CIDR-match accelerator
     assert c["cae"] in ("on", "off")                           # Continuous Access Evaluation (revocation fan-out)
     assert c["profile"] in ("full", "edge-lite", "iap")        # deployment profile
     assert c["scim"] in ("on", "off")                          # SCIM 2.0 deprovisioning -> CAE revoke

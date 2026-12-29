@@ -7,6 +7,7 @@ import sys
 import time
 from .stores import (StoreDown, store)
 from . import secrets_source
+from . import fastpath
 
 ADMIN_TOKEN = secrets_source.resolve("ADMIN_TOKEN")
 if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
@@ -113,8 +114,8 @@ class ACL:
             return None
         # An address group (an IPv6 /64, as bans use) is blocked if any blocked entry touches it, and allowed
         # only if an allowed entry covers all of it: unsure always means not allowed.
-        if any(a.overlaps(n) for n in BLOCK_IPS + cls.nets["block"] if n.version == a.version):
+        if fastpath.overlaps_any(a, BLOCK_IPS + cls.nets["block"]):
             return "block"
-        if any(a.subnet_of(n) for n in ALLOW_IPS + cls.nets["allow"] if n.version == a.version):
+        if fastpath.subnet_of_any(a, ALLOW_IPS + cls.nets["allow"]):
             return "allow"
         return None

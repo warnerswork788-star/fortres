@@ -12,6 +12,7 @@ from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, CONFIG_SIGNING_KE
                      STREAM_CONCURRENCY_MAX, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
+from . import fastpath as _fastpath
 from . import dpop as _dpop
 from . import tenancy
 from .stores import (StoreDown, store)
@@ -83,6 +84,7 @@ async def admin(scope, receive, send, admin_ip):
                 comp["store"] = "down"
             comp["signing_keys"] = len(SECRETS)
             comp["gateway_mode"] = GATEWAY
+            comp["fastpath"] = "rust" if _fastpath.available() else "python"  # optional CIDR-match accelerator
             comp["profile"] = FORTRESS_PROFILE                             # deployment profile: full|edge-lite|iap
             comp["ja4_ua_check"] = "on" if JA4_UA_CHECK else "off"         # JA4(TLS)<->User-Agent consistency friction
             comp["multi_tenant"] = MULTI_TENANT
