@@ -21,3 +21,8 @@ ai-attack/
 FORTRESS_ALL_CODE.txt
 fortress_full_program.py
 fortress_standalone.py
+
+# Optional Rust accelerator (accel/): built locally with maturin/cargo; never committed. The pure-Python
+# fallback in fortress/fastpath.py is the default, so the extension's absence changes nothing but speed.
+/accel/target/
+fortress_accel*.so
