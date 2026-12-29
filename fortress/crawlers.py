@@ -29,6 +29,28 @@ def crawler_claim(ua):
     u = ua.lower()
     return next((name for name in CRAWLERS if name in u), None)
 
+
+# AI training / RAG scrapers are a DISTINCT policy class from verified search engines: they self-identify with a
+# User-Agent token and should be governed on their own terms (allow / rate-limit / tarpit / block), not lumped
+# into generic bot blocks. UA-based: these bots mostly send honest UAs; one that lies falls under the normal bot
+# defenses. Extend/override with AI_SCRAPER_UAS. Deliberately excludes the search crawlers above (verified class).
+_AI_SCRAPERS_DEFAULT = (
+    "gptbot", "oai-searchbot", "chatgpt-user", "claudebot", "claude-web", "anthropic-ai", "ccbot",
+    "google-extended", "googleother", "bytespider", "perplexitybot", "amazonbot", "applebot-extended",
+    "meta-externalagent", "meta-externalfetcher", "facebookbot", "diffbot", "cohere-ai", "cohere-training-data-crawler",
+    "omgilibot", "omgili", "imagesiftbot", "timpibot", "youbot", "petalbot", "ai2bot", "mistralai-user",
+)
+
+
+def ai_scraper_claim(ua, extra=()):
+    """The AI-scraper name a User-Agent self-identifies as, or '' -- and never one of the verified search
+    crawlers (those are the allowed class). `extra` adds deployment-specific tokens."""
+    u = (ua or "").lower()
+    if crawler_claim(u):              # a verified-search claim is handled by that class, not here
+        return ""
+    toks = tuple(_AI_SCRAPERS_DEFAULT) + tuple(t.lower() for t in extra if t)
+    return next((t for t in toks if t in u), "")
+
 def _resolve_ptr(addr):
     return socket.gethostbyaddr(addr)[0]
 
