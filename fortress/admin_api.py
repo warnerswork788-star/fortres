@@ -7,7 +7,7 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, CONFIG_SIGNING_KEY, LOG_REDACT, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
+from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, CONFIG_SIGNING_KEY, JA4_UA_CHECK, LOG_REDACT, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
                      SHADOW_MODE, SIEM, STREAM_IDLE_TIMEOUT, STREAM_MAX_DURATION, STREAM_MAX_BYTES,
                      STREAM_CONCURRENCY_MAX, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from .observability import (ALERTS, security_event)
@@ -83,6 +83,7 @@ async def admin(scope, receive, send, admin_ip):
                 comp["store"] = "down"
             comp["signing_keys"] = len(SECRETS)
             comp["gateway_mode"] = GATEWAY
+            comp["ja4_ua_check"] = "on" if JA4_UA_CHECK else "off"         # JA4(TLS)<->User-Agent consistency friction
             comp["multi_tenant"] = MULTI_TENANT
             comp["tenants"] = len(tenancy.registry.tenants)
             comp["config_version"] = tenancy.registry.config_version() if MULTI_TENANT else "-"

@@ -161,6 +161,13 @@ if FAIL_OPEN and EDGE:
 # gate inline and measure "what would this break?" before flipping to enforce. Protocol-integrity verdicts
 # (malformed/smuggling 400, store-down/unavailable 503) are ALWAYS enforced, even in shadow.
 SHADOW_MODE = _flag("SHADOW_MODE", False)
+
+# JA4 (TLS) <-> User-Agent consistency: a headless client (Python/Go/curl) wearing a browser User-Agent has a
+# non-browser TLS fingerprint. If the terminator passes the client's JA4 in a header (JA4_HEADER, e.g. x-ja4),
+# and JA4_UA_CHECK is on, a UA/JA4 mismatch RAISES challenge friction (appeal-level PoW) -- never a hard block,
+# so a false positive only costs a harder puzzle. OFF unless both are set. See fortress/fingerprint.py.
+JA4_HEADER = os.getenv("JA4_HEADER", "").strip().lower()
+JA4_UA_CHECK = _flag("JA4_UA_CHECK", False) and bool(JA4_HEADER)
 if SHADOW_MODE and EDGE:
     log.warning("SHADOW_MODE=true: AUDIT-ONLY. Access decisions (challenges, MFA/SSO step-ups, bans, policy, rate "
                 "limits) are LOGGED as would-block but NOT enforced -- the gate is effectively open for those. "

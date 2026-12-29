@@ -83,3 +83,9 @@ limitation:
 
 So Fortress heals itself at runtime and tells you how to make it better — but a human, and the signed pipeline,
 stay in the loop for anything that changes the code.
+- **JA4 ↔ User-Agent consistency.** When the terminator passes the client's JA4 (TLS) fingerprint in `JA4_HEADER`
+  and `JA4_UA_CHECK=1`, a request whose **User-Agent claims a mainstream browser but whose TLS fingerprint is not
+  a browser's** (a headless Python/Go/curl stack: TLS < 1.2 or ALPN ≠ `h2`) is given the **harder, appeal-level**
+  proof-of-work — friction, never a hard block, so a false positive only costs a tougher puzzle. Conservative: an
+  absent or unparseable JA4 is never treated as a mismatch. `selfcheck` reports `ja4_ua_check`
+  (`fortress/fingerprint.py`).

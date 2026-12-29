@@ -76,6 +76,30 @@ def _claims_browser(h):
     return ua.startswith(_BROWSER_UA) and any(t in ua for t in _BROWSER_HINT)
 
 
+def _ja4_browser_tls(ja4):
+    """Does a client's JA4 (TLS) fingerprint look like a mainstream browser's TLS stack? Returns True/False, or
+    None when the value can't be parsed (then we make no claim). JA4 'a' segment is e.g. 't13d1516h2':
+    transport, TLS version (13/12/11/10), SNI, #ciphers, #extensions, first ALPN (last 2 chars). Mainstream
+    browsers negotiate TLS 1.2/1.3 AND ALPN 'h2'; a Python/Go/curl TLS stack wearing a browser User-Agent does
+    not. Deliberately coarse -- only the two signals that are stable across browser versions."""
+    a = (ja4 or "").split("_", 1)[0].strip().lower()
+    if len(a) < 10 or a[0] not in ("t", "q"):
+        return None
+    ver, alpn = a[1:3], a[-2:]
+    if ver not in ("10", "11", "12", "13"):
+        return None
+    return ver in ("12", "13") and alpn == "h2"
+
+
+def ja4_ua_mismatch(h, ja4):
+    """True only when the request claims a mainstream browser (User-Agent) BUT its JA4 TLS fingerprint is clearly
+    not a browser's (parseable and non-browser). Conservative: an absent/unparseable JA4 is never a mismatch, so
+    this adds friction to spoofed headless clients without taxing real users."""
+    if not _claims_browser(h):
+        return False
+    return _ja4_browser_tls(ja4) is False
+
+
 def browser_inconsistent(h):
     """True when the request claims a mainstream browser (User-Agent) but is missing header fields every such
     browser sends on a normal request -- a cheap tell for an off-the-shelf tool wearing a browser's User-Agent.

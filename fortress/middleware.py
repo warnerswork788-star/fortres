@@ -15,7 +15,7 @@ from .config import (ADMIN_PATH, SCIM_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPE
     COOKIE_NAME, CTRL, FAIL_OPEN, FORCED_RATE_MAX, FORWARD_AUTH, GATEWAY, GATEWAY_MAX_BODY, GATEWAY_METHODS, SHADOW_MODE,
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
-    SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT,
+    SESSION_NAV_BUDGET, SESSION_NAV_MAX, SESSION_RATE_MAX, SESSION_TTL, SOFT_LIMIT, SOFT_TTL, STRIKE_LIMIT, JA4_HEADER, JA4_UA_CHECK,
     TRUST_UNIX, WS_PER_IP, WS_PER_SESSION, MFA_COOKIE_NAME, ID_COOKIE_NAME, DPOP_COOKIE, log)
 from .observability import (METRICS, METRICS_TOKEN, _gauges, record_verdict, security_event, store_down)
 
@@ -277,6 +277,13 @@ class Fortress:
             ctx["appeal"] = True        # challenge/verify will demand APPEAL_BITS more work
         if g("tp", False) and forced:     # throttle applies to forced requests only; the visitor's own traffic is unaffected
             return 429, "Too many requests.", SOFT_TTL
+
+        # JA4<->UA consistency: a browser User-Agent whose TLS fingerprint isn't a browser's (headless Python/Go/
+        # curl) gets the HARDER (appeal-level) challenge -- friction, never a block, so a false positive only
+        # costs a tougher puzzle. Needs the terminator to pass the client JA4 in JA4_HEADER.
+        if JA4_UA_CHECK and not sid and _fingerprint.ja4_ua_mismatch(h, h.get(JA4_HEADER, "")):
+            ctx["appeal"] = True
+            METRICS.inc("fortress_ja4_ua_mismatch_total")
 
         p = canon(path)
         if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
