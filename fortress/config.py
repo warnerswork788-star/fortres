@@ -196,6 +196,14 @@ SHADOW_MODE = _flag("SHADOW_MODE", False)
 # so a false positive only costs a harder puzzle. OFF unless both are set. See fortress/fingerprint.py.
 JA4_HEADER = os.getenv("JA4_HEADER", "").strip().lower()
 JA4_UA_CHECK = _flag("JA4_UA_CHECK", False) and bool(JA4_HEADER)
+
+# Browser client-integrity signals (fortress/client_integrity.py). When on, Fortress serves a tiny collector at
+# <SEC>/ci.js that posts passive automation/headless tells to <SEC>/ci; a likely-automation verdict RAISES
+# challenge friction (a harder PoW) for that client's unauthenticated requests -- never a hard block. Heuristic,
+# advisory: it only ever adds friction. Off by default.
+CLIENT_INTEGRITY = _flag("CLIENT_INTEGRITY", False)
+CLIENT_INTEGRITY_TTL = _int("CLIENT_INTEGRITY_TTL", 1800, 60, 86400)      # how long a bot verdict sticks (s)
+CLIENT_INTEGRITY_BOT_SCORE = _int("CLIENT_INTEGRITY_BOT_SCORE", 50, 10, 500)  # score at/above which = "bot"
 if SHADOW_MODE and EDGE:
     log.warning("SHADOW_MODE=true: AUDIT-ONLY. Access decisions (challenges, MFA/SSO step-ups, bans, policy, rate "
                 "limits) are LOGGED as would-block but NOT enforced -- the gate is effectively open for those. "

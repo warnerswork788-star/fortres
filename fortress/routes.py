@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from .config import (ALLOW_AUTOMATION, APPEAL_BITS, APPEAL_MAX, ATTACK_SOFT, COOKIE_NAME, COOKIE_SECURE, EDGE,
     FAIL_OPEN, GLOBAL_MINT_SOFT, HEALTH, MAX_CHALLENGE_LEN, MFA_COOKIE_NAME, NOTES_PER_IP_HOUR, POW_BITS, READY, SEC,
-    SESSION_TTL, STORE_TIMEOUT, STRIKE_LIMIT, TOTP_TTL, TOTP_TRY_MAX, WEBAUTHN_TTL, WEBAUTHN_TRY_MAX, log)
+    SESSION_TTL, STORE_TIMEOUT, STRIKE_LIMIT, TOTP_TTL, TOTP_TRY_MAX, WEBAUTHN_TTL, WEBAUTHN_TRY_MAX, CLIENT_INTEGRITY, log)
 from .observability import (METRICS)
 from .stores import (StoreDown, notes, store)
 from .networks import (HOSTING_BITS, owner_verdict)
@@ -22,6 +22,7 @@ from . import totp as _totp
 from . import webauthn as _webauthn
 from . import oidc as _oidc
 from . import policy as _policy
+from . import client_integrity as _client_integrity
 from .config import OIDC_POST_LOGOUT_URL, ID_COOKIE_NAME, ID_COOKIE_TTL
 from fastapi.responses import RedirectResponse
 from fastapi.responses import Response
@@ -68,6 +69,29 @@ async def readyz():
 @app.get("/robots.txt", response_class=PlainTextResponse)
 async def robots():
     return "User-agent: *\nDisallow: /\n"
+
+@app.get(SEC + "/ci.js", include_in_schema=False)
+async def client_integrity_js():
+    """The browser client-integrity collector (served only when CLIENT_INTEGRITY is on)."""
+    if not (EDGE and CLIENT_INTEGRITY):
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    return Response(_client_integrity.CHALLENGE_JS, media_type="application/javascript",
+                    headers={"Cache-Control": "public, max-age=300"})
+
+@app.post(SEC + "/ci", include_in_schema=False)
+async def client_integrity_post(request: Request):
+    """Receive the collector's signal blob, score it, and flag the client on a bot verdict. The client is never
+    told the verdict (so the response can't be used to tune evasion); it only ever raises friction."""
+    if not (EDGE and CLIENT_INTEGRITY):
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    try:
+        sig = await read_json(request)
+    except (BadJSON, ValueError):
+        return JSONResponse({"ok": True})          # malformed blob: accept silently, score nothing
+    res = await _client_integrity.record(sig, client_ip(request.scope))
+    if res["verdict"] == "bot":
+        METRICS.inc("fortress_client_integrity_bot_total")
+    return JSONResponse({"ok": True})
 
 def _hosting_bits(scope):
     """Extra proof-of-work for visitors from HOSTING_ASNS (cloud and hosting companies, where most bots run)."""
