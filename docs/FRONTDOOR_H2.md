@@ -40,3 +40,25 @@ This lints **configuration**, not live behaviour, and it does not replace load-t
 settings that close the known H2/H3 abuse classes for the three supported terminators; other terminators
 (HAProxy, Caddy, cloud L7 LBs) expose equivalent knobs — apply the same principles (cap concurrent streams,
 recycle connections, bound header memory, guard 0-RTT) and run the lint with `--type` closest to your config.
+
+## JA4 header attestation (signed TLS fingerprint)
+
+`JA4_HEADER` is only as trustworthy as whoever can set it. If a client can reach Fortress directly, or inject
+headers through shared infra, it could spoof a browser-like JA4 to dodge the JA4↔UA friction check. Set
+`JA4_ATTEST_KEY` (a shared secret) and have the **terminator sign** the fingerprint; Fortress ignores any JA4
+whose signature is missing or wrong (`selfcheck: ja4_attest: on`).
+
+**Header format:** `JA4_HEADER: <ja4>|<hex HMAC-SHA256(JA4_ATTEST_KEY, <ja4>)>`
+
+**OpenResty / nginx (Lua):**
+```lua
+local ja4 = ...                          -- the JA4 you computed at the TLS layer
+local sig = ngx.hmac_sha256(os.getenv("JA4_ATTEST_KEY"), ja4)   -- or resty.hmac
+proxy_set_header X-JA4 (ja4 .. "|" .. to_hex(sig))
+```
+**Envoy (Lua filter):** compute `HMAC-SHA256(key, ja4)` and set `request_handle:headers():add("x-ja4", ja4.."|"..hex)`.
+
+The signature covers only the JA4 string (not per-request state), which is enough to defeat header forgery/
+injection — the realistic threat behind a terminator. For stronger binding, terminate TLS at a component that
+passes attested metadata over mTLS. Without `JA4_ATTEST_KEY`, the header is trusted as-is (the terminator is
+assumed to set it and strip client-supplied copies), which is the existing behaviour.
