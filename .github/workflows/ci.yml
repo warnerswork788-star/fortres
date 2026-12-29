@@ -66,6 +66,10 @@ jobs:
       - run: python -m tools.h2_conformance examples/nginx.conf examples/envoy.yaml
       # Differential/parser-divergence fuzz: canon() must stay structurally sound over a large corpus.
       - run: SERVER_SECRET=ci-diff-fuzz-secret-0123456789abcdef ALLOWED_HOSTS=127.0.0.1 python -m tools.diff_fuzz --n 8000
+      # Compliance evidence bundle: generate + verify so a doc that drifts from a signed bundle is caught in CI.
+      - run: |
+          EVIDENCE_SIGNING_KEY=ci-evidence-key-0123456789abcdef python -m tools.evidence_bundle build --out /tmp/evidence.json
+          EVIDENCE_SIGNING_KEY=ci-evidence-key-0123456789abcdef python -m tools.evidence_bundle verify /tmp/evidence.json
       # Policy test: the shipped example policy must keep behaving as its fixtures document.
       - run: SERVER_SECRET=ci-policy-secret-0123456789abcdefghij ALLOWED_HOSTS=127.0.0.1 python -m tools.policy_check test examples/policy.example.json examples/policy.fixtures.json
       - run: pip-audit -r requirements.txt
