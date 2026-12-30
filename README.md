@@ -57,7 +57,8 @@ What happens:
 - A visitor without a session sees "Checking your browser" for about a second, then your page. Returning
   visitors go straight through. Scanners, scripts and bots that can't run the check never reach your app.
 - Every request is checked first: bans, rate limits, honeypots, request smuggling, oversized or slow
-  requests, attack patterns, Host spoofing, cross-site form posts (CSRF).
+  requests, attack patterns, Host spoofing (a malformed `Host` is refused, never forwarded), request targets
+  that backends would route differently (a raw `#`, overlong UTF-8), cross-site form posts (CSRF).
 - Your app receives the real visitor address in `X-Forwarded-For`/`X-Real-IP` (fakes are removed),
   `X-Fortress-Verified` (`1` for a visitor who passed the check, `key:NAME` for an app or script with an API key,
   `allowlist`, or `0` on open paths), and, if you set `GATEWAY_SECRET`, `X-Fortress-Auth: <secret>`.
@@ -700,7 +701,16 @@ and raw sockets. They cover:
 
 Each attack passes when the app defends correctly.
 
+`attacks/pathway_campaign.py` is the breadth test: about 5,150 *distinct* attack pathways (policy, anonymous and
+open-path escapes, DPoP, second factor, sessions and identities, header spoofing, smuggling, proof of work, admin,
+reflection, CRLF, Host, methods, CSRF, API keys, bans, WebSockets, tenants, OIDC/CAE/SCIM, resource exhaustion, SIEM
+output) against live gateway, forward-auth (nginx, Traefik, Envoy), multi-tenant and OIDC servers. No pathway runs
+more than 3 times, so the volume comes from variety; 32 positive controls must pass first, or it refuses to judge.
+It runs in CI on every pull request.
+
 ```bash
+python attacks/pathway_campaign.py                     # everything (about 25 seconds)
+python attacks/pathway_campaign.py --families policy,host --json report.json
 python attacks/run_attacks.py            # memory + sqlite stores
 REDIS_URL=redis://127.0.0.1:6379/15 python attacks/run_attacks.py redis   # also: several copies sharing Redis
 PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # only some phases

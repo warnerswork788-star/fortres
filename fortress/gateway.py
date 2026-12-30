@@ -35,7 +35,10 @@ _STRIP_REQ = _HOP | {
     "x-forwarded-prefix", "x-forwarded-server", "x-forwarded-ssl", "x-forwarded-scheme", "front-end-https",
     "x-real-ip", "x-client-ip", "x-cluster-client-ip", "true-client-ip", "cf-connecting-ip", "fastly-client-ip",
     "x-original-url", "x-rewrite-url", "x-original-uri", "x-original-method", "x-http-method-override",
-    "x-http-method", "x-method-override", "x-url-scheme", "x-scheme"}
+    "x-http-method", "x-method-override", "x-url-scheme", "x-scheme",
+    # Less common, but trusted by some apps, frameworks and meshes: a client must not be able to set them either.
+    "x-originating-ip", "x-remote-ip", "x-remote-addr", "x-proxyuser-ip", "x-host",
+    "x-original-host", "x-forwarded-by", "x-forwarded-uri", "x-forwarded-method"}
 _STRIP_RESP = {"connection", "keep-alive", "proxy-connection", "proxy-authenticate", "te", "trailer",
                "transfer-encoding", "upgrade", "server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version",
                "alt-svc", "date"}      # the server adds its own Date
@@ -279,7 +282,10 @@ def forward_headers(scope, ctx, drop=()):
         # Drop header names with "_": many backends (CGI/WSGI, PHP-FPM) fold "_" to "-", so a client's
         # "X_Fortress_Verified" or "X_Forwarded_For" would otherwise collide with the real header the gate sets.
         # nginx drops these by default for the same reason.
-        if "_" in name or name in _STRIP_REQ or name in named_hop or name.startswith("x-fortress-") or name in drop:
+        # x-envoy-*: an Envoy/Istio sidecar behind the gate would honour a client's copy (external address, original
+        # path, retry and timeout overrides) as if Fortress had set it.
+        if ("_" in name or name in _STRIP_REQ or name in named_hop or name.startswith(("x-fortress-", "x-envoy-"))
+                or name in drop):
             continue
         if name == "cookie":
             v = _strip_own_cookie(v.decode("latin1")).encode("latin1")
@@ -329,8 +335,12 @@ async def proxy(scope, receive, send, reject, ctx):
                     return
         content = body()
 
-    acct, sign_in = None, _login.is_login(scope["path"], scope["method"])
-    register = _breach.is_register(scope["path"], scope["method"])
+    # Login/register protection must match the RAW forwarded target, not the ASGI-decoded path: a servlet
+    # strips a ";"-matrix segment hiding an encoded slash, so /;x=%2f;/login routes to /login -- classify
+    # what we forward so the rate-limit/breach check can't be dodged by obscuring the path (canon decodes).
+    _rawp = (scope.get("raw_path") or b"").decode("latin-1", "replace") or scope["path"]
+    acct, sign_in = None, _login.is_login(_rawp, scope["method"])
+    register = _breach.is_register(_rawp, scope["method"])
     if sign_in or register:     # read the (small) form to inspect it, then forward exactly those bytes
         raw = b""
         if content is not None:

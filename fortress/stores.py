@@ -79,6 +79,15 @@ class MemoryStore(StoreBase):
         v = self.d.get(key)
         return bool(v and v[1] > time.time())
 
+    async def claim(self, key, value, ttl):
+        """Set-if-absent WITH a value; returns the value the key now holds (ours if we won). No await inside."""
+        v = self.d.get(key)
+        if v and v[1] > time.time():
+            return v[0]
+        self._room()
+        self.d[key] = (value, time.time() + ttl)
+        return value
+
     async def add(self, key, ttl):
         """Set if absent; True if newly set (replay protection). No await between check and set."""
         v = self.d.get(key)
@@ -157,6 +166,13 @@ class RedisStore(StoreBase):
 
     async def add(self, key, ttl):
         return bool(await self.r.set(key, 1, ex=ttl, nx=True))
+
+    async def claim(self, key, value, ttl):
+        async with self.r.pipeline(transaction=True) as p:      # SET NX + GET, atomically
+            p.set(key, value, ex=ttl, nx=True)
+            p.get(key)
+            res = await p.execute()
+        return int(res[1]) if res[1] else 0
 
     async def delete(self, key):
         await self.r.delete(key)
@@ -361,6 +377,15 @@ class SqliteStore(_Sqlite, StoreBase):
             return c.execute("INSERT OR IGNORE INTO kv VALUES(?,1,?)", (key, now + ttl)).rowcount == 1
         return await self._run(f)
 
+    async def claim(self, key, value, ttl):
+        now = time.time()
+
+        def f(c):
+            c.execute("DELETE FROM kv WHERE key=? AND exp<=?", (key, now))
+            c.execute("INSERT OR IGNORE INTO kv VALUES(?,?,?)", (key, value, now + ttl))
+            return c.execute("SELECT val FROM kv WHERE key=?", (key,)).fetchone()[0]
+        return await self._run(f)
+
     async def delete(self, key):
         await self._run(lambda c: c.execute("DELETE FROM kv WHERE key=?", (key,)))
 
@@ -430,7 +455,7 @@ class Guarded:
     namespaced to the tenant bound on the current request. The namespacing lives at this single choke point, so
     every call site (bans, limits, sessions, challenges, ACLs, ...) is isolated with no change of its own; when
     no tenant is bound (single-tenant, the default) the prefix is "" and keys are untouched."""
-    _KEYED = frozenset(("incr", "get", "set", "exists", "add", "delete", "scan"))
+    _KEYED = frozenset(("incr", "get", "set", "exists", "add", "claim", "delete", "scan"))
 
     def __init__(self, inner):
         self.i = inner

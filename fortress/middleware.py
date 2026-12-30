@@ -37,7 +37,7 @@ def _shadow(verdict, path, method):
 from .stores import (StoreDown, store)
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN, SCIM_TOKEN)
 from .feeds import Feeds
-from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, client_addr, client_ip, cookie_value,
+from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon_views, overlong, check_session, client_addr, client_ip, cookie_value,
     forced_request, hostname, mfa_ok, parse_headers, security_headers, strike, suspicious)
 from . import totp as _totp
 from . import webauthn as _webauthn
@@ -77,6 +77,13 @@ class Fortress:
         forced = forced_request(h)
         now = time.time()
         ua = h.get("user-agent", "")
+        # Classify what we FORWARD, not what the ASGI server pre-decoded. The server turns %2f into '/' in `path`
+        # before the gate sees it, which splits a `;`-matrix segment that hides an encoded slash -- so a servlet
+        # (Tomcat/Jetty) stripping that whole segment from the RAW bytes routes /;x=1%2f.;/admin to /admin while
+        # canon(path) sees /%2e/admin. EVERY path-based security decision (policy, SSO, DPoP, step-up, risk,
+        # honeypot, MFA-required) therefore classifies the RAW request target via cpath; canon() fully decodes
+        # it, so a path without this trick is unchanged. (login/register matching does the same in gateway.py.)
+        cpath = ctx["raw"].decode("latin-1", "replace") if ctx.get("raw") else path
 
         async def S(aw, default):
             """Store call. With FAIL_OPEN only counters/bans are skipped on an outage;
@@ -116,8 +123,8 @@ class Fortress:
         # per-person human factor. Forcing open_path off here (and gating the API-key / allowlist shortcuts on
         # `not mfa_path` below) routes the request through the normal session + MFA check, so the requirement
         # can't be dodged by also listing the path as open, under an API key, or from an allowlisted address.
-        mfa_path = upstream and ((_totp.enabled() and _totp.required(path))
-                                 or (_webauthn.enabled() and _webauthn.required(path)))
+        mfa_path = upstream and ((_totp.enabled() and _totp.required(cpath))
+                                 or (_webauthn.enabled() and _webauthn.required(cpath)))
         if mfa_path:
             open_path = False
         nav = method in ("GET", "HEAD") and (h.get("sec-fetch-mode") == "navigate" or (
@@ -125,6 +132,8 @@ class Fortress:
         body_max = GATEWAY_MAX_BODY if upstream else MAX_BODY
 
         # 1. stateless checks (no store access)
+        if h.get("host") and not hostname(h["host"]):
+            return 400, "Bad request."          # not a uri-host[:port]: refused, never forwarded as X-Forwarded-Host
         if ALLOWED_HOSTS and hostname(h.get("host", "")) not in ALLOWED_HOSTS:
             return 400, "Bad request."
         if dup & NO_DUPLICATES or CTRL.search(path):
@@ -296,7 +305,7 @@ class Fortress:
                 METRICS.inc("fortress_client_integrity_bot_total")
             a = _risk.assess(bot=bot, ja4_mismatch=mm, hosting=(owner_verdict(exact) == "hosting"),
                              feed_bad=bool(Feeds.blocked(exact)), has_session=False,
-                             sensitivity=_risk.sensitivity_from_config(path, method))
+                             sensitivity=_risk.sensitivity_from_config(cpath, method))
             METRICS.inc("fortress_risk_tier_total", tier=a["tier"])
             if a["tier"] == "high":
                 ctx["appeal"] = True
@@ -310,8 +319,7 @@ class Fortress:
                 ctx["appeal"] = True
                 METRICS.inc("fortress_client_integrity_bot_total")
 
-        p = canon(path)
-        if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
+        if any(p in HONEYPOTS or p.startswith(HONEY_PREFIXES) for p in canon_views(cpath)):
             await hit(STRIKE_LIMIT, "honeypot")
             return 404, "Not found."
 
@@ -373,7 +381,7 @@ class Fortress:
                         ctx["crawler"] = bot
                         return None
                 if upstream:            # a first visit or an expired session is normal for a website: no strike
-                    if nav and _oidc.enabled() and _oidc.required(path):
+                    if nav and _oidc.enabled() and _oidc.required(cpath):
                         try:
                             return ("redirect", await _oidc.authorize_url(path))
                         except Exception:
@@ -389,8 +397,8 @@ class Fortress:
         # session-bound MFA cookie (minted at SEC/totp after a correct code). The gate's own endpoints are never
         # `upstream`, so the step-up page and its verify stay reachable while the app path is held back.
         if sid and upstream:
-            _totp_req = _totp.enabled() and _totp.required(path)
-            _wa_req = _webauthn.enabled() and _webauthn.required(path)
+            _totp_req = _totp.enabled() and _totp.required(cpath)
+            _wa_req = _webauthn.enabled() and _webauthn.required(cpath)
             if _totp_req or _wa_req:
                 mfa = cookie_value(h.get("cookie", ""), MFA_COOKIE_NAME)
                 if not (mfa and mfa_ok(mfa, sid)):
@@ -411,7 +419,7 @@ class Fortress:
         # CAE step-up: a high-sensitivity route demands a FRESH identity. If the OIDC identity is older than the
         # freshness budget, force a re-trip to the IdP (which re-reflects current claims / any revocation) -- so a
         # claims change is bounded to CAE_FRESH_SECONDS here, not the cookie TTL.
-        if _identity and _cae.enabled() and _cae.needs_stepup(path) and not _cae.fresh(_identity):
+        if _identity and _cae.enabled() and _cae.needs_stepup(cpath) and not _cae.fresh(_identity):
             METRICS.inc("fortress_cae_stepup_total")
             if nav and _oidc.enabled():
                 try:
@@ -421,7 +429,7 @@ class Fortress:
             return 401, "Re-verification required for this resource."
         # DPoP (RFC 9449) sender-constraint: on a protected path, require a valid proof-of-possession and bind
         # the session to the client's key, so a stolen cookie is useless from another machine.
-        if upstream and _dpop.required(path):
+        if upstream and _dpop.required(cpath):
             try:
                 _jkt = await _dpop.verify(method, path, h, store)
             except _dpop.DpopError as e:
@@ -443,7 +451,7 @@ class Fortress:
                     ctx["dpop_bind"] = _new_bind              # first protected request: bind on the response
         if upstream and _policy.enabled():
             identity = _identity
-            allow, why = _policy.decide(path, method, identity)
+            allow, why = _policy.decide(cpath, method, identity)
             if not allow:
                 log.info("policy denied %s %s (%s)", method, path, why)
                 return 403, "Forbidden."
@@ -469,6 +477,7 @@ class Fortress:
     async def api_client(self, key, ip, path, h, ctx, now, S):
         """A request carrying an API key: judged as that client, not as a browser visitor."""
         name = apikeys.client_name(key)
+        cpath = ctx["raw"].decode("latin-1", "replace") if ctx.get("raw") else path   # classify the forwarded target
         if name is None or not apikeys.path_allowed(path, ctx.get("raw")):
             if BAN_CACHE.get(ip, 0) > now:
                 return 403, "Access denied."
@@ -483,8 +492,7 @@ class Fortress:
         if vals[0]:
             cache_ban(who)
             return 403, "Access denied."
-        p = canon(path)
-        if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
+        if any(p in HONEYPOTS or p.startswith(HONEY_PREFIXES) for p in canon_views(cpath)):
             await S(strike(ip, STRIKE_LIMIT, "honeypot", path, who), None)
             return 404, "Not found."
         if vals[2] * (1 - (now % 60) / 60) + vals[1] > apikeys.RATE_MAX:
@@ -558,7 +566,7 @@ class Fortress:
             method, uri = hv.get("x-forwarded-method", ""), hv.get("x-forwarded-uri")
             host = hv.get("x-forwarded-host") or hv.get("host", "")
         if not uri or not uri.startswith("/") or not re.fullmatch(r"[A-Z]{1,16}", method or "") \
-                or CTRL.search(uri) or " " in uri or len(uri) > MAX_URL_BYTES:
+                or CTRL.search(uri) or " " in uri or "#" in uri or overlong(uri) or len(uri) > MAX_URL_BYTES:
             return await answer(400, "Bad request.")
         raw, _, qs = uri.partition("?")
         drop = {"x-original-uri", "x-original-url", "x-original-method", "x-forwarded-uri", "x-forwarded-method",
@@ -642,12 +650,13 @@ class Fortress:
         if (await receive())["type"] != "websocket.connect":
             return
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
-        if not raw_path.startswith(b"/") or scope["path"].startswith(SEC + "/"):
+        if not raw_path.startswith(b"/") or scope["path"].startswith(SEC + "/") \
+                or b"#" in raw_path or b"#" in scope.get("query_string", b"") or overlong(raw_path.decode("latin-1")):
             return await deny()
         _ttok = None
         if MULTI_TENANT:
             _thost = next((v.decode("latin1", "replace") for k, v in scope["headers"] if k == b"host"), "")
-            _tenant = tenancy.registry.resolve(_thost)
+            _tenant = tenancy.registry.resolve(_thost) if hostname(_thost) else None   # same strict Host parse
             if _tenant is None:
                 return await deny()
             _ttok = tenancy.use(_tenant)
@@ -747,6 +756,11 @@ class Fortress:
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
         if not raw_path.startswith(b"/"):       # absolute-form or '*' targets: never routed or forwarded
             return await reject(400, "Bad request.")
+        if b"#" in raw_path or b"#" in scope.get("query_string", b"") or overlong(raw_path.decode("latin-1")):
+            # (Overlong UTF-8 escapes are refused here too: see helpers.overlong.) A raw '#' is not allowed in a request target (RFC 9112 3.2) and no browser sends one, but common
+            # backends (gunicorn, Node url.parse/Express) cut the path there: '/admin#x' was routed to /admin while
+            # every path rule here saw '/admin#x' (a policy / step-up bypass until v32).
+            return await reject(400, "Bad request.")
         if METRICS_TOKEN and scope["path"] == METRICS_PATH and scope["method"] == "GET":
             auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
             if hmac.compare_digest(auth, ("Bearer " + METRICS_TOKEN).encode()):
@@ -788,7 +802,7 @@ class Fortress:
         _ttok = None
         if MULTI_TENANT:
             _thost = next((v.decode("latin1", "replace") for k, v in scope["headers"] if k == b"host"), "")
-            _tenant = tenancy.registry.resolve(_thost)
+            _tenant = tenancy.registry.resolve(_thost) if hostname(_thost) else None   # same strict Host parse
             if _tenant is None:
                 return await reject(404, "Unknown host.")
             _ttok = tenancy.use(_tenant)

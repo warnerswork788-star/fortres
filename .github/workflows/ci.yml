@@ -176,6 +176,11 @@ jobs:
           key: maven-${{ hashFiles('attacks/mw_java/pom.xml') }}
       - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: python attacks/run_attacks.py ${{ matrix.store }}
+      # The pathway-capped campaign: ~5,150 distinct attacks (none run more than 3 times) against live gateway,
+      # forward-auth (nginx/traefik/envoy), multi-tenant and OIDC servers. Its servers use their own memory stores,
+      # so it runs once, on the memory leg. authlib drives the DPoP proofs and the mock IdP.
+      - if: matrix.store == 'memory'
+        run: pip install -r requirements-oidc.txt && python attacks/pathway_campaign.py
 
   kind:
     # The Helm chart on a real Kubernetes cluster: kind, each supported ingress controller, Fortress's own image.

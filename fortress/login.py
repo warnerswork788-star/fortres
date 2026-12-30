@@ -19,7 +19,7 @@ import unicodedata
 from urllib.parse import parse_qs
 from .config import (LOGIN_ACCOUNT_MAX, LOGIN_FAIL_STATUS, LOGIN_FIELDS, LOGIN_PATHS,
                      LOGIN_VISITOR_MAX, LOGIN_WINDOW, SECRET, STRIKE_LIMIT, log)
-from .helpers import canon, safe_strike, sliding_incr
+from .helpers import canon, canon_views, safe_strike, sliding_incr
 from . import tenancy
 from .observability import METRICS, security_event
 from .stores import StoreDown, store
@@ -30,7 +30,7 @@ KNOWN_TTL = 30 * 86400          # a place that signed in to an account stays kno
 
 def is_login(path, method):
     """Sign-in attempts: any state-changing request to a LOGIN_PATHS path, however the path is spelled."""
-    return bool(_PATHS) and method not in ("GET", "HEAD", "OPTIONS") and canon(path) in _PATHS
+    return bool(_PATHS) and method not in ("GET", "HEAD", "OPTIONS") and any(c in _PATHS for c in canon_views(path))
 
 
 class _Pairs(list):

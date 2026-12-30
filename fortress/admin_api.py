@@ -45,6 +45,15 @@ def config_warnings():
     if FIPS_MODE and not _fips_enforcing():
         w.append("FIPS_MODE is on but the OpenSSL provider is not enforcing FIPS (MD5 is still available): "
                  "this is not a FIPS deployment until it runs on a FIPS-enabled OpenSSL")
+    if POLICY and _c.GATEWAY_OPEN_PATHS:
+        # Open paths skip the session check but still pass through the policy: a catch-all rule such as
+        # {"path": "/", "require": {"authenticated": true}} silently refuses every anonymous webhook.
+        from . import policy as _pol
+        for o in _c.GATEWAY_OPEN_PATHS:
+            probe = o.rstrip("/") or "/"
+            if not all(_pol.decide(probe, m, None)[0] for m in ("GET", "POST")):
+                w.append("GATEWAY_OPEN_PATHS entry %s is refused to anonymous visitors by POLICY_FILE: add a rule "
+                         "such as {\"path\": \"%s\", \"require\": {}} if it must stay open" % (o, probe))
     return w
 
 

@@ -22,7 +22,7 @@ import secrets
 
 from .config import (WEBAUTHN, WEBAUTHN_CREDENTIALS, WEBAUTHN_ORIGIN, WEBAUTHN_PATHS, WEBAUTHN_RP_ID,
                      WEBAUTHN_RP_NAME, log)
-from .helpers import canon
+from .helpers import canon, canon_views
 from .observability import METRICS
 from .stores import store
 
@@ -72,8 +72,7 @@ def required(path):
         return False
     if _PROTECT_ALL:
         return True
-    c = canon(path)
-    return any(c == p or c.startswith(p.rstrip("/") + "/") for p in _PATHS)
+    return any(c == p or c.startswith(p.rstrip("/") + "/") for c in canon_views(path) for p in _PATHS)
 
 
 def _echoed_challenge(cred):
