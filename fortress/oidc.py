@@ -64,7 +64,11 @@ def _b64d(s):
 
 def _safe_return_to(path):
     """Prevent open redirects: only a local, single-slash path is allowed; anything else becomes "/"."""
-    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "\\" in path:
+    if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "\\" in path
+            or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path)):
+        # Control characters too: browsers strip tab/CR/LF from URLs, so "/\t/evil.com" would act as
+        # "//evil.com". Not reachable today (the gate refuses such paths and Starlette percent-encodes the
+        # Location), but this function must be safe on its own.
         return "/"
     return path[:2048]
 
