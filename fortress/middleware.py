@@ -405,7 +405,7 @@ class Fortress:
             _identity = _policy.identity_of(cookie_value(h.get("cookie", ""), ID_COOKIE_NAME), sid)
         # Continuous Access Evaluation: if the IdP revoked this subject (CAE/SSF fan-out), evict the session NOW
         # -- every instance sees the shared revocation within seconds -- instead of waiting out the cookie TTL.
-        if _identity and _cae.enabled() and await _cae.is_revoked(_identity.get("sub")):
+        if _identity and _cae.enabled() and await _cae.is_revoked(_identity.get("sub"), _identity.get("email")):
             await S(store.set("rev:" + sid, SESSION_TTL + 60), None)   # also kill this session id locally
             return ("challenge",) if nav else (401, "Session revoked; sign in again.")
         # CAE step-up: a high-sensitivity route demands a FRESH identity. If the OIDC identity is older than the
@@ -756,11 +756,11 @@ class Fortress:
         if ADMIN_TOKEN and scope["path"].startswith(ADMIN_PATH):
             auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
             if hmac.compare_digest(auth, ("Bearer " + ADMIN_TOKEN).encode()):
-                try:
-                    who_ip = client_ip(scope)
+                try:   # the exact address decides ADMIN_NETWORKS (client_ip collapses IPv6 to its /64)
+                    who_ip, who_addr = client_ip(scope), client_addr(scope)
                 except Exception:   # noqa: BLE001 - no usable address: not an admin
-                    who_ip = "unknown"
-                if not _in_nets(who_ip, ADMIN_NETWORKS):
+                    who_ip, who_addr = "unknown", ""
+                if not _in_nets(who_addr, ADMIN_NETWORKS):
                     log.error("admin request with the right token from %s refused: not in ADMIN_NETWORKS", who_ip)
                     return await reject(403, "Forbidden.")
                 return await admin(scope, receive, send_w, who_ip)
@@ -768,10 +768,10 @@ class Fortress:
             auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
             if hmac.compare_digest(auth, ("Bearer " + SCIM_TOKEN).encode()):
                 try:
-                    who_ip = client_ip(scope)
+                    who_ip, who_addr = client_ip(scope), client_addr(scope)
                 except Exception:   # noqa: BLE001
-                    who_ip = "unknown"
-                if not _in_nets(who_ip, ADMIN_NETWORKS):
+                    who_ip, who_addr = "unknown", ""
+                if not _in_nets(who_addr, ADMIN_NETWORKS):
                     log.error("SCIM request with the right token from %s refused: not in ADMIN_NETWORKS", who_ip)
                     return await reject(403, "Forbidden.")
                 return await _scim.handle(scope, receive, send_w, who_ip)

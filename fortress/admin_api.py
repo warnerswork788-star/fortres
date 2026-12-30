@@ -60,10 +60,15 @@ from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, SCIM_TOKEN, _too_broad)
 from .helpers import (BAN_CACHE, normalize_ip)
 
 def _in_nets(ip, nets):
+    """Is this EXACT client address inside one of `nets`? Callers pass client_addr(), not client_ip(): client_ip()
+    collapses IPv6 to its /64, which ip_address() can't parse, so v31 refused every IPv6 admin -- and a /64 could
+    never satisfy a single-host restriction anyway."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
     return any(a in n for n in nets)
 
 
@@ -102,7 +107,14 @@ async def admin(scope, receive, send, admin_ip):
         return await reply(400, {"detail": "JSON object expected."})
     try:
         if action == "status" and method == "GET":
-            bans = [{"who": k[4:], "seconds_left": t} for k, t in await store.scan("ban:", 1000)]
+            bans = []                           # every namespace: in multi-tenant mode bans live per tenant
+            for ns in tenancy.every_namespace():
+                with tenancy.bound(ns):
+                    rows = await store.scan("ban:", 1000)
+                cut = len(ns.prefix if ns else "") + 4
+                for k, t in rows:
+                    bans.append(dict({"who": k[cut:], "seconds_left": t}, **({"tenant": ns.id if ns else None}
+                                                                              if MULTI_TENANT else {})))
             lists = {"block": [], "allow": []}
             for k, t in await store.scan("acl:", 10000):
                 _, kind, net = k.split(":", 2)
@@ -261,12 +273,13 @@ async def admin(scope, receive, send, admin_ip):
             return await reply(200, {"ok": True, "done": done, "ttl": used})
         if action == "unban":
             who = str(data.get("who", ""))
+            extra = []
             if not _WHO_RE.fullmatch(who):
                 try:
                     if who.startswith("net:"):          # a banned network, as listed by status
                         net = ipaddress.ip_network(who[4:])
                         who = "net:" + str(net)
-                        await store.delete("pb:" + str(net))
+                        extra = ["pb:" + str(net)]
                     elif "/" in who:                     # an IPv6 /64, as bans record IPv6 visitors
                         net = ipaddress.ip_network(who)
                         if net.version != 6 or net.prefixlen != 64:
@@ -277,8 +290,12 @@ async def admin(scope, receive, send, admin_ip):
                 except ValueError:
                     return await reply(400, {"detail": "who must be an IP address, net:<range>, k:<key name> or "
                                                        "s:<session id>."})
-            for k in ("ban:" + who, "st:" + who):
-                await store.delete(k)
+            # Lift it everywhere it can be: the global namespace and, in multi-tenant mode, every tenant's (v31 ran
+            # unbound only, so in multi-tenant mode an unban reached no tenant).
+            for ns in tenancy.every_namespace():
+                with tenancy.bound(ns):
+                    for k in extra + ["ban:" + who, "st:" + who]:
+                        await store.delete(k)
             BAN_CACHE.pop(who, None)
             done = "unbanned %s" % who
         elif action in ("block", "allow", "remove"):

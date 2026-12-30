@@ -34,6 +34,11 @@ def _h(*parts):
     ks = tenancy.secrets()
     return _mac(ks[0] if ks else SECRET, *parts)
 
+def _h_all(*parts):
+    """The MAC of `parts` under EVERY key on the active keyring, primary first. For store keys derived from a MAC
+    (lookups, not verification): something written before a key rotation must still be found after it."""
+    return [_mac(key, *parts) for key in (tenancy.secrets() or SECRETS)]
+
 def _h_valid(sig, *parts):
     """True if `sig` matches the MAC of `parts` under any key on the active verification keyring. In multi-tenant
     mode that is the active tenant's keyring (primary + retired) ONLY -- a token minted for another tenant can

@@ -22,6 +22,7 @@ life of the request. Two independent isolation layers then apply automatically, 
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import hmac
@@ -317,6 +318,29 @@ def use(tenant):
 
 def reset(token):
     _current.reset(token)
+
+
+@contextlib.contextmanager
+def bound(tenant):
+    """Run a block with `tenant` bound (None = unbound), restoring the caller's binding afterwards."""
+    tok = _current.set(tenant)
+    try:
+        yield
+    finally:
+        _current.reset(tok)
+
+
+def unbound():
+    """Run a block in the ONE global namespace (no tenant prefix, the process signing key). For operator-level state
+    that must reach every tenant -- admin/SCIM/IdP revocations and the admin block/allow lists. v31 wrote these
+    unbound (admin and SCIM run before any tenant is bound) but read them tenant-bound, so in multi-tenant mode they
+    silently applied to no tenant at all."""
+    return bound(None)
+
+
+def every_namespace():
+    """Each namespace an operator action must reach: the global one, then every tenant's (multi-tenant only)."""
+    return [None] + list(registry.tenants) if MULTI_TENANT else [None]
 
 
 def prefix():
