@@ -86,6 +86,13 @@ servers. Each fix below has a regression test that fails on the code before it.
   tarpitted or counted, and each request logged a traceback. `Metrics.inc` now takes the metric as `metric`, freeing
   `name` as a label. Found by the pen-test campaign's new scraper family. **Affects v31 (AI-scraper policy) and v32.**
 
+- **"Classify what you forward" made universal.** The servlet matrix+%2f fix now covers EVERY path-based
+  security decision, not just the policy/SSO/DPoP/step-up/risk matchers: honeypot matching and MFA-required
+  (TOTP/WebAuthn) in the gate, and login- and register-path protection in the proxy, all classify the RAW
+  forwarded target too. Forward-auth modes (nginx `$request_uri`, Envoy `raw_path`, Traefik) already carry
+  the raw original URI, so they are covered by the same change. The campaign's new `universal` family drives
+  the obfuscation against policy, DPoP, MFA, honeypot and SSO and asserts each enforces.
+
 - **Servlet matrix-param + encoded-slash path bypass (found pen-testing v32-rc).** A servlet container (Tomcat/
   Jetty) strips a `;`-matrix segment from the RAW request target BEFORE decoding, so `/;x=1%2f%u002e;/admin/.`
   (the whole first segment is one matrix param) collapses to `/admin`. Two problems combined: the ASGI server

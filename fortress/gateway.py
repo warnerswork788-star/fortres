@@ -335,8 +335,12 @@ async def proxy(scope, receive, send, reject, ctx):
                     return
         content = body()
 
-    acct, sign_in = None, _login.is_login(scope["path"], scope["method"])
-    register = _breach.is_register(scope["path"], scope["method"])
+    # Login/register protection must match the RAW forwarded target, not the ASGI-decoded path: a servlet
+    # strips a ";"-matrix segment hiding an encoded slash, so /;x=%2f;/login routes to /login -- classify
+    # what we forward so the rate-limit/breach check can't be dodged by obscuring the path (canon decodes).
+    _rawp = (scope.get("raw_path") or b"").decode("latin-1", "replace") or scope["path"]
+    acct, sign_in = None, _login.is_login(_rawp, scope["method"])
+    register = _breach.is_register(_rawp, scope["method"])
     if sign_in or register:     # read the (small) form to inspect it, then forward exactly those bytes
         raw = b""
         if content is not None:

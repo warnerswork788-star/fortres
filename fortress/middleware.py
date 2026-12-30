@@ -80,8 +80,9 @@ class Fortress:
         # Classify what we FORWARD, not what the ASGI server pre-decoded. The server turns %2f into '/' in `path`
         # before the gate sees it, which splits a `;`-matrix segment that hides an encoded slash -- so a servlet
         # (Tomcat/Jetty) stripping that whole segment from the RAW bytes routes /;x=1%2f.;/admin to /admin while
-        # canon(path) sees /%2e/admin. The protection matchers (policy, SSO, DPoP, step-up, risk) therefore match
-        # on the RAW request target via cpath; canon() fully decodes it, so a path without this trick is unchanged.
+        # canon(path) sees /%2e/admin. EVERY path-based security decision (policy, SSO, DPoP, step-up, risk,
+        # honeypot, MFA-required) therefore classifies the RAW request target via cpath; canon() fully decodes
+        # it, so a path without this trick is unchanged. (login/register matching does the same in gateway.py.)
         cpath = ctx["raw"].decode("latin-1", "replace") if ctx.get("raw") else path
 
         async def S(aw, default):
@@ -122,8 +123,8 @@ class Fortress:
         # per-person human factor. Forcing open_path off here (and gating the API-key / allowlist shortcuts on
         # `not mfa_path` below) routes the request through the normal session + MFA check, so the requirement
         # can't be dodged by also listing the path as open, under an API key, or from an allowlisted address.
-        mfa_path = upstream and ((_totp.enabled() and _totp.required(path))
-                                 or (_webauthn.enabled() and _webauthn.required(path)))
+        mfa_path = upstream and ((_totp.enabled() and _totp.required(cpath))
+                                 or (_webauthn.enabled() and _webauthn.required(cpath)))
         if mfa_path:
             open_path = False
         nav = method in ("GET", "HEAD") and (h.get("sec-fetch-mode") == "navigate" or (
@@ -318,7 +319,7 @@ class Fortress:
                 ctx["appeal"] = True
                 METRICS.inc("fortress_client_integrity_bot_total")
 
-        p = canon(path)
+        p = canon(cpath)
         if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
             await hit(STRIKE_LIMIT, "honeypot")
             return 404, "Not found."
@@ -397,8 +398,8 @@ class Fortress:
         # session-bound MFA cookie (minted at SEC/totp after a correct code). The gate's own endpoints are never
         # `upstream`, so the step-up page and its verify stay reachable while the app path is held back.
         if sid and upstream:
-            _totp_req = _totp.enabled() and _totp.required(path)
-            _wa_req = _webauthn.enabled() and _webauthn.required(path)
+            _totp_req = _totp.enabled() and _totp.required(cpath)
+            _wa_req = _webauthn.enabled() and _webauthn.required(cpath)
             if _totp_req or _wa_req:
                 mfa = cookie_value(h.get("cookie", ""), MFA_COOKIE_NAME)
                 if not (mfa and mfa_ok(mfa, sid)):
@@ -477,6 +478,7 @@ class Fortress:
     async def api_client(self, key, ip, path, h, ctx, now, S):
         """A request carrying an API key: judged as that client, not as a browser visitor."""
         name = apikeys.client_name(key)
+        cpath = ctx["raw"].decode("latin-1", "replace") if ctx.get("raw") else path   # classify the forwarded target
         if name is None or not apikeys.path_allowed(path, ctx.get("raw")):
             if BAN_CACHE.get(ip, 0) > now:
                 return 403, "Access denied."
@@ -491,7 +493,7 @@ class Fortress:
         if vals[0]:
             cache_ban(who)
             return 403, "Access denied."
-        p = canon(path)
+        p = canon(cpath)
         if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
             await S(strike(ip, STRIKE_LIMIT, "honeypot", path, who), None)
             return 404, "Not found."
