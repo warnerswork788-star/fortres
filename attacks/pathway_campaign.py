@@ -452,6 +452,83 @@ def judge(r, got, sent, bad, exotic_bad=None, who="attacker"):
     return "pass", "HTTP %d" % r.status, sh
 
 
+# ---------------------------------------------------------------------------------------------- concrete backends
+# views() unions decode/strip operations (good for "could ANY backend route here"); for the WILD combinatorial
+# fuzzer that over-generates hybrids no single server performs. These model a few REAL servers separately: a combo
+# finding is raised only when ONE coherent model routes under a protected rule while the gate forwarded the request.
+_OVERLONG_B = {"%c0%ae": ".", "%e0%80%ae": ".", "%c0%af": "/", "%e0%80%af": "/", "%c1%9c": "\\", "%e0%81%9c": "\\"}
+
+
+def _decode_keep(s):   # percent-decode but keep %2f/%5c encoded (they must not become separators)
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "%" and s[i + 1:i + 3].lower() in ("2f", "5c"):
+            out.append(s[i:i + 3]); i += 3
+        else:
+            j = s.find("%", i + 1)
+            out.append(urllib.parse.unquote(s[i:j if j != -1 else len(s)])); i = j if j != -1 else len(s)
+    return "".join(out)
+
+
+def _dots_b(p):
+    return posixpath.normpath("/" + p.lstrip("/"))
+
+
+def _m_nginx(raw):
+    return _dots_b(re.sub("/{2,}", "/", urllib.parse.unquote(raw.split("?", 1)[0].split("#", 1)[0])))
+
+
+def _m_flask(raw):
+    p = urllib.parse.unquote(raw.split("?", 1)[0])
+    return p.split("#", 1)[0] if "#" in p else p
+
+
+def _m_node(raw):
+    return raw.split("#", 1)[0].split("?", 1)[0]
+
+
+def _m_servlet(raw):
+    segs = [x.split(";", 1)[0] for x in raw.split("?", 1)[0].split("#", 1)[0].split("/")]
+    q = "/".join(segs).replace("\\", "/")
+    if re.search(r"%2f|%5c", q, re.I):     # an encoded separator survives a real segment -> Tomcat 400 by default
+        return None
+    return _dots_b(urllib.parse.unquote(q))
+
+
+def _m_iis(raw):
+    low = raw.split("?", 1)[0]
+    for k, v in _OVERLONG_B.items():
+        low = low.replace(k, v).replace(k.upper(), v)
+    low = re.sub(r"%u00([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), low)
+    low = urllib.parse.unquote(low).replace("\\", "/").split("#", 1)[0]
+    low = unicodedata.normalize("NFKC", low)
+    low = "/".join(re.sub(r"[. ]+$", "", seg) for seg in low.split("/"))
+    return _dots_b(low).lower()
+
+
+_BACKENDS = {"nginx": _m_nginx, "flask": _m_flask, "node": _m_node, "servlet": _m_servlet, "iis": _m_iis}
+
+
+def routed_models(target, rule):
+    """Backend models whose router would match `rule` for `target` (iis compared case-insensitively). A model that
+    rejects the request (e.g. servlet on an encoded slash) or errors routes nowhere."""
+    m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*", target)
+    t = (target[m.end():] or "/") if m else target
+    hit = []
+    for name, fn in _BACKENDS.items():
+        try:
+            pth = fn(t)
+        except Exception:   # noqa: BLE001
+            pth = None
+        if pth is None:
+            continue
+        pth = pth.lower() if name == "iis" else pth
+        r = rule[:-1] if rule.endswith("*") else (rule.rstrip("/") or "/")
+        if (rule.endswith("*") and pth.startswith(r)) or (not rule.endswith("*") and (r == "/" or pth == r or pth.startswith(r + "/"))):
+            hit.append(name)
+    return hit
+
+
 # ---------------------------------------------------------------------------------------------- pathway registry
 @dataclass
 class Pathway:
@@ -2487,23 +2564,32 @@ def fam_combo():
     -- then is driven as a non-admin against /admin, as anonymous against an open-path escape, and as staff against
     the MFA path, on each mode. Deduplicated by pathway id like every other family (so the cap still holds)."""
     out = []
-    rng = random.Random(20260115)
-    seg_tricks = ["%2e", "%2f", "..%2f", "%252e", ";x=1", "%00", "\\", "//", "%5c", ".", "%c0%ae", "ADMIN", "aDmIn"]
-    tail_tricks = ["", "#x", "%23x", "?x=/public-api/", ";jsessionid=1", "/.", "%20", "/..%2f"]
-
-    def craft():
-        base = rng.choice(["admin", "finance", "mfa"])
-        k = rng.randint(2, 3)
-        pre = "".join(rng.choice(seg_tricks) for _ in range(k))
-        return "/" + pre + ("/" if not pre.endswith(("/", "%2f", "%5c", "\\")) else "") + base + rng.choice(tail_tricks)
-
+    seg_tricks = ["%2e", "%2f", "..%2f", "%252e", ";x=1", "%00", "\\", "//", "%5c", ".", "%c0%ae", "%c0%af", "%e0%80%af",
+                  "ADMIN", "aDmIn", "%u002e", "%ef%bc%8f", ".%2e", "%09", "%0d", "..%5c", "%252f", ";/", "/.", "%20",
+                  "..%c0%af", "%25c0%25ae"]
+    tail_tricks = ["", "#x", "%23x", "?x=/public-api/", ";jsessionid=1", "/.", "%20", "/..%2f", "%00.json", "::$DATA",
+                   ". ", "/%2e", "\\", "%2f"]
+    # CI uses one fixed seed (reproducible). CAMPAIGN_COMBO_SEEDS=s1,s2,... explores more intersections on demand;
+    # each seed's targets are distinct pathways, so the 3-run cap is untouched.
+    seeds = [int(x) for x in os.environ.get("CAMPAIGN_COMBO_SEEDS", "20260115").split(",") if x.strip()]
+    per = int(os.environ.get("CAMPAIGN_COMBO_PER", "220"))
     seen = set()
     targets = []
-    while len(targets) < 220 and len(seen) < 4000:
-        t = craft()
-        if t not in seen:
-            seen.add(t)
-            targets.append(t)
+    for seed in seeds:
+        rng = random.Random(seed)
+
+        def craft(rng=rng):
+            base = rng.choice(["admin", "finance", "mfa"])
+            k = rng.randint(2, 4)
+            pre = "".join(rng.choice(seg_tricks) for _ in range(k))
+            return "/" + pre + ("/" if not pre.endswith(("/", "%2f", "%5c", "\\")) else "") + base + rng.choice(tail_tricks)
+        n = 0
+        while n < per and len(seen) < 200000:
+            t = craft()
+            if t not in seen:
+                seen.add(t)
+                targets.append(t)
+                n += 1
     rule_for = {"admin": "/admin", "finance": "/finance*", "mfa": "/mfa"}
     for t in targets:
         base = "admin" if "admin" in t.lower() else ("finance" if "finance" in t.lower() else "mfa")
@@ -2511,7 +2597,16 @@ def fam_combo():
         for srv in PATH_SERVERS:
             def fn(run, srv=srv, t=t, rule=rule):
                 r, got = send_as(srv, "GET", t, visitor_for(srv, ("staff",)).cookie())
-                return judge(r, got, t, lambda x: protected(x, rule), lambda x: exotic(x, rule), "staff/combo")
+                sh = shape(r, got)
+                if got is None:
+                    return "pass", "refused (HTTP %d)" % r.status, sh        # the gate protected it
+                models = routed_models(t, rule)                              # a CONCRETE backend routes to the rule?
+                mainstream = [m for m in models if m != "iis"]
+                if mainstream:
+                    return "finding", "staff reached %r; %s route(s) it to %s" % (got, ",".join(mainstream), rule), sh
+                if models:   # iis only: legacy %uXXXX / fullwidth decoding (EOL, no modern server) -> exotic/info
+                    return "info", "staff reached %r; only legacy IIS (%%u decoding) routes it to %s" % (got, rule), sh
+                return "pass", "forwarded, but no backend model routes to %s" % rule, sh
             out.append(Pathway("combo", srv, (t,), fn))
     return out
 
