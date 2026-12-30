@@ -55,6 +55,33 @@ keys, admin and SCIM authentication, tenant hostname ownership, body and JSON li
 (no untrusted input in `run:` steps, every action pinned by SHA, least-privilege permissions), the container and
 Helm security context, and fail-closed behaviour in all six language integrations.
 
+**Security — found by a pathway-capped pen-test campaign.** `attacks/pathway_campaign.py` ran 5,162 attacks over
+5,154 distinct pathways (no pathway more than 3 times) against live gateway, forward-auth, multi-tenant and OIDC
+servers. Each fix below has a regression test that fails on the code before it.
+- **Policy and second-factor bypass with a raw `#` (High).** gunicorn (Flask/Django) and Node's URL parser
+  (Express) cut the path at a raw `#`, so `/admin#panel` is routed as `/admin`, while every path rule here saw
+  `/admin#panel`. Reproduced against a real gunicorn backend: a staff member reached `/admin`, and `/mfa#settings`
+  reached `/mfa` without the second factor. RFC 9112 doesn't allow a raw `#` in a request target, so it is now
+  refused (400) at every entry point. **Policy part: v31. Second-factor part: v30 and v31.**
+- **Host header injection (Medium-High).** Only the text before the first `:` of `Host` was checked, so
+  `Host: app.example:@evil.example` passed `ALLOWED_HOSTS` and reached the app verbatim as `X-Forwarded-Host`. A
+  password-reset link built from it points at `evil.example`. A `Host` that isn't a valid `host[:port]` is now
+  refused (400), as RFC 9112 requires. **Affects v20 (the oldest release checked) through v31.**
+- **Groups and roles matched case-insensitively (Low-Medium, IdP-dependent).** `Admins` satisfied a rule requiring
+  `admins`. They now match exactly; emails and domains stay case-insensitive. **Affects v31.**
+- **Spoofable headers reached the app (Low-Medium).** Client copies of `X-Envoy-*` (an Envoy/Istio sidecar behind
+  the gate would honour them), `X-Original-Host`, `X-Host`, `X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`,
+  `X-ProxyUser-Ip`, `X-Forwarded-By`, `X-Forwarded-Uri` and `X-Forwarded-Method` are now stripped.
+- **Windows/IIS and Unicode path aliases (Low).** `/admin.`, `/admin%20`, `/admin::$DATA` and full-width
+  `/ａｄｍｉｎ` escaped every path rule; `canon()` now folds them, which can only widen what a rule covers. Overlong
+  UTF-8 escapes (`%c0%ae`), which no valid encoder produces, are refused.
+- **DPoP `htm` compared case-insensitively (Info).** It now must equal the request method exactly (RFC 9449).
+- **Open paths refused by a catch-all policy rule, silently (usability).** `selfcheck` `config_warnings` and the
+  startup log now name any `GATEWAY_OPEN_PATHS` entry the policy refuses to anonymous visitors.
+
+Still informational: a leading `//host/...` is routed as an authority only by backends that misparse it
+(Werkzeug, gunicorn, Go and Node treat it as a path).
+
 **Corrections to v31**
 - **Store breaker:** half-open is now single-flight. In v31 every concurrent request probed the dead store (200 of
   200 waited the full timeout); now exactly one does and the rest short-circuit.
@@ -83,9 +110,9 @@ Helm security context, and fail-closed behaviour in all six language integration
   Its "anything to review?" check no longer matches its own section heading (it used to file an issue every
   week).
 
-Verified before merge: full test suite **1131 passed**, attack suite **570 / 0**, differential fuzz 8,070 targets
+Verified before merge: full test suite **1206 passed**, attack suite **570 / 0**, differential fuzz 8,070 targets
 with 0 gating bugs, policy fixtures 8/8, replay demo all defended, assumptions ledger and evidence baseline OK,
-ruff + bandit clean.
+ruff + bandit clean, and the pen-test campaign at 0 findings over 5,154 pathways.
 
 ## v31 — hardening release
 
