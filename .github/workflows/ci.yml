@@ -235,21 +235,29 @@ jobs:
             - role: control-plane
               labels: {ingress-ready: "true"}
               extraPortMappings:
-                - {containerPort: HTTP_PORT, hostPort: 80}
-                - {containerPort: HTTPS_PORT, hostPort: 443}
+                - {containerPort: HTTP_PORT, hostPort: 80, listenAddress: "127.0.0.1"}
+                - {containerPort: HTTPS_PORT, hostPort: 443, listenAddress: "127.0.0.1"}
           YAML
           # Istio's gateway is a NodePort Service; the other controllers bind the node's ports directly.
           if [ "$CONTROLLER" = istio ] || [ "$CONTROLLER" = envoy-gateway ]; then sed -i 's/HTTP_PORT/30080/; s/HTTPS_PORT/30443/' kind.yaml
           else sed -i 's/HTTP_PORT/80/; s/HTTPS_PORT/443/' kind.yaml; fi
-          # kind needs the runner's ports 80 and 443. If something already holds one, name it in the log and free
-          # it, then retry once after a pause (a runner has failed here with "address already in use"). The only
-          # thing that binds the host ports in CI is a Docker container, so a stray one (e.g. a half-torn-down
-          # cluster) is removed; plain `kind delete cluster` frees the ports only when kind's own node holds them.
-          busy() { sudo ss -Hltnp '( sport = :80 or sport = :443 )'; }
+          # kind publishes ports 80 and 443 on 127.0.0.1 only -- the address fortress.test resolves to (see the
+          # /etc/hosts line below). Some GitHub runners run their own "outbound-proxy" on 127.0.0.2:443, and Linux
+          # refuses a wildcard (0.0.0.0) bind while any address holds the port, so kind's default listenAddress
+          # failed there with "address already in use". If something still holds 127.0.0.1 or a wildcard on 80/443,
+          # name it in the log and free it, then retry once after a pause. The only thing that binds these ports in
+          # CI is a Docker container, so a stray one (e.g. a half-torn-down cluster) is removed; plain
+          # `kind delete cluster` frees the ports only when kind's own node holds them.
+          busy() { sudo ss -Hltnp '( sport = :80 or sport = :443 )' | awk '$4 ~ /^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]):/'; }
           free_ports() { local c; c=$(docker ps -q --filter publish=80 --filter publish=443); [ -n "$c" ] && docker rm -f $c || true; }
-          if [ -n "$(busy)" ]; then echo "::warning::ports 80/443 already in use:"; busy; free_ports; sleep 5; fi
+          # Hold 127.0.0.2:443 the way GitHub's outbound-proxy does on some runners, so EVERY run proves kind needs no
+          # wildcard bind (where the real proxy is already there this bind just fails, and the condition holds anyway).
+          sudo python3 -c 'import socket, time; s = socket.socket(); s.bind(("127.0.0.2", 443)); s.listen(); time.sleep(3600)' &
+          sleep 1
+          echo "::group::listeners on 80/443 before kind (info)"; sudo ss -Hltnp '( sport = :80 or sport = :443 )' || true; echo "::endgroup::"
+          if [ -n "$(busy)" ]; then echo "::warning::ports 80/443 on 127.0.0.1 already in use:"; busy; free_ports; sleep 5; fi
           if ! kind create cluster --config kind.yaml --wait 120s; then
-            echo "kind failed; listening on 80/443:"; busy; docker ps -a
+            echo "kind failed; listening on 80/443 (all addresses):"; sudo ss -Hltnp '( sport = :80 or sport = :443 )'; docker ps -a
             kind delete cluster || true
             free_ports
             sleep 20
