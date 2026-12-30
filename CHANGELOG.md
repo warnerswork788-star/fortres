@@ -79,6 +79,13 @@ servers. Each fix below has a regression test that fails on the code before it.
 - **Open paths refused by a catch-all policy rule, silently (usability).** `selfcheck` `config_warnings` and the
   startup log now name any `GATEWAY_OPEN_PATHS` entry the policy refuses to anonymous visitors.
 
+- **AI-scraper policy crashed the gate (correctness, fail-closed).** With `AI_SCRAPER_POLICY` set to
+  block/limit/tarpit/allow, every request from a recognised AI-scraper User-Agent raised `TypeError` in the metrics
+  counter (`Metrics.inc` took the metric as `name`, and the counter also labels by `name=<scraper>`). The gate
+  caught it and answered 400, so the scraper was still refused, but the policy never actually blocked, rate-limited,
+  tarpitted or counted, and each request logged a traceback. `Metrics.inc` now takes the metric as `metric`, freeing
+  `name` as a label. Found by the pen-test campaign's new scraper family. **Affects v31 (AI-scraper policy) and v32.**
+
 Still informational: a leading `//host/...` is routed as an authority only by backends that misparse it
 (Werkzeug, gunicorn, Go and Node treat it as a path).
 

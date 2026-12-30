@@ -32,8 +32,10 @@ class Metrics:
         self.c = collections.Counter()
         self.started = time.time()
 
-    def inc(self, name, n=1, **labels):
-        self.c[(name, tuple(sorted(labels.items())))] += n
+    def inc(self, metric, n=1, **labels):
+        # `metric` (not `name`) so a caller can use a label literally called name= -- the AI-scraper counter does
+        # (name=<scraper>), and the old signature made every AI-scraper request raise TypeError in the gate.
+        self.c[(metric, tuple(sorted(labels.items())))] += n
 
     def render(self, gauges):
         help_ = {"fortress_requests_total": "Requests judged by Fortress, by outcome and HTTP status.",
