@@ -36,6 +36,9 @@ store failures, a worker **opens a circuit breaker** for `STORE_CB_COOLDOWN` sec
 short-circuit to a fast `StoreDown` instead of waiting the timeout and hammering the dead backend. The fast
 `StoreDown` is handled exactly like any other store outage — `FAIL_OPEN` decides degrade-safe (allow, counters
 skipped) vs fail-closed (503) — so a Redis blip degrades gracefully **per worker, without a thundering herd**.
-After the cooldown the breaker goes **half-open**; the first successful probe **closes** it. `selfcheck` reports
-`store_breaker: closed|half-open|open`; set `STORE_CB_FAILS=0` to disable. This bounds the blast radius of a
-store partition to one timeout per worker per cooldown window, not one per request.
+After the cooldown the breaker goes **half-open** and probes with **exactly one** request (single-flight): every
+other request short-circuits while that probe is in flight (`probing`), the first successful probe **closes** the
+breaker, and a failed one re-opens it. `selfcheck` reports `store_breaker: closed|half-open|probing|open`; set
+`STORE_CB_FAILS=0` to disable. This bounds the blast radius of a store partition to one timeout per worker per
+cooldown window, not one per request. (v31 let every concurrent request through at half-open, so each cooldown
+ended in a burst of full timeouts; fixed in v32.)
