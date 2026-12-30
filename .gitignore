@@ -26,3 +26,8 @@ fortress_standalone.py
 # fallback in fortress/fastpath.py is the default, so the extension's absence changes nothing but speed.
 /accel/target/
 fortress_accel*.so
+
+# PyInstaller standalone-binary build output
+build/
+dist/
+*.manifest
