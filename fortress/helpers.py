@@ -182,11 +182,6 @@ def canon(path):
         rest = path[i + 3:]             # servers route on the PATH, not the authority -- strip scheme://authority
         slash = rest.find("/")          # so trap/login matching can't be dodged by hiding the path behind a host
         path = rest[slash:] if slash != -1 else "/"
-    # Matrix params are stripped by servlet containers (Tomcat/Jetty) on the RAW path, BEFORE percent-decoding, so a
-    # ';'-segment that hides an encoded slash (/x;a%2fb;/admin) is dropped WHOLE rather than split by the decoded
-    # slash. Strip here too: the post-decode strip alone would decode %2f first and leave a surviving segment behind
-    # (/;x=1%2f%u002e;/admin -> canon /%u002e/admin instead of /admin), dodging a path rule a servlet still routes.
-    path = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
     for _ in range(8):                  # decode to a FIXED POINT (cap 8): a backend that percent-decodes N times
         dec = _decode_step(path)        # would otherwise see traversal that a fixed 2-pass decode leaves encoded
         if dec == path:                 # (e.g. %25252e%25252e -> .. on the 3rd pass), dodging trap/login matching
@@ -244,6 +239,25 @@ def canon_rule(rule):
     return canon(rule or "/")
 
 
+def canon_servlet(path):
+    """The servlet (Tomcat/Jetty) reading of a path: ';' matrix params are stripped from the RAW path BEFORE
+    percent-decoding, so a segment hiding an encoded slash (/;x=1%2f%u002e;/admin) is dropped WHOLE and the path
+    collapses to /admin. canon() itself stays faithful to proxies that keep ';' literal and decode %2f into real
+    segments (nginx, Go net/http), so it still matches what they route; protection combines BOTH readings."""
+    return canon("/".join(seg.split(";", 1)[0] for seg in path.split("/")))
+
+
+def canon_views(path):
+    """Both backend readings of a request path -- the decode-first canon() (nginx/Go) and, only when a ';' is
+    present, the strip-first servlet canon. Protection matchers test membership against every reading so neither a
+    matrix-stripping servlet nor a literal-';' proxy can route a request under a rule the gate did not apply."""
+    c = canon(path)
+    if ";" not in path:
+        return (c,)
+    cs = canon_servlet(path)
+    return (c, cs) if cs != c else (c,)
+
+
 def path_under(path, rule, canonical=None):
     """Does a protection RULE cover this request path? Both sides are compared in canonical form, so //, /./, ../,
     case, ;params, percent-encoding and absolute-URI targets can't move a request out from under a rule while the
@@ -255,15 +269,20 @@ def path_under(path, rule, canonical=None):
     Prefix semantics: by default a segment-boundary prefix ('/app' covers '/app' and '/app/x', not '/apple'); a
     trailing '*' makes it a string prefix ('/api*' also covers '/apiv2'). '/' covers everything. Pass
     `canonical=canon(path)` when matching many rules against one request."""
-    c = canonical if canonical is not None else canon(path)
     star = rule.endswith("*")
     r = rule[:-1] if star else rule
     rc = canon_rule(r)
     if rc == "/":
         return True
-    if star and not r.endswith("/"):
-        return c.startswith(rc)
-    return c == rc or c.startswith(rc + "/")
+
+    def _hit(c):
+        if star and not r.endswith("/"):
+            return c.startswith(rc)
+        return c == rc or c.startswith(rc + "/")
+    if _hit(canonical if canonical is not None else canon(path)):
+        return True
+    # a ';'-matrix path a servlet would strip-then-route may reach the rule even when the decode-first canon does not
+    return ";" in path and _hit(canon_servlet(path))
 
 SUBRESOURCE = {"image", "script", "style", "iframe", "frame", "embed", "object", "audio", "video",
                "track", "font", "manifest", "worker", "sharedworker", "serviceworker", "report", "xslt"}

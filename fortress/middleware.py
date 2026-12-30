@@ -37,7 +37,7 @@ def _shadow(verdict, path, method):
 from .stores import (StoreDown, store)
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN, SCIM_TOKEN)
 from .feeds import Feeds
-from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, overlong, check_session, client_addr, client_ip, cookie_value,
+from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon_views, overlong, check_session, client_addr, client_ip, cookie_value,
     forced_request, hostname, mfa_ok, parse_headers, security_headers, strike, suspicious)
 from . import totp as _totp
 from . import webauthn as _webauthn
@@ -319,8 +319,7 @@ class Fortress:
                 ctx["appeal"] = True
                 METRICS.inc("fortress_client_integrity_bot_total")
 
-        p = canon(cpath)
-        if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
+        if any(p in HONEYPOTS or p.startswith(HONEY_PREFIXES) for p in canon_views(cpath)):
             await hit(STRIKE_LIMIT, "honeypot")
             return 404, "Not found."
 
@@ -493,8 +492,7 @@ class Fortress:
         if vals[0]:
             cache_ban(who)
             return 403, "Access denied."
-        p = canon(cpath)
-        if p in HONEYPOTS or p.startswith(HONEY_PREFIXES):
+        if any(p in HONEYPOTS or p.startswith(HONEY_PREFIXES) for p in canon_views(cpath)):
             await S(strike(ip, STRIKE_LIMIT, "honeypot", path, who), None)
             return 404, "Not found."
         if vals[2] * (1 - (now % 60) / 60) + vals[1] > apikeys.RATE_MAX:

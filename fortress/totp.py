@@ -23,7 +23,7 @@ import struct
 import time
 
 from .config import TOTP_DIGITS, TOTP_PATHS, TOTP_SECRETS, TOTP_STEP, log
-from .helpers import canon
+from .helpers import canon, canon_views
 from .observability import METRICS
 from .stores import store
 
@@ -39,8 +39,7 @@ def required(path):
         return False
     if _PROTECT_ALL:
         return True
-    c = canon(path)
-    return any(c == p or c.startswith(p.rstrip("/") + "/") for p in _PATHS)
+    return any(c == p or c.startswith(p.rstrip("/") + "/") for c in canon_views(path) for p in _PATHS)
 
 # Decode the configured base32 secrets once. An unparseable secret is dropped with a warning rather than taking
 # the gate down; config.py has already refused an empty/short set when TOTP is required.

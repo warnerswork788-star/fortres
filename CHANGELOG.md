@@ -112,11 +112,14 @@ servers. Each fix below has a regression test that fails on the code before it.
   (the whole first segment is one matrix param) collapses to `/admin`. Two problems combined: the ASGI server
   decodes `%2f` to `/` before the gate, splitting that segment; and `canon()` then stripped matrix params only
   after decoding, leaving `/%2e/admin`, so a path rule for `/admin` did not fire and a non-admin was forwarded
-  (a servlet backend then serves `/admin`). Fixed on both sides: `canon()` strips matrix params before decoding
-  too (dropping a segment that hides an encoded slash whole), and the gate's protection matchers (policy, SSO,
-  DPoP, step-up, risk) now classify the RAW request target rather than the server-decoded path -- "classify what
-  you forward". Normal paths (no literal `;`) are unchanged. Verified: Node and Werkzeug do not route it to
-  `/admin`, a servlet does, and the gate now denies it. **Affects v31-v32** (the policy/DPoP/step-up matchers).
+  (a servlet backend then serves `/admin`). Fixed without weakening protection for other servers: `canon()` stays
+  faithful to proxies that keep `;` literal and decode `%2f` into real segments (nginx, Go `net/http`), so it
+  still matches what they route; a new `canon_servlet()` captures the strip-first servlet reading; and protection
+  matching tests BOTH readings via `canon_views`/`path_under`, enforcing if either reaches a rule (over-match,
+  never under-match). The gate also classifies the RAW forwarded target (not the ASGI-decoded path) everywhere.
+  Normal paths (no literal `;`) are unchanged. Verified against **live nginx and Go** (`diff_fuzz --live`,
+  0 gating divergences), Node and Werkzeug (do not route it to `/admin`), and a servlet (does) -- the gate now
+  denies it. **Affects v31-v32** (the policy/DPoP/step-up matchers).
 
 Still informational: a leading `//host/...` is routed as an authority only by backends that misparse it
 (Werkzeug, gunicorn, Go and Node treat it as a path).
