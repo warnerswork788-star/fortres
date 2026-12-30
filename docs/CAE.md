@@ -7,7 +7,9 @@ This documents the **exact staleness window** and the **step-up** control for hi
 Two distinct cases:
 
 1. **Full revocation** (disable / impossible-travel / explicit CAE/SSF or SCIM event → `cae.revoke(subject)`):
-   Fortress checks `is_revoked(sub)` **on every request** against the shared store. So enforcement lag =
+   Fortress checks the session's `sub` **and** email against the revocation list **on every request**, in the
+   shared store's one global namespace (so a revocation from the admin API or SCIM reaches every tenant, and it
+   survives a `SERVER_SECRET` rotation: lookups try every key on the keyring). So enforcement lag =
    **store write-to-read visibility** (sub-second on Redis; immediate on a single SQLite host) **+ at most one
    in-flight request** — **not** the cookie TTL, and fleet-wide (every instance reads the same key).
 

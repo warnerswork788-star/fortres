@@ -3,7 +3,7 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
-## v32 — security fix, v31 corrections, and auto-repair for the v31 additions
+## v32 — security fixes, v31 corrections, and auto-repair for the v31 additions
 
 **Security — upgrade from v31.** Every protection that applies by path matched the **raw** request path: policy
 rules, SSO-required paths (`OIDC_PATHS`), DPoP-required paths, CAE step-up paths and risk sensitivity. A
@@ -13,6 +13,46 @@ before routing). All five now compare in canonical form (`helpers.path_under`). 
 (`GATEWAY_OPEN_PATHS`, `API_KEY_PATHS`) still accept only plain raw paths, so nothing becomes more exempt. A new
 regression test drives the real gate as an authenticated non-admin across 12 spellings. **Affects v31 only**
 (v30 and earlier don't contain these matchers).
+
+**Security — found by a full audit of v31.** Each was reproduced against v31 first; each fix has a regression
+test that fails on the v31 code.
+- **DPoP session binding could be bypassed (High).** The binding lived only in the `zt_dpop` cookie, whose MAC did
+  not cover the session, and a session was re-bound whenever that cookie was absent. A thief with a stolen session
+  cookie left `zt_dpop` out (or brought one minted for their own session) and was bound to their own key, which
+  is the attack DPoP exists to stop. The server now records which key each session is bound to (claimed
+  atomically on first use), and the cookie is MAC'd with the session id. A legitimate client's parallel first
+  requests still all pass. Trust on first use remains: whoever uses a session first binds it. **Affects v31 only.**
+- **Revocation by email never matched (High).** The gate checked a revoked identity against the OIDC `sub` only.
+  SCIM revokes by `userName` (an email at Okta and Entra by default), the admin API documents "sub or email", and
+  most IdPs issue an opaque `sub`. So a deprovisioned user kept access until their session expired. Revocations
+  now match the `sub` or the email (case-insensitively). **Affects v31 only.**
+- **Multi-tenant: operator controls reached no tenant (High, multi-tenant only).** The admin API and SCIM run
+  before a tenant is bound, but the gate reads tenant-bound, so admin block/allow lists, unbans and admin/SCIM
+  revocations were written where no tenant looked. The admin API answered "ok" and nothing changed. Operator-level
+  state now lives in one global namespace that every tenant reads; unban and status cover every tenant.
+  **Affects v31 only.**
+- **Rotating `SERVER_SECRET` un-revoked everyone (Medium).** Revocation lookups used the primary key only, while
+  the revoked user's old session still verified under the retired key. Lookups now try every key on the keyring.
+  **Affects v31 only.**
+- **SIEM log injection (Medium).** CEF (the default format) escaped `|` in header fields but not `\` first, so a
+  request path containing `\|` broke out of the Name field and forged Severity. Paths reach the header through
+  shadow-mode events and the breached-password event. RFC 5424 values were unquoted, so an encoded space could add
+  a forged `key=value` field. Both are now escaped per format. **Affects v31 only.**
+- **Replay guards evicted first under a key flood (Low).** When the memory store filled up, it evicted TOTP,
+  DPoP and OIDC replay marks and WebAuthn sign counts before ordinary counters, because they are the shortest-
+  lived keys and weren't protected. They are now evicted last. **The TOTP part affects v30 too.**
+- **IPv6 admins were always refused (Low, fails closed).** `ADMIN_NETWORKS` was checked against the address
+  collapsed to its /64, which can't be parsed as an address, so every IPv6 admin and SCIM client got 403. The
+  exact address is now checked. **Affects v30 and v31.**
+- **`MULTI_TENANT` with `FORWARD_AUTH` (fails closed).** It started, then refused every tenant's sessions, because
+  forward-auth decisions run before a tenant is bound. It is now refused at startup. **Affects v31.**
+- Hardening, not reachable: the OIDC return path also refuses control characters.
+
+Audited and found sound: client address derivation (`X-Forwarded-For`, Cloudflare), the PoW challenge, session
+and MFA tokens, the gateway's header stripping, TOTP and WebAuthn replay, OIDC state/nonce and redirects, API
+keys, admin and SCIM authentication, tenant hostname ownership, body and JSON limits, GitHub Actions
+(no untrusted input in `run:` steps, every action pinned by SHA, least-privilege permissions), the container and
+Helm security context, and fail-closed behaviour in all six language integrations.
 
 **Corrections to v31**
 - **Store breaker:** half-open is now single-flight. In v31 every concurrent request probed the dead store (200 of

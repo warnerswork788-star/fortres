@@ -27,9 +27,13 @@ Monitor agent, Graylog, rsyslog, etc.). No extra dependency — syslog export us
 
 ## Formats
 
-- **CEF:** `CEF:0|Fortress|gateway|1|<event-type>|<message>|<severity 0-10>|key=val …` — pipes in the header and
-  `=`/`\` in extensions are escaped; newlines are scrubbed.
-- **RFC5424:** a syslog line `<PRI>1 <ts> <host> fortress - - - <event-type> <message> key=val …`.
+- **CEF:** `CEF:0|Fortress|gateway|1|<event-type>|<message>|<severity 0-10>|key=val …` — header fields escape
+  `\` then `|` (the CEF spec's order), extensions escape `\` and `=`, and newlines are scrubbed, so request data
+  can't break out of a field. (v31 escaped only `|` in the header, so a request path containing `\|` could forge
+  the Severity field. Fixed in v32.)
+- **RFC5424:** a syslog line `<PRI>1 <ts> <host> fortress - - - <event-type> <message> key=val …`. A value that
+  holds whitespace, `=`, `"` or `\` is written as a JSON-quoted string (`path="/x y"`), so it can't add a forged
+  `key=value` field. (Unquoted in v31.)
 - **JSON:** the full event object as the syslog MSG (`{"type":…,"msg":…,"level":…, …fields}`).
 
 All three are wrapped with a proper syslog PRI header (`SIEM_FACILITY` + severity derived from the event level).

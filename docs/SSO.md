@@ -111,9 +111,12 @@ private key, carrying `htm` (method), `htu` (this URL), `iat` and a unique `jti`
 JWT header. Fortress verifies: the signature (asymmetric algs only — never `none`/HS), `typ: dpop+jwt`, that
 `htm`/`htu` match this exact request (a proof can't be replayed elsewhere), that `iat` is fresh, and that the
 `jti` hasn't been seen (store-backed replay guard, **fail-closed** if the store is down). It then computes the
-JWK thumbprint (`jkt`, RFC 7638) and **binds the session to it**: the first protected request sets a signed
-`zt_dpop` cookie carrying the `jkt`; every later request must present a proof from the **same** key, or it's
-refused. `selfcheck` reports `dpop` (`on`, `off`, or `degraded` if `DPOP_PATHS` is set but authlib is absent).
+JWK thumbprint (`jkt`, RFC 7638) and **binds the session to it**: the first protected request records the `jkt`
+for that session **server-side** (claimed atomically, so two racing first requests can't bind two keys) and sets a
+`zt_dpop` cookie MAC'd with the session id. Every later request must present a proof from the **same** key, or
+it's refused, with or without the cookie. (v31 kept the binding only in the cookie, so a thief with a stolen
+session cookie could leave `zt_dpop` out and be bound to their own key. Fixed in v32.) The binding is
+trust-on-first-use: whoever makes the first protected request with a session binds it. `selfcheck` reports `dpop` (`on`, `off`, or `degraded` if `DPOP_PATHS` is set but authlib is absent).
 
 **Honest scope.** This sender-constrains the session cookie against replay from another device; it is not a full
 OAuth DPoP access-token issuer, and it needs a client that actually generates a key and signs proofs (browsers
@@ -139,7 +142,10 @@ served so the IdP's connection test passes.
 
 **Subject mapping (important).** With no user store, the subject revoked is, in order: the resource's `userName`,
 its primary/first email, else the `{id}` in the URL. Configure the IdP's SCIM `userName` to the **same
-identifier Fortress sees as the OIDC subject** (usually email) so a `DELETE /Users/<id>` revokes the right person.
+identifier Fortress sees** for that user, their email or their OIDC `sub`, so a `DELETE /Users/<id>` revokes the
+right person. Revocations match either one (emails case-insensitively). v31 matched the `sub` only, so with the
+usual `userName` = email setup and an IdP that issues opaque `sub`s, SCIM deprovisioning never evicted anyone.
+Fixed in v32.
 
 **Honest scope.** This is a deprovisioning *receiver*, not full SCIM CRUD or directory sync; it exists to close
 the loop from "disabled in the IdP" to "evicted at the gate." Provisioning *into* an app is the app's / IdP's job.
