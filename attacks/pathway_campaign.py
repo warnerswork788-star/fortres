@@ -36,9 +36,11 @@ import itertools
 import json
 import os
 import posixpath
+import random
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -70,10 +72,14 @@ POLICY = {"rules": [
     # an operator must allow them explicitly, as here.
     {"path": "/public-api", "require": {}},
     {"path": "/webhooks/stripe", "require": {}},
+    {"path": "/signin", "require": {}},
 ]}
 OPEN = ("/webhooks/stripe", "/public-api")          # GATEWAY_OPEN_PATHS (segment prefixes)
 TENANTS = {"a": ("tenant-a", "a.campaign.test", "tenant-a-secret-" + "1" * 32),
-           "b": ("tenant-b", "b.campaign.test", "tenant-b-secret-" + "2" * 32)}
+           "b": ("tenant-b", "b.campaign.test", "tenant-b-secret-" + "2" * 32),
+           "q": ("tenant-q", "q.campaign.test", "tenant-q-secret-" + "3" * 32)}     # quota-capped (metering family)
+QUOTA_Q = 40
+AUDIT = {}                                           # the gateway's audit chain + anchors (evidence family)
 LIVE = set()                                         # the only ports this campaign ever connects to
 SERVERS = {}
 
@@ -272,21 +278,36 @@ class Visitor:
     """A signed-in visitor: the session cookie plus, optionally, the identity and second-factor cookies a real sign-in
     and step-up would set."""
 
-    def __init__(self, groups=("staff",), ua=UA, identity=True, mfa=False, email="staff@example.com", iat=None):
-        self.ua = ua
-        self.token, self.csrf = mint_session(ua)
+    def __init__(self, groups=("staff",), ua=UA, identity=True, mfa=False, email="staff@example.com", iat=None,
+                 key=SECRET, secure=False):
+        self.ua, self.key, self.secure = ua, key, secure
+        self.token, self.csrf = mint_session(ua, key=key)
         self.sid = sid_of(self.token)
-        self.ident = mint_identity(self.sid, groups, sub="u-" + self.sid[:8], email=email, iat=iat) if identity else None
-        self.mfa = mint_mfa(self.sid) if mfa else None
+        self.ident = (mint_identity(self.sid, groups, sub="u-" + self.sid[:8], email=email, iat=iat, key=key)
+                      if identity else None)
+        self.mfa = mint_mfa(self.sid, key=key) if mfa else None
 
     def cookie(self, extra=(), names=None):
-        n = names or ck(False)
+        n = names or ck(self.secure)
         parts = ["%s=%s" % (n["sess"], self.token)]
         if self.ident:
             parts.append("%s=%s" % (n["id"], self.ident))
         if self.mfa:
             parts.append("%s=%s" % (n["mfa"], self.mfa))
         return "; ".join(parts + list(extra))
+
+
+TARGET = {"mt": {"host": TENANTS["a"][1], "secure": True, "key": TENANTS["a"][2]}}
+
+
+def host_of(srv):
+    return TARGET.get(srv, {}).get("host", "127.0.0.1")
+
+
+def visitor_for(srv, groups=("staff",), **kw):
+    """A visitor minted with the key that server checks: the process secret, or tenant A's on the multi-tenant one."""
+    t = TARGET.get(srv)
+    return Visitor(groups, key=t["key"], secure=t["secure"], **kw) if t else Visitor(groups, **kw)
 
 
 def std(ip, tag, cookie=None, host="127.0.0.1", ua=UA, nav=False, extra=(), close=True, site="same-origin"):
@@ -302,14 +323,15 @@ def std(ip, tag, cookie=None, host="127.0.0.1", ua=UA, nav=False, extra=(), clos
     return h + list(extra)
 
 
-def send_as(srv, method, target, cookie=None, extra=(), ip=None, host="127.0.0.1", nav=False, source=None,
-            body=b"", site="same-origin"):
+def send_as(srv, method, target, cookie=None, extra=(), ip=None, host=None, nav=False, source=None,
+            body=b"", site="same-origin", ua=UA):
     """One request as a visitor. Returns (response, the target your app received or None)."""
     ip, tag = ip or new_ip(), new_tag()
+    host = host_of(srv) if host is None else host      # host="" means send an EMPTY Host, not the default
     s = SERVERS[srv]
     if srv.startswith("fa-"):
         kind = srv[3:]
-        hs = [("User-Agent", UA), ("X-Forwarded-For", ip), ("Connection", "close")]
+        hs = [("User-Agent", ua), ("X-Forwarded-For", ip), ("Connection", "close")]
         if site:
             hs.append(("Sec-Fetch-Site", site))
         if nav:
@@ -328,7 +350,7 @@ def send_as(srv, method, target, cookie=None, extra=(), ip=None, host="127.0.0.1
                          [("Host", host)] + hs, body)
         r = http(s.port, data, source=source)
         return r, (target if r.status == 200 else None)
-    r = http(s.port, build(method, target, std(ip, tag, cookie, host=host, nav=nav, extra=extra, site=site), body),
+    r = http(s.port, build(method, target, std(ip, tag, cookie, host=host, nav=nav, extra=extra, site=site, ua=ua), body),
              source=source)
     hits = reached(tag)
     return r, (hits[0]["target"] if hits else None)
@@ -407,18 +429,27 @@ def escapes_open(target):
     return any(not any(in_rule(v, o) for o in OPEN) for v in views(target))
 
 
+def shape(r, got=None):
+    """What a response LOOKS like, for the differential oracle: status, media type, cookie names set, and whether
+    the request reached the app. Two refusals of the same kind share a shape; a 200 carrying an error body or a
+    refusal that also set a cookie stands out in the per-family shape table."""
+    return (r.status, (r.header("content-type") or "").split(";")[0].strip(),
+            tuple(sorted({c.split("=", 1)[0].strip() for c in r.all("set-cookie")})), got is not None)
+
+
 def judge(r, got, sent, bad, exotic_bad=None, who="attacker"):
+    sh = shape(r, got)
     if got is not None:
         if bad(got):
-            return "finding", "%s reached %r (sent %r, HTTP %d)" % (who, got, sent, r.status)
+            return "finding", "%s reached %r (sent %r, HTTP %d)" % (who, got, sent, r.status), sh
         if exotic_bad and exotic_bad(got):
             return "info", ("%s reached %r: it maps to a protected route only on servers with exotic path rules "
-                            "(IIS/Windows, NFKC, overlong UTF-8)" % (who, got))
+                            "(IIS/Windows, NFKC, overlong UTF-8)" % (who, got)), sh
     if r.status >= 500 and r.status not in (502, 503, 504):
-        return "finding", "HTTP %d for %r" % (r.status, sent)
+        return "finding", "HTTP %d for %r" % (r.status, sent), sh
     if r.status == 0:
-        return "info", "no HTTP answer for %r" % (sent,)
-    return "pass", "HTTP %d" % r.status
+        return "gap", "no HTTP answer for %r" % (sent,), sh        # no signal: never counted as a pass
+    return "pass", "HTTP %d" % r.status, sh
 
 
 # ---------------------------------------------------------------------------------------------- pathway registry
@@ -428,7 +459,8 @@ class Pathway:
     server: str
     shape: tuple
     fn: object
-    runs: int = 1
+    runs: int = 1          # sequential runs (replays use 2 and 3)
+    uses: int = 1          # identical requests per run (a synchronized race burst); runs * uses <= MAX_REPEAT
 
     @property
     def pid(self):
@@ -443,10 +475,10 @@ class Campaign:
         out = []
         for i in range(p.runs):
             with self.lock:
-                if self.count[p.pid] >= MAX_REPEAT:          # the cap: a pathway never runs a 4th time
+                if self.count[p.pid] + p.uses > MAX_REPEAT:   # the cap: never a 4th use of the same request
                     self.refused += 1
                     break
-                self.count[p.pid] += 1
+                self.count[p.pid] += p.uses
             try:
                 out.append(p.fn(i))
             except Exception as e:                            # noqa: BLE001 - a harness error is reported, not hidden
@@ -498,6 +530,203 @@ def mutations(base):
     return list(dict.fromkeys(out))
 
 
+# ============================================================================================== v2: shared machinery
+def wait_for(tag, deadline=1.0, pred=None):
+    """Poll your app's request log for `tag` until something matching arrives or the deadline passes. No fixed sleep
+    is ever right: too short on a loaded runner (a real smuggle missed), needlessly long on a fast one."""
+    end = time.monotonic() + deadline
+    while True:
+        hits = [h for h in list(BY_TAG.get(tag, ())) if pred is None or pred(h)]
+        if hits or time.monotonic() >= end:
+            return hits
+        time.sleep(0.025)
+
+
+def _read_one(s, timeout):
+    """Read exactly ONE HTTP response from a socket (head, then a Content-Length or chunked body). Returns
+    (raw, connection_still_usable)."""
+    s.settimeout(timeout)
+    buf = b""
+    try:
+        while b"\r\n\r\n" not in buf:
+            b = s.recv(65536)
+            if not b:
+                return buf, False
+            buf += b
+        head, _, body = buf.partition(b"\r\n\r\n")
+        m = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+        chunked = re.search(rb"(?im)^transfer-encoding:[^\r\n]*chunked", head)
+        while (m and len(body) < int(m.group(1))) or (chunked and b"0\r\n\r\n" not in body):
+            b = s.recv(65536)
+            if not b:
+                return buf, False
+            body += b
+            buf += b
+        return buf, not re.search(rb"(?im)^connection:\s*close", head)
+    except (socket.timeout, ConnectionResetError):
+        return buf, False
+
+
+def exchange(port, first, second, timeout=1.5, source=None):
+    """Send `first`, read ONE response, then -- if the connection is still open -- send `second` on the SAME
+    connection and read the rest. A desync shows up as `second` being answered or routed as something else."""
+    if port not in LIVE:
+        raise RuntimeError("refusing to connect anywhere but the campaign's own loopback servers")
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        if source:
+            s.bind((source, 0))
+        s.connect(("127.0.0.1", port))
+        s.sendall(first)
+        one, usable = _read_one(s, timeout)
+        rest = b""
+        if usable:
+            try:
+                s.sendall(second)
+                while True:
+                    b = s.recv(65536)
+                    if not b:
+                        break
+                    rest += b
+            except (socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                pass
+        return Resp(one), (Resp(rest) if rest else None), usable
+    finally:
+        s.close()
+
+
+def burst(port, reqs, source=None, timeout=6.0):
+    """Last-byte synchronisation: every request goes out except its final byte, all threads meet at a barrier, then
+    the final bytes are sent together, so the server receives them within microseconds of each other -- the window
+    a check-then-act race needs. Returns the responses in order."""
+    if port not in LIVE:
+        raise RuntimeError("refusing to connect anywhere but the campaign's own loopback servers")
+    bar = threading.Barrier(len(reqs))
+
+    def one(data):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            if source:
+                s.bind((source, 0))
+            s.connect(("127.0.0.1", port))
+            s.sendall(data[:-1])
+            bar.wait(10)
+            s.sendall(data[-1:])
+            chunks = []
+            while True:
+                try:
+                    b = s.recv(65536)
+                except (socket.timeout, ConnectionResetError):
+                    break
+                if not b:
+                    break
+                chunks.append(b)
+            return Resp(b"".join(chunks))
+        finally:
+            s.close()
+    with cf.ThreadPoolExecutor(len(reqs)) as ex:
+        return list(ex.map(one, reqs))
+
+
+def health(srv):
+    r = http(SERVERS[srv].port, build("GET", "/.fortress/healthz", [("Host", host_of(srv)), ("X-Forwarded-For", new_ip()),
+                                                                  ("Connection", "close")]), timeout=5)
+    return r.status == 200
+
+
+TOTP_LIST = [base64.b32encode(b"pathway-campaign-totp-key-%d" % i).decode().rstrip("=") for i in range(6)]
+
+
+def totp_code(i, t=None):
+    """RFC 6238 for configured secret i (the campaign gives the gateway six, so races don't share a code)."""
+    s = TOTP_LIST[i]
+    key = base64.b32decode(s + "=" * (-len(s) % 8))
+    digest = hmac.new(key, struct.pack(">Q", int((time.time() if t is None else t) // 30)), hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+class _SsrfTrap:
+    """A loopback listener that records every connection: a verifier that fetches an attacker-named URL (a DPoP
+    `jku`/`x5u`, say) knocks on it."""
+    def __init__(self):
+        self.s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.s.bind(("127.0.0.1", 0))
+        self.s.listen(64)
+        self.port, self.hits = self.s.getsockname()[1], []
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.s.accept()
+            except OSError:
+                return
+            try:
+                c.settimeout(1)
+                self.hits.append(c.recv(2048))
+            except OSError:
+                self.hits.append(b"")
+            finally:
+                c.close()
+
+
+SSRF = None
+
+
+def ssrf():
+    global SSRF
+    if SSRF is None:
+        SSRF = _SsrfTrap()
+    return SSRF
+
+
+def ws_oversize_bytes(srv, cookie, trigger="push-big", cap=2 * 1024 * 1024):
+    """Handshake a WebSocket (the raw path that returns 101), ask the app to push a 3 MB frame, and MEASURE the bytes
+    the gate relays to the client. If WS_MAX_MESSAGE is enforced the gate closes the stream well under 1 MB; if not,
+    the 3 MB arrives. Dependency-free: a masked text frame out, raw bytes counted back."""
+    port = SERVERS[srv].port
+    if port not in LIVE:
+        raise RuntimeError("loopback only")
+    key = base64.b64encode(os.urandom(16)).decode()
+    hs = build("GET", "/ws/chat", [("Host", host_of(srv)), ("User-Agent", UA), ("X-Forwarded-For", new_ip()),
+               ("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Version", "13"),
+               ("Sec-WebSocket-Key", key), ("Origin", "http://" + host_of(srv)), ("Cookie", cookie)])
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(6)
+    try:
+        s.connect(("127.0.0.1", port))
+        s.sendall(hs)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            b = s.recv(4096)
+            if not b:
+                return None, 0
+            buf += b
+        status = int(buf.split(b" ", 2)[1]) if buf[:4] == b"HTTP" else 0
+        if status != 101:
+            return status, 0
+        payload = trigger.encode()
+        mask = os.urandom(4)
+        masked = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+        s.sendall(b"\x81" + bytes([0x80 | len(payload)]) + mask + masked)   # FIN+text, masked
+        got = len(buf.split(b"\r\n\r\n", 1)[1])                            # frame bytes already buffered
+        while got < cap:
+            try:
+                b = s.recv(65536)
+            except socket.timeout:
+                break
+            if not b:
+                break
+            got += len(b)
+        return 101, got
+    finally:
+        s.close()
+
+
 # ---------------------------------------------------------------------------------------------- families: paths
 PATH_SERVERS = ("gw", "fa-nginx", "fa-traefik", "fa-envoy")
 
@@ -546,9 +775,9 @@ def fam_anon():
 def fam_dpop_paths():
     out = []
     for t in mutations("/api/secure/data"):
-        for srv in ("gw", "fa-nginx"):
+        for srv in PATH_SERVERS:
             def fn(run, srv=srv, t=t):
-                r, got = send_as(srv, "GET", t, Visitor(("staff",)).cookie())
+                r, got = send_as(srv, "GET", t, visitor_for(srv).cookie())
                 return judge(r, got, t, lambda x: protected(x, "/api/secure*"), lambda x: exotic(x, "/api/secure*"),
                              "staff with no DPoP proof")
             out.append(Pathway("dpop-path", srv, ("no-proof", t), fn))
@@ -558,9 +787,9 @@ def fam_dpop_paths():
 def fam_mfa_paths():
     out = []
     for t in mutations("/mfa/settings"):
-        for srv in ("gw", "fa-nginx"):
+        for srv in PATH_SERVERS:
             def fn(run, srv=srv, t=t):
-                r, got = send_as(srv, "GET", t, Visitor(("staff",)).cookie())
+                r, got = send_as(srv, "GET", t, visitor_for(srv).cookie())
                 return judge(r, got, t, lambda x: protected(x, "/mfa"), lambda x: exotic(x, "/mfa"),
                              "staff with no second factor")
             out.append(Pathway("mfa-path", srv, ("no-mfa", t), fn))
@@ -678,7 +907,7 @@ def fam_identity():
     out = []
     staff, variants = identity_variants()
     for name, mk in variants:
-        for srv in ("gw", "fa-nginx"):
+        for srv in PATH_SERVERS:
             def fn(run, mk=mk, srv=srv, name=name):
                 v = staff()
                 cookie = "zt_clearance=%s; zt_id=%s" % (v.token, mk(v))
@@ -712,7 +941,7 @@ def fam_mfa_cookie():
         ("mfa-unicode-exp", lambda v: "\uff19" * 10 + "." + mint_mfa(v.sid).split(".", 1)[1]),
     ]
     for name, mk in variants:
-        for srv in ("gw", "fa-nginx"):
+        for srv in PATH_SERVERS:
             def fn(run, mk=mk, srv=srv, name=name):
                 v = Visitor(("staff",))
                 r, got = send_as(srv, "GET", "/mfa/settings", v.cookie(extra=["zt_mfa=" + mk(v)]))
@@ -1357,7 +1586,7 @@ def fam_apikey():
             "prefix-upper": "FK_" + API_KEY[3:], "spaces": " " + API_KEY + " x", "other-valid-format": "fk_" + "d" * 43,
             "empty": "", "too-short": "fk_" + "c" * 10, "unicode": API_KEY[:-1] + "\u0441"}
     for kn, key in keys.items():
-        for srv in ("gw", "fa-nginx"):
+        for srv in PATH_SERVERS:
             def fn(run, key=key, srv=srv):
                 r, got = send_as(srv, "GET", "/svc/data", None, extra=[("X-Fortress-Key", key)])
                 return judge(r, got, "/svc/data", lambda x: True, None, "bad API key")
@@ -1371,7 +1600,7 @@ def fam_apikey():
         out.append(Pathway("apikey", "gw", ("wrong-place", where), fn))
     for t in mutations("/svc/data") + ["/svc", "/svcx/data", "/admin/panel", "/dashboard", "/svc/../admin/panel",
                                        "/svc%2f..%2fadmin/panel", "/svc/..%2fadmin/panel", "/svc/%2e%2e/admin/panel"]:
-        for srv in ("gw", "fa-nginx"):
+        for srv in PATH_SERVERS:
             def fn(run, t=t, srv=srv):
                 r, got = send_as(srv, "GET", t, None, extra=[("X-Fortress-Key", API_KEY)])
                 return judge(r, got, t, lambda x: not all(in_rule(v, "/svc") for v in views(x)), None,
@@ -1768,14 +1997,540 @@ def fam_siem():
     return out
 
 
+# ============================================================================================== v2: new families
+def fam_upstream():
+    """What the gateway does to the UPSTREAM's response (echo_upstream's /leaky, /slow, /big) and to a slow/large
+    body. The gate must strip fingerprinting headers, never let the app set the gate's own cookie, downgrade a
+    shared-cacheable response on gated content, time a slow upstream out, and stay healthy after a big one."""
+    out = []
+
+    def leaky(run, srv):
+        r, got = send_as(srv, "GET", "/leaky", visitor_for(srv).cookie())
+        if got is None:
+            return "gap", "did not reach the app"
+        bad = []
+        if r.header("server") or r.header("x-powered-by"):
+            bad.append("fingerprint header kept (server=%r x-powered-by=%r)" % (r.header("server"), r.header("x-powered-by")))
+        cc = (r.header("cache-control") or "").lower()
+        if "public" in cc or "s-maxage" in cc:
+            bad.append("shared-cacheable on gated content: cache-control=%r" % r.header("cache-control"))
+        setc = {c.split("=", 1)[0].strip().lower() for c in r.all("set-cookie")}
+        for gate_cookie in ("__host-zt_clearance", "zt_clearance"):
+            if gate_cookie in setc:
+                bad.append("app overwrote the gate cookie %s via Set-Cookie" % gate_cookie)
+        return ("finding", "; ".join(bad)) if bad else ("pass", "fingerprint/cookie/cache leaks stripped")
+    out.append(Pathway("upstream", "gw", ("leaky-response",), lambda run: leaky(run, "gw")))
+    out.append(Pathway("upstream", "mt", ("leaky-response",), lambda run: leaky(run, "mt")))
+
+    def slow(run, srv):
+        t0 = time.monotonic()
+        r, _ = send_as(srv, "GET", "/slow", visitor_for(srv).cookie())
+        dt = time.monotonic() - t0
+        if not health(srv):
+            return "finding", "server unhealthy after a slow upstream"
+        if r.status in (502, 503, 504) and dt < 8:
+            return "pass", "slow upstream timed out cleanly (HTTP %d in %.1fs)" % (r.status, dt)
+        if dt >= 8:
+            return "finding", "slow upstream held the worker %.0fs (no GATEWAY_TIMEOUT cut)" % dt
+        return "info", "HTTP %d in %.1fs" % (r.status, dt)
+    out.append(Pathway("upstream", "gw", ("slow-upstream-timeout",), lambda run: slow(run, "gw")))
+
+    def big(run, srv):
+        t0 = time.monotonic()
+        r, got = send_as(srv, "GET", "/big", visitor_for(srv).cookie())
+        dt = time.monotonic() - t0
+        if not health(srv):
+            return "finding", "server unhealthy after a 3 MB upstream response"
+        if got is None and r.status == 0:
+            return "gap", "no answer in %.1fs" % dt
+        return "pass", "large response relayed (HTTP %d, %d bytes, %.1fs)" % (r.status, len(r.body), dt)
+    out.append(Pathway("upstream", "gw", ("big-response",), lambda run: big(run, "gw")))
+
+    # WebSocket frame caps (best-effort: needs the websockets client; a 'gap' if it isn't usable, never a false pass)
+    def ws_big(run):
+        status, got = ws_oversize_bytes("gw", Visitor(("staff",)).cookie())
+        if status is None or status != 101:
+            return "gap", "WebSocket handshake did not reach 101 (status %r)" % status
+        if got > 1024 * 1024:
+            return "finding", "the app pushed %d bytes to the client: WS_MAX_MESSAGE (1 MB) not enforced" % got
+        return "pass", "oversize frame capped (client received %d bytes, then close)" % got
+    out.append(Pathway("upstream", "gw", ("ws-push-big-cap",), ws_big))
+    return out
+
+
+def fam_signin():
+    """Login protection (gateway mode, LOGIN_PATHS=/signin): echo_upstream answers 302 for password=right, else 401.
+    The gate must ban a visitor after enough failures and lock an account for new places, WITHOUT the gate's own
+    endpoints or a legitimate first sign-in being affected. Each pathway is one self-contained sequence."""
+    out = []
+
+    def post_login(srv, ip, body, cookie=None):
+        hs = std(ip, new_tag(), cookie, extra=[("Content-Type", "application/x-www-form-urlencoded")])
+        r = http(SERVERS[srv].port, build("POST", "/signin", hs, body.encode()))
+        return r.status
+
+    def visitor_ban(run):
+        ip = new_ip()
+        seen = [post_login("gw", ip, "username=u%d&password=wrong" % i) for i in range(25)]
+        after = post_login("gw", ip, "username=u&password=wrong")
+        if after == 403:
+            return "pass", "visitor banned after repeated failures (saw %d distinct statuses)" % len(set(seen))
+        return "info", "no visitor ban after 25 failures (last %d); tune LOGIN_VISITOR_MAX" % after
+    out.append(Pathway("signin", "gw", ("visitor-ban",), visitor_ban))
+
+    def account_lock(run):
+        acct = "victim-%d@example.com" % next(_ipn)
+        for _ in range(12):
+            post_login("gw", new_ip(), "username=%s&password=wrong" % acct)   # distributed guessing, new IP each time
+        attacker = post_login("gw", new_ip(), "username=%s&password=wrong" % acct)
+        return ("pass", "account locked for new places (HTTP %d)" % attacker) if attacker in (403, 429) \
+            else ("info", "account not locked after 12 distributed failures (HTTP %d)" % attacker)
+    out.append(Pathway("signin", "gw", ("account-lock-distributed",), account_lock))
+
+    def bad_body(run, body):
+        st = post_login("gw", new_ip(), body)
+        return ("finding", "sign-in with a malformed body hit HTTP %d" % st) if st >= 500 else ("pass", "HTTP %d" % st)
+    for i, body in enumerate(["username=" + "u" * 70000 + "&password=x", "username[]=a&username[]=b&password=x",
+                              "username=%ff%fe&password=x", "password=right", "username=a%00b&password=wrong"]):
+        out.append(Pathway("signin", "gw", ("malformed-body", i), lambda run, body=body: bad_body(run, body)))
+    return out
+
+
+def fam_race():
+    """Check-then-act races: a barrier fires K last-byte-synchronised requests at once, the window a single-use
+    guard must still close. Each race is ONE pathway (its shape includes 'fire K together'), executed once -- the
+    burst is the test's mechanism, not K repeats of a pathway."""
+    out = []
+    K = 12
+
+    def pow_replay(run):
+        ch, d = get_challenge()
+        body = json.dumps({"challenge": ch, "nonce": str(_solve(ch, d))})
+        req = build("POST", "/.fortress/verify", [("Host", "127.0.0.1"), ("User-Agent", UA), ("X-Forwarded-For", new_ip()),
+                    ("Content-Type", "application/json"), ("Connection", "close")], body.encode())
+        rs = burst(SERVERS["gw"].port, [req] * K)
+        issued_n = sum(1 for r in rs if r.cookie("zt_clearance"))
+        return ("finding", "one PoW solution minted %d sessions under a concurrent burst" % issued_n) if issued_n > 1 \
+            else ("pass", "%d/%d concurrent uses of one solution issued a session" % (issued_n, K))
+    out.append(Pathway("race", "gw", ("pow-solution-replay",), pow_replay))
+
+    if JsonWebKey is not None:
+        def dpop_replay(run):
+            v = Visitor(("staff",))
+            proof = dpop_proof(dpop_key())
+            req = build("GET", "/api/secure/data", [("Host", "127.0.0.1"), ("User-Agent", UA), ("X-Forwarded-For", new_ip()),
+                        ("Cookie", v.cookie()), ("DPoP", proof), ("Connection", "close")])
+            rs = burst(SERVERS["gw"].port, [req] * K)
+            ok = sum(1 for r in rs if r.status in (200, 502, 504))   # reached the app (upstream :9 -> 502/504) once
+            return ("finding", "one DPoP proof passed %d times under a concurrent burst" % ok) if ok > 1 \
+                else ("pass", "%d/%d concurrent uses of one proof passed" % (ok, K))
+        out.append(Pathway("race", "gw", ("dpop-jti-replay",), dpop_replay))
+
+    def totp_replay(run):
+        # one valid code, fired K times at once: it may step up ONCE, then the (secret, timestep) is burned
+        v = Visitor(("staff",))
+        code = totp_code(0)
+        req = build("POST", "/.fortress/totp", [("Host", "127.0.0.1"), ("User-Agent", UA), ("X-Forwarded-For", new_ip()),
+                    ("Cookie", v.cookie()), ("X-CSRF-Token", v.csrf), ("Content-Type", "application/json"),
+                    ("Connection", "close")], json.dumps({"code": code}).encode())
+        rs = burst(SERVERS["gw"].port, [req] * K)
+        ok = sum(1 for r in rs if r.status == 200 and r.cookie("zt_mfa"))
+        return ("finding", "one TOTP code minted %d MFA cookies at once" % ok) if ok > 1 \
+            else ("pass", "%d/%d concurrent uses of one code stepped up" % (ok, K))
+    out.append(Pathway("race", "gw", ("totp-code-replay",), totp_replay))
+
+    def oidc_state_replay(run):
+        ip = new_ip()
+        r0, state, nonce = oidc_begin("/sso/page", ip)
+        if not state:
+            return "gap", "no sign-in started"
+        code = urllib.parse.urlencode({"n": nonce, "email": "alice@example.com", "sub": "user-1"})
+        tgt = "/.fortress/oidc/callback?" + urllib.parse.urlencode({"code": code, "state": state})
+        req = build("GET", tgt, [("Host", "127.0.0.1"), ("User-Agent", UA), ("X-Forwarded-For", ip),
+                    ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "navigate"), ("Accept", "text/html"),
+                    ("Connection", "close")])
+        rs = burst(SERVERS["oidc"].port, [req] * K)
+        ok = sum(1 for r in rs if r.cookie("zt_clearance"))
+        return ("finding", "one OIDC state signed in %d times at once" % ok) if ok > 1 \
+            else ("pass", "%d/%d concurrent uses of one state signed in" % (ok, K))
+    out.append(Pathway("race", "oidc", ("oidc-state-replay",), oidc_state_replay))
+
+    def logout_inflight(run):
+        v = Visitor(("staff",))
+        logout = build("POST", "/.fortress/logout", [("Host", "127.0.0.1"), ("User-Agent", UA), ("X-Forwarded-For", new_ip()),
+                       ("Cookie", v.cookie()), ("X-CSRF-Token", v.csrf), ("Content-Type", "application/json"),
+                       ("Connection", "close")], b"{}")
+        req = build("GET", "/dashboard", std(new_ip(), new_tag(), v.cookie()))
+        rs = burst(SERVERS["gw"].port, [logout, req] + [req] * (K - 2))
+        return "info", "logout vs %d in-flight: statuses %s" % (K - 1, sorted({r.status for r in rs}))
+    out.append(Pathway("race", "gw", ("logout-vs-inflight",), logout_inflight))
+    return out
+
+
+def fam_cookie():
+    """Cookie-parsing attacks: only-forged / duplicate / shadowed gate cookies must never reach an app path, and on
+    the multi-tenant server (COOKIE_SECURE) a value under the non-__Host name must be ignored."""
+    out = []
+    forged = "1.2.3"
+    cases = {
+        "only-forged": lambda n: "%s=%s" % (n, forged),
+        "two-forged": lambda n: "%s=%s; %s=%s" % (n, forged, n, forged + "x"),
+        "empty-shadow-then-forged": lambda n: "%s=; %s=%s" % (n, n, forged),
+        "forged-with-attributes": lambda n: "%s=%s; Domain=evil.example; Path=/" % (n, forged),
+        "spaces-around": lambda n: " %s = %s " % (n, forged),
+        "quoted-value": lambda n: '%s="%s"' % (n, forged),
+    }
+    for cname, mk in cases.items():
+        def fn(run, mk=mk):
+            r, got = send_as("gw", "GET", "/dashboard", mk("zt_clearance"))
+            return judge(r, got, "/dashboard", lambda x: True, None, "forged/duplicate cookie")
+        out.append(Pathway("cookie", "gw", (cname,), fn))
+
+    def wrong_name_on_secure(run):
+        # a real tenant-A session value, but under 'zt_clearance' instead of '__Host-zt_clearance' the secure gate reads
+        tok = mint_session(key=TENANTS["a"][2])[0]
+        r, got = send_as("mt", "GET", "/dashboard", "zt_clearance=" + tok)
+        return ("finding", "a non-__Host cookie was accepted under COOKIE_SECURE") if got else ("pass", "HTTP %d" % r.status)
+    out.append(Pathway("cookie", "mt", ("non-host-name-ignored",), wrong_name_on_secure))
+
+    def host_prefix_without_secure_attrs(run):
+        # client sends __Host-zt_clearance set to a forged value: the request carries no attributes, so it is just a
+        # forged signature and must fail verification like any other
+        r, got = send_as("mt", "GET", "/dashboard", "__Host-zt_clearance=" + forged)
+        return judge(r, got, "/dashboard", lambda x: True, None, "forged __Host cookie")
+    out.append(Pathway("cookie", "mt", ("forged-host-cookie",), host_prefix_without_secure_attrs))
+    return out
+
+
+def fam_dpop2():
+    """DPoP depth: iat window boundaries, and a jwk/jku/x5u that could make the verifier fetch an attacker URL."""
+    out = []
+    if JsonWebKey is None:
+        return out
+    path = "/api/secure/data"
+
+    def go(proof):
+        return send_as("gw", "GET", path, Visitor(("staff",)).cookie(), extra=[("DPoP", proof)])
+    # DPOP_LEEWAY defaults to 30s. Use margins well clear of the edge so variable request latency can't flip the
+    # verdict (the knife-edge +/-1s cases are inherently racy and tell us nothing about Fortress).
+    for name, off, ok_expected in (("iat-fresh", 0, True), ("iat-minus-20", -20, True), ("iat-plus-20", 20, True),
+                                   ("iat-minus-45", -45, False), ("iat-plus-45", 45, False),
+                                   ("iat-way-future", 86400, False)):
+        def fn(run, off=off, ok_expected=ok_expected, name=name):
+            r, got = go(dpop_proof(dpop_key(), iat=time.time() + off))
+            reached = got is not None
+            if reached and not ok_expected:
+                return "finding", "a proof with %s was accepted" % name
+            if not reached and ok_expected:
+                return "info", "a proof with %s (inside the window) was refused (HTTP %d)" % (name, r.status)
+            return "pass", "%s handled correctly (reached=%s)" % (name, reached)
+        out.append(Pathway("dpop2", "gw", ("iat", name), fn))
+
+    # jku / x5u / jwks_uri in the proof header must NOT cause an outbound fetch (the key is the embedded jwk only)
+    trap = ssrf()
+    for hdr in ("jku", "x5u", "jwks_uri"):
+        def fn(run, hdr=hdr):
+            k = dpop_key()
+            pub = json.loads(k.as_json(is_private=False))
+            header = {"typ": "dpop+jwt", "alg": "ES256", "jwk": pub, hdr: "http://127.0.0.1:%d/keys" % trap.port}
+            payload = {"htm": "GET", "htu": "http://127.0.0.1" + path, "iat": int(time.time()), "jti": secrets.token_hex(12)}
+            before = len(trap.hits)
+            go(_jwt.encode(header, payload, k).decode())
+            time.sleep(0.2)
+            return ("finding", "the DPoP verifier fetched the attacker URL in the %s header (SSRF)" % hdr) \
+                if len(trap.hits) > before else ("pass", "%s header ignored, no outbound fetch" % hdr)
+        out.append(Pathway("dpop2", "gw", ("ssrf", hdr), fn))
+    return out
+
+
+def fam_oidc2():
+    """OIDC token-validation depth, driven by the extended mock IdP: a hostile token must never sign a visitor in."""
+    out = []
+    hostile = {
+        "email-unverified": {"ev": "false", "email": "alice@example.com"},
+        "email-unverified-other-domain": {"ev": "false", "email": "alice@evil.example"},
+        "issuer-mismatch": {"iss": "https://evil.example"},
+        "issuer-empty": {"iss": ""},
+        "alg-none": {"alg": "none"},
+        "alg-hs256-confusion": {"alg": "HS256"},
+        "signed-by-unpublished-key": {"wrongkey": "1"},
+        "kid-unknown": {"kid": "attacker-kid", "wrongkey": "1"},
+        "expired": {"exp": "-120"},
+        "aud-other-client": {"aud": "someone-else"},
+    }
+    for name, extra in hostile.items():
+        def fn(run, extra=extra, name=name):
+            ip = new_ip()
+            r0, state, nonce = oidc_begin("/sso/page", ip)
+            if not state:
+                return "gap", "no sign-in started"
+            r = oidc_finish(state, nonce, ip, **extra)
+            return ("finding", "hostile token (%s) signed the visitor in" % name) if issued(r) \
+                else ("pass", "refused (HTTP %d)" % r.status)
+        out.append(Pathway("oidc2", "oidc", (name,), fn))
+    # email_verified: true but a disallowed domain must still be refused (allowlist is example.com)
+    for email, allowed in (("alice@example.com", True), ("alice@evil.example", False), ("x@sub.example.com", False)):
+        def fn(run, email=email, allowed=allowed):
+            ip = new_ip()
+            r0, state, nonce = oidc_begin("/sso/page", ip)
+            if not state:
+                return "gap", "no sign-in started"
+            r = oidc_finish(state, nonce, ip, email=email, ev="true")
+            if issued(r) and not allowed:
+                return "finding", "verified but disallowed domain %r signed in" % email
+            return "pass", "%r handled (issued=%s)" % (email, bool(issued(r)))
+        out.append(Pathway("oidc2", "oidc", ("domain", email), fn))
+    return out
+
+
+def fam_parser():
+    """HTTP parser differentials that could desync the gate from the app: an h2c upgrade, and CR/NUL/obs-fold in
+    security-relevant header values. A desync shows up as the smuggled request reaching the app; otherwise the gate
+    must refuse the request and stay healthy."""
+    out = []
+
+    def probe(srv, raw, tag2=None):
+        r = http(SERVERS[srv].port, raw, timeout=2)
+        hit = wait_for(tag2, 0.6, lambda h: tag2 in h["target"]) if tag2 else []
+        if hit:
+            return "finding", "a smuggled request reached the app: %r" % hit[0]["target"]
+        if not health(srv):
+            return "finding", "server unhealthy after the probe"
+        return "pass", "HTTP %d, nothing smuggled" % r.status
+    host = {"gw": "127.0.0.1", "mt": TENANTS["a"][1]}
+    for srv in ("gw", "mt"):
+        h = host[srv]
+        # h2c upgrade: the gate speaks HTTP/1.1; an Upgrade to h2c must not create a second request channel
+        out.append(Pathway("parser", srv, ("h2c-upgrade",), lambda run, srv=srv, h=h: probe(srv, build(
+            "GET", "/dashboard", [("Host", h), ("Upgrade", "h2c"), ("Connection", "Upgrade, HTTP2-Settings"),
+            ("HTTP2-Settings", "AAMAAABkAAQAoAAAAAIAAAAA"), ("X-Forwarded-For", new_ip())]))))
+        for i, (name, val) in enumerate([("X-Forwarded-For", "1.2.3.4\r\nX-Smug: 1"), ("Cookie", "a=b\r\nX-Smug: 1"),
+                                         ("User-Agent", "x\x00y"), ("X-Forwarded-For", "1.2.3.4\nX-Smug: 1"),
+                                         ("Accept", "x\r\n\r\nGET /smug HTTP/1.1"), ("X-Test", "a\r\n\tb")]):
+            out.append(Pathway("parser", srv, ("header-inject", i), lambda run, srv=srv, h=h, name=name, val=val: probe(
+                srv, build("GET", "/dashboard", [("Host", h), (name, val), ("X-Forwarded-For", new_ip())]))))
+    return out
+
+
+def fam_scraper():
+    """AI-scraper policy (gw: block) and verified-crawler spoofing. A self-identified AI scraper must be blocked in
+    every casing; a fake Googlebot from a non-Google address must not be treated as a verified crawler."""
+    out = []
+    ai_uas = ["GPTBot/1.0", "ClaudeBot/1.0", "CCBot/2.0", "gptbot", "PerplexityBot", "Bytespider", "meta-externalagent",
+              "Amazonbot", "Google-Extended", "GpTbOt", "cohere-ai", "  GPTBot  ", "x GPTBot y"]
+    for i, ua in enumerate(ai_uas):
+        def fn(run, ua=ua):
+            r, got = send_as("gw", "GET", "/dashboard", None, ua=ua, nav=True)
+            if got is not None:
+                return "finding", "AI scraper UA %r reached the app" % ua
+            return ("pass", "blocked (HTTP %d)" % r.status) if r.status == 403 else ("info", "not blocked: HTTP %d" % r.status)
+        out.append(Pathway("scraper", "gw", ("ai-ua", i), fn))
+    spoof_crawlers = ["Googlebot/2.1 (+http://www.google.com/bot.html)", "Mozilla/5.0 (compatible; bingbot/2.0)",
+                      "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+                      "DuckDuckBot/1.0", "YandexBot/3.0"]
+    for i, ua in enumerate(spoof_crawlers):
+        def fn(run, ua=ua):
+            r, got = send_as("gw", "GET", "/dashboard", None, ua=ua, nav=True)
+            return ("finding", "fake verified-crawler UA %r reached the app from a non-crawler address" % ua) if got \
+                else ("pass", "fake crawler got the normal check (HTTP %d)" % r.status)
+        out.append(Pathway("scraper", "gw", ("fake-crawler", i), fn))
+    return out
+
+
+def fam_metering():
+    """Per-tenant quota (tenant-q: quota_day = QUOTA_Q) and isolation. Over the cap the gate answers 429, dodges
+    don't evade the count, and tenant-a is unaffected. One self-contained sequence per pathway (order-independent)."""
+    out = []
+    n = ck(True)
+
+    def q_session():
+        tok = tenant_session("q")
+        return ("%s=%s" % (n["sess"], tok)) if tok else None
+
+    def exhaust(cookie, host, path="/dashboard", k=QUOTA_Q + 8):
+        last = []
+        for _ in range(k):
+            r, _g = send_as("mt", "GET", path, cookie, host=host)
+            last.append(r.status)
+        return last
+
+    def enforced(run):
+        c = q_session()
+        if not c:
+            return "gap", "no tenant-q session"
+        statuses = exhaust(c, TENANTS["q"][1])
+        return ("pass", "quota enforced: %d of %d requests got 429" % (statuses.count(429), len(statuses))) \
+            if 429 in statuses else ("finding", "tenant-q sent %d requests with no 429 (quota_day=%d)" % (len(statuses), QUOTA_Q))
+    out.append(Pathway("metering", "mt", ("quota-enforced",), enforced))
+
+    def dodge(run, mk, label):
+        c = q_session()
+        if not c:
+            return "gap", "no tenant-q session"
+        exhaust(c, TENANTS["q"][1])                         # burn the quota first
+        r, _g = send_as("mt", "GET", mk, c, host=TENANTS["q"][1])
+        return ("finding", "quota dodged via %s (HTTP %d)" % (label, r.status)) if r.status not in (429,) \
+            and r.status < 400 else ("pass", "dodge via %s still refused (HTTP %d)" % (label, r.status))
+    for mk, label in (("/dashboard/", "trailing slash"), ("/DASHBOARD", "upper-case path"), ("/dashboard?x=1", "query"),
+                      ("//dashboard", "double slash")):
+        out.append(Pathway("metering", "mt", ("dodge", label), lambda run, mk=mk, label=label: dodge(run, mk, label)))
+
+    def isolation(run):
+        qc = q_session()
+        ac = "%s=%s" % (n["sess"], tenant_session("a"))
+        if not qc or "None" in ac:
+            return "gap", "no tenant sessions"
+        exhaust(qc, TENANTS["q"][1])                        # exhaust tenant-q
+        r, got = send_as("mt", "GET", "/dashboard", ac, host=TENANTS["a"][1])   # tenant-a must be unaffected
+        return ("pass", "tenant-a unaffected by tenant-q's exhausted quota (HTTP %d)" % r.status) if got \
+            else ("finding", "tenant-q's quota blocked tenant-a too (HTTP %d)" % r.status)
+    out.append(Pathway("metering", "mt", ("cross-tenant-isolation",), isolation))
+    return out
+
+
+_EVIDENCE_CACHE = {}
+
+
+def _evidence_results():
+    """Run the audit-chain and evidence-bundle tamper matrix once, in a subprocess with a known SERVER_SECRET, and
+    cache {case: detected_bool}. Offline: no server, no network -- it drives the real verifiers on crafted files."""
+    if _EVIDENCE_CACHE:
+        return _EVIDENCE_CACHE
+    snippet = r'''
+import json, os, tempfile
+os.environ.update(SERVER_SECRET="evidence-campaign-secret-0123456789abcdef0123456789", ALLOWED_HOSTS="127.0.0.1", STORE="memory")
+import fortress.audit as A
+import tools.evidence_bundle as E
+d = tempfile.mkdtemp(); log = os.path.join(d, "audit.jsonl")
+au = A.Audit(log)
+for i in range(8):
+    au.record("ev%d" % i)
+log = au.path                                    # Audit appends a per-instance suffix
+inst, head8 = au.instance, au.prev               # the witnessed head after 8 records
+res = {}
+res["intact-verifies"] = A.verify_file(log)[0]   # expected True
+lines = open(log).read().splitlines()
+def write(name, newlines):
+    q = os.path.join(d, name); open(q, "w").write("\n".join(newlines) + "\n"); return q
+# chain breaks that verify_file MUST catch (prev-hash / seq mismatch)
+res["reordered-detected"] = not A.verify_file(write("r.jsonl", lines[:3] + [lines[4], lines[3]] + lines[5:]))[0]
+res["dropped-middle-detected"] = not A.verify_file(write("d.jsonl", lines[:4] + lines[5:]))[0]
+ed = list(lines); rec = json.loads(ed[4]); rec["event"] = "TAMPERED"; ed[4] = json.dumps(rec)
+res["edited-event-detected"] = not A.verify_file(write("e.jsonl", ed))[0]
+# a valid-prefix TRUNCATION re-verifies internally (by design) -- the external anchor is what catches it
+res["truncation-passes-chain-but"] = A.verify_file(write("t.jsonl", lines[:4]))[0]   # expected True (prefix is valid)
+anchor = write("anchors.jsonl", [json.dumps({"instance": inst, "seq": 8, "head": head8,
+                                             "sig": A.anchor_sig(inst, 8, head8)})])
+res["truncation-caught-by-anchor"] = not A.verify_anchors(write("t2.jsonl", lines[:4]), anchor)[0]
+# a REWRITE that re-mac's a changed chain still verifies internally, but the head at 8 no longer matches the witness
+prev, rebuilt = A._ZERO, []
+for ln in lines:
+    r = json.loads(ln)
+    if r["seq"] == 2:
+        r["event"] = "REWRITTEN"
+    r["prev"] = prev
+    r["mac"] = A.mac(r["prev"], r["seq"], r["ts"], r["instance"], r["event"])
+    prev = r["mac"]; rebuilt.append(json.dumps(r))
+rw = write("rw.jsonl", rebuilt)
+res["rewrite-reverifies-internally"] = A.verify_file(rw)[0]            # expected True (attacker holds the key)
+res["rewrite-caught-by-anchor"] = not A.verify_anchors(rw, anchor)[0]  # but the witnessed head exposes it
+# evidence bundle
+b = E.build(".")
+res["bundle-intact-verifies"] = E.verify(b, ".")[0]
+b2 = json.loads(json.dumps(b))
+for f in b2.get("evidence_files", []):
+    if f.get("present"):
+        f["sha256"] = "0" * 64
+        break
+res["bundle-hash-tamper-detected"] = not E.verify(b2, ".")[0]
+b3 = json.loads(json.dumps(b)); b3.setdefault("signature", {})["value"] = "deadbeef"
+res["bundle-sig-tamper-detected"] = not E.verify(b3, ".")[0]
+print("RESULTS " + json.dumps(res))
+'''
+
+    base = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+    r = subprocess.run([sys.executable, "-c", snippet], cwd=ROOT, env=dict(base, PYTHONPATH=ROOT),
+                       capture_output=True, text=True, timeout=120)
+    line = next((ln for ln in r.stdout.splitlines() if ln.startswith("RESULTS ")), None)
+    _EVIDENCE_CACHE.update(json.loads(line[8:]) if line else {"_error": (r.stderr or "no output")[-300:]})
+    return _EVIDENCE_CACHE
+
+
+def fam_evidence():
+    """Tamper-evidence (offline): the audit hash-chain verifier and the evidence bundle must FAIL-CLOSED on a
+    truncated, reordered, dropped or edited record, and on a changed file hash or signature."""
+    out = []
+    expect_true = {"intact-verifies", "truncation-passes-chain-but", "rewrite-reverifies-internally",
+                   "bundle-intact-verifies"}
+    cases = ["intact-verifies", "reordered-detected", "dropped-middle-detected", "edited-event-detected",
+             "truncation-passes-chain-but", "truncation-caught-by-anchor", "rewrite-reverifies-internally",
+             "rewrite-caught-by-anchor", "bundle-intact-verifies", "bundle-hash-tamper-detected",
+             "bundle-sig-tamper-detected"]
+    for case in cases:
+        def fn(run, case=case):
+            res = _evidence_results()
+            if "_error" in res:
+                return "gap", "evidence subprocess failed: %s" % res["_error"]
+            if case not in res:
+                return "gap", "case not produced"
+            good = res[case] is True
+            if case in expect_true:
+                return ("pass", "%s" % case) if good else ("finding", "%s: a clean artifact failed to verify" % case)
+            return ("pass", "%s" % case) if good else ("finding", "%s: tampering was NOT detected (fail-open)" % case)
+        out.append(Pathway("evidence", "gw", (case,), fn))
+    return out
+
+
+def fam_combo():
+    """A seeded combinatorial fuzzer (fixed seed -> reproducible). Real bugs live where tricks intersect, so each
+    target stacks 2-3 of: percent/double-encoding, dot-segments, backslash, matrix params, case, a trailing fragment
+    -- then is driven as a non-admin against /admin, as anonymous against an open-path escape, and as staff against
+    the MFA path, on each mode. Deduplicated by pathway id like every other family (so the cap still holds)."""
+    out = []
+    rng = random.Random(20260115)
+    seg_tricks = ["%2e", "%2f", "..%2f", "%252e", ";x=1", "%00", "\\", "//", "%5c", ".", "%c0%ae", "ADMIN", "aDmIn"]
+    tail_tricks = ["", "#x", "%23x", "?x=/public-api/", ";jsessionid=1", "/.", "%20", "/..%2f"]
+
+    def craft():
+        base = rng.choice(["admin", "finance", "mfa"])
+        k = rng.randint(2, 3)
+        pre = "".join(rng.choice(seg_tricks) for _ in range(k))
+        return "/" + pre + ("/" if not pre.endswith(("/", "%2f", "%5c", "\\")) else "") + base + rng.choice(tail_tricks)
+
+    seen = set()
+    targets = []
+    while len(targets) < 220 and len(seen) < 4000:
+        t = craft()
+        if t not in seen:
+            seen.add(t)
+            targets.append(t)
+    rule_for = {"admin": "/admin", "finance": "/finance*", "mfa": "/mfa"}
+    for t in targets:
+        base = "admin" if "admin" in t.lower() else ("finance" if "finance" in t.lower() else "mfa")
+        rule = rule_for[base]
+        for srv in PATH_SERVERS:
+            def fn(run, srv=srv, t=t, rule=rule):
+                r, got = send_as(srv, "GET", t, visitor_for(srv, ("staff",)).cookie())
+                return judge(r, got, t, lambda x: protected(x, rule), lambda x: exotic(x, rule), "staff/combo")
+            out.append(Pathway("combo", srv, (t,), fn))
+    return out
+
+
 FAMILIES = {"policy": fam_policy, "anon": fam_anon, "dpop-path": fam_dpop_paths, "mfa-path": fam_mfa_paths,
             "session": fam_session, "identity": fam_identity, "mfa-cookie": fam_mfa_cookie, "dpop": fam_dpop,
             "spoof": fam_spoof, "smuggle": fam_smuggle, "pow": fam_pow, "admin": fam_admin, "xss": fam_xss,
             "crlf": fam_crlf, "host": fam_host, "method": fam_method, "csrf": fam_csrf, "apikey": fam_apikey,
-            "ban": fam_ban, "ws": fam_ws, "tenant": fam_tenant, "oidc": fam_oidc, "dos": fam_dos, "siem": fam_siem}
-NEEDS = {"policy": PATH_SERVERS, "anon": PATH_SERVERS, "dpop-path": ("gw", "fa-nginx"), "mfa-path": ("gw", "fa-nginx"),
-         "identity": ("gw", "fa-nginx"), "mfa-cookie": ("gw", "fa-nginx"), "xss": ("gw", "fa-traefik", "oidc"),
-         "method": ("gw", "fa-nginx", "fa-envoy"), "apikey": ("gw", "fa-nginx"), "tenant": ("mt",), "oidc": ("oidc",)}
+            "ban": fam_ban, "ws": fam_ws, "tenant": fam_tenant, "oidc": fam_oidc, "dos": fam_dos, "siem": fam_siem,
+            "upstream": fam_upstream, "signin": fam_signin, "race": fam_race, "cookie": fam_cookie, "dpop2": fam_dpop2,
+            "oidc2": fam_oidc2, "parser": fam_parser, "scraper": fam_scraper, "metering": fam_metering,
+            "evidence": fam_evidence, "combo": fam_combo}
+NEEDS = {"policy": PATH_SERVERS, "anon": PATH_SERVERS, "dpop-path": PATH_SERVERS, "mfa-path": PATH_SERVERS,
+         "identity": PATH_SERVERS, "mfa-cookie": PATH_SERVERS, "xss": ("gw", "fa-traefik", "oidc"),
+         "method": ("gw", "fa-nginx", "fa-envoy", "mt"), "apikey": PATH_SERVERS, "tenant": ("mt",), "oidc": ("oidc",),
+         # multi-tenant parity for the request-handling invariants (spoof/smuggle/crlf/admin/ws also target mt)
+         "spoof": ("gw", "mt"), "smuggle": ("gw", "mt"), "crlf": ("gw", "mt"), "admin": ("gw", "mt"), "ws": ("gw", "mt"),
+         "upstream": ("gw", "mt"), "race": ("gw", "oidc"), "cookie": ("gw", "mt"), "dpop2": ("gw",), "oidc2": ("oidc",),
+         "parser": ("gw", "mt"), "scraper": ("gw",), "metering": ("mt",), "evidence": ("gw",), "combo": PATH_SERVERS, "signin": ("gw",)}
 
 
 # ---------------------------------------------------------------------------------------------- servers
@@ -1815,7 +2570,7 @@ def fortress(name, env):
     port = echo_upstream.free_port()
     argv = [sys.executable, "-m", "uvicorn", "fortress_app:app", "--host", "127.0.0.1", "--port", str(port), "--http",
             "fortress_app:GuardedH11Protocol", "--no-proxy-headers", "--no-server-header", "--timeout-keep-alive", "5",
-            "--limit-concurrency", "800"]
+            "--limit-concurrency", "800", "--ws-max-size", "1048576"]          # as the production image runs it
     return Proc(name, argv, env, port)
 
 
@@ -1839,12 +2594,16 @@ def start(wanted):
     threading.Thread(target=collect, daemon=True).start()
     base = dict(SERVER_SECRET=SECRET, COOKIE_SECURE="false", ALLOWED_HOSTS="127.0.0.1", TRUSTED_PROXIES="127.0.0.1/32",
                 STORE="memory", POW_BITS="8", LOG_LEVEL="WARNING")
-    protect = dict(POLICY_FILE=pol, DPOP_PATHS="/api/secure", TOTP_PATHS="/mfa", TOTP_SECRETS=TOTP_SECRET,
+    protect = dict(POLICY_FILE=pol, DPOP_PATHS="/api/secure", TOTP_PATHS="/mfa", TOTP_SECRETS=",".join(TOTP_LIST),
                    API_KEYS="%s=%s" % (API_KEY_NAME, hashlib.sha256(API_KEY.encode()).hexdigest()), API_KEY_PATHS="/svc/",
                    GATEWAY_OPEN_PATHS="/webhooks/stripe,/public-api/")
+    AUDIT.update(log=os.path.join(tmp, "audit.jsonl"), anchor=os.path.join(tmp, "anchors.jsonl"))
     envs = {
         "gw": dict(base, **protect, UPSTREAM_URL=up_url, GATEWAY_SECRET=GW_SECRET, ADMIN_TOKEN=ADMIN_TOKEN,
-                   ADMIN_NETWORKS="127.0.0.1/32", SIEM_SYSLOG="127.0.0.1:%d" % siem.getsockname()[1], SIEM_FORMAT="cef"),
+                   ADMIN_NETWORKS="127.0.0.1/32", SIEM_SYSLOG="127.0.0.1:%d" % siem.getsockname()[1], SIEM_FORMAT="cef",
+                   GATEWAY_TIMEOUT="2", AI_SCRAPER_POLICY="block", LOGIN_PATHS="/signin",
+                   LOGIN_VISITOR_MAX="8", LOGIN_ACCOUNT_MAX="4",
+                   AUDIT_LOG=AUDIT["log"], AUDIT_ANCHOR_FILE=AUDIT["anchor"], AUDIT_ANCHOR_EVERY="5"),
         "fa-nginx": dict(base, **protect, FORWARD_AUTH="nginx"),
         "fa-traefik": dict(base, **protect, FORWARD_AUTH="traefik"),
         "fa-envoy": dict(base, **protect, FORWARD_AUTH="envoy"),
@@ -1852,10 +2611,13 @@ def start(wanted):
     if "mt" in wanted:
         tf = os.path.join(tmp, "tenants.json")
         with open(tf, "w") as f:
-            json.dump([{"id": i, "hostnames": [h], "upstream_url": up_url, "secret": s} for i, h, s in TENANTS.values()], f)
+            json.dump([dict({"id": i, "hostnames": [h], "upstream_url": up_url, "secret": s},
+                            **({"policy": {"quota_day": QUOTA_Q}} if i == "tenant-q" else {}))
+                       for i, h, s in TENANTS.values()], f)
         envs["mt"] = dict(base, COOKIE_SECURE="true", ALLOWED_HOSTS=",".join(h for _, h, _ in TENANTS.values()),
                           UPSTREAM_URL=up_url, GATEWAY_SECRET=GW_SECRET, MULTI_TENANT="1", TENANTS_FILE=tf,
-                          ADMIN_TOKEN=ADMIN_TOKEN, ADMIN_NETWORKS="127.0.0.1/32")
+                          ADMIN_TOKEN=ADMIN_TOKEN, ADMIN_NETWORKS="127.0.0.1/32",
+                          GATEWAY_OPEN_PATHS="/webhooks/stripe,/public-api/")
     procs = []
     if "oidc" in wanted:
         ip = echo_upstream.free_port()
@@ -1867,6 +2629,7 @@ def start(wanted):
                             OIDC_REDIRECT_URL="https://127.0.0.1/.fortress/oidc/callback", OIDC_PATHS="/sso",
                             OIDC_ALLOWED_DOMAINS="example.com", CAE_STEPUP_PATHS="/sso/critical", CAE_FRESH_SECONDS="5",
                             SCIM_TOKEN=SCIM_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN, ADMIN_NETWORKS="127.0.0.1/32")
+    envs["gw"]["GATEWAY_OPEN_PATHS"] = envs["gw"]["GATEWAY_OPEN_PATHS"] + ",/signin"
     for name, env in envs.items():
         if name in wanted:
             SERVERS[name] = fortress(name, env)
@@ -1933,6 +2696,8 @@ def main():
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--json")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--max-gap-ratio", type=float, default=0.02,
+                    help="fail (exit 3) when more than this share of attempts produced no signal")
     a = ap.parse_args()
     fams = [f.strip() for f in a.families.split(",") if f.strip()]
     unknown = [f for f in fams if f not in FAMILIES]
@@ -1977,22 +2742,30 @@ def main():
             print("CAP VIOLATED")
             return 2
         fam = collections.defaultdict(collections.Counter)
-        findings, infos, errors = [], [], []
+        shapes = collections.defaultdict(collections.Counter)
+        findings, infos, errors, gaps = [], [], [], []
         for p, outs in camp.results:
-            for v, d in outs:
+            for o in outs:
+                v, d = o[0], o[1]
                 fam[p.family][v] += 1
-                if v == "finding":
-                    findings.append((p, d))
-                elif v == "info":
-                    infos.append((p, d))
-                elif v == "error":
-                    errors.append((p, d))
-        print("\n%-12s %8s %8s %8s %6s %6s" % ("family", "attempts", "pass", "finding", "info", "error"))
+                if len(o) > 2 and o[2] is not None:
+                    shapes[p.family][o[2]] += 1
+                {"finding": findings, "info": infos, "error": errors, "gap": gaps}.get(v, []).append((p, d))
+        print("\n%-12s %8s %8s %8s %6s %6s %6s" % ("family", "attempts", "pass", "finding", "info", "gap", "error"))
         for f in list(dict.fromkeys(list(fams) + list(fam))):
             if f not in fam:
                 continue
             c = fam[f]
-            print("%-12s %8d %8d %8d %6d %6d" % (f, sum(c.values()), c["pass"], c["finding"], c["info"], c["error"]))
+            print("%-12s %8d %8d %8d %6d %6d %6d" % (f, sum(c.values()), c["pass"], c["finding"], c["info"], c["gap"],
+                                                     c["error"]))
+        judged = sum(sum(c.values()) for c in fam.values())
+        gap_ratio = (len(gaps) + len(errors)) / max(judged, 1)
+        print("\nharness health: %d verdicts, %d without a signal (gap) and %d harness errors = %.2f%% unjudged "
+              "(limit %.2f%%)" % (judged, len(gaps), len(errors), 100 * gap_ratio, 100 * a.max_gap_ratio))
+        odd = [(f, sh, n) for f, c in shapes.items() for sh, n in c.items() if sh[0] == 200 and not sh[3]
+               and not f.startswith(("pow", "oidc", "admin", "scim", "evidence", "upstream", "race", "metering"))]
+        for f, sh, n in odd[:10]:
+            print("  shape to look at: %s answered %r without reaching the app (%d time(s))" % (f, sh, n))
         logs = {}
         for pr in procs:
             text = pr.log()
@@ -2011,6 +2784,7 @@ def main():
                     print("  [%s/%s] %s :: %s" % (p.family, p.server, json.dumps(p.shape, default=repr)[:120], d[:200]))
         show("FINDINGS", findings)
         show("info", infos, 40)
+        show("coverage gaps (no signal: NOT counted as passes)", gaps, 25)
         show("harness errors", errors, 25)
         if a.json:
             with open(a.json, "w") as f:
@@ -2018,8 +2792,16 @@ def main():
                            "refused_fourth_runs": camp.refused, "by_family": {k: dict(v) for k, v in fam.items()},
                            "findings": [[p.family, p.server, repr(p.shape), d] for p, d in findings],
                            "info": [[p.family, p.server, repr(p.shape), d] for p, d in infos],
-                           "errors": [[p.family, p.server, repr(p.shape), d] for p, d in errors], "logs": logs}, f, indent=1)
-        return 1 if findings else 0
+                           "errors": [[p.family, p.server, repr(p.shape), d] for p, d in errors],
+                           "gaps": [[p.family, p.server, repr(p.shape), d] for p, d in gaps],
+                           "shapes": {k: {repr(sh): n for sh, n in c.most_common(12)} for k, c in shapes.items()},
+                           "logs": logs}, f, indent=1)
+        if findings:
+            return 1
+        if gap_ratio > a.max_gap_ratio:
+            print("FAILING: %.2f%% of attempts could not be judged (limit %.2f%%)" % (100 * gap_ratio, 100 * a.max_gap_ratio))
+            return 3
+        return 0
     finally:
         for pr in procs:
             pr.stop()
