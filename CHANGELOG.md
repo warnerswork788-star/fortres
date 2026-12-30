@@ -47,6 +47,7 @@ test that fails on the v31 code.
 - **`MULTI_TENANT` with `FORWARD_AUTH` (fails closed).** It started, then refused every tenant's sessions, because
   forward-auth decisions run before a tenant is bound. It is now refused at startup. **Affects v31.**
 - Hardening, not reachable: the OIDC return path also refuses control characters.
+- **Dependency: `pyo3` 0.22.6 → 0.30.1** in the optional Rust accelerator, closing Dependabot alerts for GHSA-36hh-v3qg-5jq4 (high), GHSA-chgr-c6px-7xpp (medium) and GHSA-pph8-gcv7-4qj5 (low). The accelerator uses none of the affected APIs, so they weren't reachable. No source change was needed. Its stable-ABI floor is now Python 3.11, the project's supported minimum. Verified: 100,000 random cases agree with the pure-Python path.
 
 Audited and found sound: client address derivation (`X-Forwarded-For`, Cloudflare), the PoW challenge, session
 and MFA tokens, the gateway's header stripping, TOTP and WebAuthn replay, OIDC state/nonce and redirects, API
