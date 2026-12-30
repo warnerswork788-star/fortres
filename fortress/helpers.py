@@ -8,6 +8,8 @@ import json
 import logging
 import math
 import posixpath
+import re
+import unicodedata
 import secrets
 import time
 from urllib.parse import unquote, unquote_plus, urlsplit
@@ -157,11 +159,18 @@ def parse_headers(scope):
             h[k] = v
     return h, dup
 
+_HOST_RE = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9._~-]+)(?::([0-9]{1,5}))?")
+
+
 def hostname(value):
-    value = value.lower()
-    if value.startswith("[") and "]" in value:
-        return value[:value.index("]") + 1]
-    return value.split(":")[0].rstrip(".")       # "example.com." is the same host
+    """The host of a Host header value: lower-cased, trailing dot dropped ("example.com." is the same host) -- or ""
+    when the value is not a syntactically valid uri-host[:port] (RFC 9110 7.2, RFC 3986 3.2.2). Until v32 this took
+    everything before the FIRST ':' and ignored the rest, so "Host: app.example:@evil.example" passed ALLOWED_HOSTS
+    and reached the app verbatim as X-Forwarded-Host; a password-reset link built from it points at evil.example."""
+    m = _HOST_RE.fullmatch(value.lower())
+    if not m or (m.group(2) is not None and int(m.group(2)) > 65535):
+        return ""
+    return m.group(1).rstrip(".")
 
 def canon(path):
     """Canonical form for trap/login matching: decode to a fixed point, drop ;matrix params per segment, collapse // . ..
@@ -174,15 +183,53 @@ def canon(path):
         slash = rest.find("/")          # so trap/login matching can't be dodged by hiding the path behind a host
         path = rest[slash:] if slash != -1 else "/"
     for _ in range(8):                  # decode to a FIXED POINT (cap 8): a backend that percent-decodes N times
-        dec = unquote(path)             # would otherwise see traversal that a fixed 2-pass decode leaves encoded
+        dec = _decode_step(path)        # would otherwise see traversal that a fixed 2-pass decode leaves encoded
         if dec == path:                 # (e.g. %25252e%25252e -> .. on the 3rd pass), dodging trap/login matching
             break
         path = dec
+    path = path.split("#", 1)[0]        # a backend that meets '#' routes on what precedes it (raw '#' is refused)
     path = path.replace("\\", "/")      # servlet/Windows backends treat '\' as '/': fold it so /a\..\admin,
     #                                     matched here as a single opaque segment, can't dodge trap/login checks
     path = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
     path = posixpath.normpath("/" + path.lstrip("/"))
-    return path.lower().rstrip("/") or "/"
+    path = "/".join(_win_name(seg) for seg in path.split("/"))
+    path = posixpath.normpath("/" + path.lstrip("/"))
+    for _ in range(3):                  # lower-casing can leave a non-NFKC form: settle both (idempotent canon)
+        low = unicodedata.normalize("NFKC", path.lower())
+        if low == path:
+            break
+        path = low
+    return path.rstrip("/") or "/"
+
+
+# Old IIS decoded overlong UTF-8 for '.', '/' and '\'; map those escapes to the plain ones before decoding.
+_OVERLONG = re.compile(r"%(c0%ae|e0%80%ae|c0%af|e0%80%af|c1%9c|e0%81%9c)", re.I)
+_OVERLONG_TO = {"c0%ae": "%2e", "e0%80%ae": "%2e", "c0%af": "%2f", "e0%80%af": "%2f", "c1%9c": "%5c", "e0%81%9c": "%5c"}
+_ADS = re.compile(r"::\$data$", re.I)
+
+
+def overlong(raw):
+    """True when a RAW (still percent-encoded) path carries an overlong UTF-8 escape for '.', '/' or '\\'. No valid
+    encoder produces one (RFC 3629), the HTTP server decodes it to U+FFFD before any rule sees the path, and old IIS
+    decoded it to a real '.'/'/': refuse it rather than guess."""
+    return bool(_OVERLONG.search(raw))
+
+
+def _decode_step(path):
+    """One decoding round for canon(): overlong escapes folded, percent-decoded, then NFKC (full-width and other
+    compatibility forms -- '\uff41dmin' -- become ASCII). Classification only: what is forwarded never changes."""
+    path = _OVERLONG.sub(lambda m: _OVERLONG_TO[m.group(1).lower()], path)
+    return unicodedata.normalize("NFKC", unquote(path))
+
+
+def _win_name(seg):
+    """Windows/IIS name aliasing: trailing dots and spaces are not part of a name, and '::$DATA' names the default
+    stream, so 'admin.', 'admin ' and 'admin::$DATA' all open 'admin' there."""
+    while True:
+        new = _ADS.sub("", seg).rstrip(". ")
+        if new == seg:
+            return seg
+        seg = new
 
 
 @functools.lru_cache(maxsize=4096)

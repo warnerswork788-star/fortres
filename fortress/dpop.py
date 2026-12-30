@@ -120,7 +120,7 @@ async def verify(method, path, headers, store):
         claims = _jwt.decode(proof, key)               # verifies the signature with the embedded public key
     except Exception as e:   # noqa: BLE001
         raise DpopError("bad signature") from e
-    if str(claims.get("htm", "")).upper() != str(method).upper():
+    if claims.get("htm") != method:                    # exact: HTTP methods are case-sensitive (RFC 9110 9.1)
         raise DpopError("htm mismatch")
     if not _htu_matches(str(claims.get("htu", "")), request_url(path, headers.get("host", ""))):
         raise DpopError("htu mismatch")

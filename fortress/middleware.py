@@ -37,7 +37,7 @@ def _shadow(verdict, path, method):
 from .stores import (StoreDown, store)
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN, SCIM_TOKEN)
 from .feeds import Feeds
-from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, check_session, client_addr, client_ip, cookie_value,
+from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon, overlong, check_session, client_addr, client_ip, cookie_value,
     forced_request, hostname, mfa_ok, parse_headers, security_headers, strike, suspicious)
 from . import totp as _totp
 from . import webauthn as _webauthn
@@ -125,6 +125,8 @@ class Fortress:
         body_max = GATEWAY_MAX_BODY if upstream else MAX_BODY
 
         # 1. stateless checks (no store access)
+        if h.get("host") and not hostname(h["host"]):
+            return 400, "Bad request."          # not a uri-host[:port]: refused, never forwarded as X-Forwarded-Host
         if ALLOWED_HOSTS and hostname(h.get("host", "")) not in ALLOWED_HOSTS:
             return 400, "Bad request."
         if dup & NO_DUPLICATES or CTRL.search(path):
@@ -558,7 +560,7 @@ class Fortress:
             method, uri = hv.get("x-forwarded-method", ""), hv.get("x-forwarded-uri")
             host = hv.get("x-forwarded-host") or hv.get("host", "")
         if not uri or not uri.startswith("/") or not re.fullmatch(r"[A-Z]{1,16}", method or "") \
-                or CTRL.search(uri) or " " in uri or len(uri) > MAX_URL_BYTES:
+                or CTRL.search(uri) or " " in uri or "#" in uri or overlong(uri) or len(uri) > MAX_URL_BYTES:
             return await answer(400, "Bad request.")
         raw, _, qs = uri.partition("?")
         drop = {"x-original-uri", "x-original-url", "x-original-method", "x-forwarded-uri", "x-forwarded-method",
@@ -642,12 +644,13 @@ class Fortress:
         if (await receive())["type"] != "websocket.connect":
             return
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
-        if not raw_path.startswith(b"/") or scope["path"].startswith(SEC + "/"):
+        if not raw_path.startswith(b"/") or scope["path"].startswith(SEC + "/") \
+                or b"#" in raw_path or b"#" in scope.get("query_string", b"") or overlong(raw_path.decode("latin-1")):
             return await deny()
         _ttok = None
         if MULTI_TENANT:
             _thost = next((v.decode("latin1", "replace") for k, v in scope["headers"] if k == b"host"), "")
-            _tenant = tenancy.registry.resolve(_thost)
+            _tenant = tenancy.registry.resolve(_thost) if hostname(_thost) else None   # same strict Host parse
             if _tenant is None:
                 return await deny()
             _ttok = tenancy.use(_tenant)
@@ -747,6 +750,11 @@ class Fortress:
         raw_path = scope.get("raw_path") or scope["path"].encode("utf-8", "surrogateescape")
         if not raw_path.startswith(b"/"):       # absolute-form or '*' targets: never routed or forwarded
             return await reject(400, "Bad request.")
+        if b"#" in raw_path or b"#" in scope.get("query_string", b"") or overlong(raw_path.decode("latin-1")):
+            # (Overlong UTF-8 escapes are refused here too: see helpers.overlong.) A raw '#' is not allowed in a request target (RFC 9112 3.2) and no browser sends one, but common
+            # backends (gunicorn, Node url.parse/Express) cut the path there: '/admin#x' was routed to /admin while
+            # every path rule here saw '/admin#x' (a policy / step-up bypass until v32).
+            return await reject(400, "Bad request.")
         if METRICS_TOKEN and scope["path"] == METRICS_PATH and scope["method"] == "GET":
             auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
             if hmac.compare_digest(auth, ("Bearer " + METRICS_TOKEN).encode()):
@@ -788,7 +796,7 @@ class Fortress:
         _ttok = None
         if MULTI_TENANT:
             _thost = next((v.decode("latin1", "replace") for k, v in scope["headers"] if k == b"host"), "")
-            _tenant = tenancy.registry.resolve(_thost)
+            _tenant = tenancy.registry.resolve(_thost) if hostname(_thost) else None   # same strict Host parse
             if _tenant is None:
                 return await reject(404, "Unknown host.")
             _ttok = tenancy.use(_tenant)
