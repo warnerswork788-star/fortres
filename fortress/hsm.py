@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hmac
 import threading
+import time
 
 from .config import PKCS11_KEY_LABEL, PKCS11_MODULE, PKCS11_PIN, PKCS11_TOKEN_LABEL, log
 
@@ -29,25 +30,43 @@ except ImportError:                     # pragma: no cover - exercised by the im
 
 _lock = threading.Lock()
 _token = None                           # cached pkcs11 Token (opening the library is expensive)
-_loaded = False
+_retry_at = 0.0                         # monotonic time before which a failed open is not retried
+RETRY_SECONDS = 30.0                    # self-heal cooldown: a dead HSM is re-tried, but never hammered
+
+
+def wanted() -> bool:
+    """True when the operator configured an HSM signer (whether or not it is usable right now)."""
+    return bool(PKCS11_MODULE and PKCS11_TOKEN_LABEL)
 
 
 def configured() -> bool:
     """True when a PKCS#11 provider and token label are configured and the binding is importable."""
-    return bool(_pkcs11 and PKCS11_MODULE and PKCS11_TOKEN_LABEL)
+    return bool(_pkcs11 and wanted())
 
 
 def _get_token():
-    global _token, _loaded
-    if _token is not None or _loaded:
+    """The cached token, (re)opening it when needed. Self-healing: a failed open is retried after RETRY_SECONDS
+    instead of disabling the signer until restart (v31 cached the failure forever)."""
+    global _token, _retry_at
+    if _token is not None:
         return _token
-    _loaded = True
+    now = time.monotonic()
+    if now < _retry_at:
+        return None
     try:
         _token = _pkcs11.lib(PKCS11_MODULE).get_token(token_label=PKCS11_TOKEN_LABEL)
-    except Exception as e:              # noqa: BLE001 - any provider/token error -> signer unavailable
-        log.warning("hsm: PKCS#11 token %r unavailable via %s (%s)", PKCS11_TOKEN_LABEL, PKCS11_MODULE, e)
-        _token = None
+    except Exception as e:              # noqa: BLE001 - any provider/token error -> signer unavailable for now
+        log.warning("hsm: PKCS#11 token %r unavailable via %s (%s); retrying in %ds",
+                    PKCS11_TOKEN_LABEL, PKCS11_MODULE, e, RETRY_SECONDS)
+        _token, _retry_at = None, now + RETRY_SECONDS
     return _token
+
+
+def _invalidate():
+    """Drop the cached token after a token/session error (device re-plugged, token re-initialised, session
+    invalidated) so the next call reopens it instead of failing on a stale handle forever."""
+    global _token
+    _token = None
 
 
 def available() -> bool:
@@ -59,8 +78,12 @@ def available() -> bool:
             tok = _get_token()
             if tok is None:
                 return False
-            with tok.open(user_pin=PKCS11_PIN or None) as s:
-                s.get_key(label=PKCS11_KEY_LABEL)
+            try:
+                with tok.open(user_pin=PKCS11_PIN or None) as s:
+                    s.get_key(label=PKCS11_KEY_LABEL)
+            except Exception:           # noqa: BLE001 - stale handle / missing key: reopen next time
+                _invalidate()
+                return False
         return True
     except Exception:                   # noqa: BLE001
         return False
@@ -75,9 +98,13 @@ def sign(data: bytes) -> bytes:
         tok = _get_token()
         if tok is None:
             raise RuntimeError("HSM signer unavailable: PKCS#11 token could not be opened")
-        with tok.open(user_pin=PKCS11_PIN or None) as s:
-            key = s.get_key(label=PKCS11_KEY_LABEL)
-            return bytes(key.sign(data, mechanism=_Mech.SHA256_HMAC))
+        try:
+            with tok.open(user_pin=PKCS11_PIN or None) as s:
+                key = s.get_key(label=PKCS11_KEY_LABEL)
+                return bytes(key.sign(data, mechanism=_Mech.SHA256_HMAC))
+        except Exception as e:          # noqa: BLE001 - self-heal: next call reopens the token
+            _invalidate()
+            raise RuntimeError("HSM signer error: %s" % e) from e
 
 
 def verify(data: bytes, sig: bytes) -> bool:
@@ -89,5 +116,8 @@ def verify(data: bytes, sig: bytes) -> bool:
 
 
 def status() -> str:
-    """selfcheck signal: 'pkcs11' when the token is reachable and holds the key, else 'off'."""
-    return "pkcs11" if available() else "off"
+    """selfcheck signal: 'off' (not configured), 'pkcs11' (token reachable, key present), or 'degraded'
+    (configured, but the binding is missing or the token/key is unreachable -- it self-heals on retry)."""
+    if not wanted():
+        return "off"
+    return "pkcs11" if available() else "degraded"

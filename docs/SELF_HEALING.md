@@ -29,6 +29,18 @@ deliberate non-goal, explained at the end.
   immutable. `selfcheck` reports `audit_anchor`. (Rekor/transparency-log and webhook witnesses are a documented
   follow-up; the append-only file sink is the buildable core.)
 
+- **Store circuit breaker (single-flight).** After `STORE_CB_FAILS` consecutive store failures a worker stops
+  paying `STORE_TIMEOUT` on every request: it short-circuits for `STORE_CB_COOLDOWN`, then probes with **exactly
+  one** request while everything else keeps short-circuiting; the first success closes it. A Redis blip degrades
+  per worker, without a thundering herd and without a restart.
+- **HSM token self-heal.** If the PKCS#11 token can't be opened, the HSM signer retries after a 30-second cooldown
+  instead of staying dead until restart, and it drops a stale token handle after a token/session error (device
+  re-plugged, token re-initialised) so the next call reopens it.
+- **Rust fast-path fallback.** If the optional native CIDR accelerator fails at runtime, the gate logs it once and
+  switches to the identical pure-Python predicate for the rest of the process. A native fault never fails a
+  request.
+- **Vault Transit** signing is a fresh request each time, so it recovers by itself as soon as Vault does.
+
 ## 2. Self-diagnosis + orchestrator-driven restart (the safe "self-repair")
 The industry-safe way for a service to "repair itself" is to **report its health and let the orchestrator recycle
 it** — not to restart itself from inside (which risks restart storms turning a blip into an outage).
@@ -46,6 +58,17 @@ it** — not to restart itself from inside (which risks restart storms turning a
     policy is on means a misconfigured rules file); `siem` + `siem_dropped` (a rising count means the SIEM
     collector is unreachable and events are being shed); `secrets_provider` (`env`/`file`/`vault`);
     `egress_allowlist` + `egress_entries`; `config_version` (the fleet-convergence fingerprint).
+  - the newer subsystems, each distinguishing **off** (not configured) from **degraded** (configured but
+    impaired): `store_breaker` (`closed`/`half-open`/`probing`/`open`); `fastpath` (`rust`/`python`, `degraded` =
+    the native accelerator failed and the gate fell back); `hsm` and `vault_transit` (`degraded` = configured but
+    unreachable, self-heals on retry); `fips` (`degraded` = `FIPS_MODE` on an OpenSSL provider that is not
+    enforcing FIPS); `ja4_attest` + `ja4_attest_failures` (rising = the terminator isn't signing);
+    `client_integrity` + `client_integrity_beacons` (still 0 long after enabling = the collector isn't on your
+    pages); `risk_scoring`, `ai_scraper_policy`, `cae_stepup`;
+  - **`config_warnings`**: settings that look on but can't do anything, so nobody is silently unprotected:
+    CAE step-up without OIDC, JA4 attestation or the JA4↔UA check without a `JA4_HEADER`, risk scoring with no bot
+    signal (it can then never reach `RISK_HIGH`), and FIPS mode on a non-FIPS provider. They are also logged once
+    at startup.
   Only `store` down, no signing key, or a `missing` tenants file flip it to 503, so a transient feed/backend/IdP
   blip or a SIEM outage doesn't flap liveness — those surface as component signals for monitoring to act on,
   not as a dead gate.
@@ -64,7 +87,7 @@ readinessProbe: { httpGet: { path: /readyz,  port: 8000 }, periodSeconds: 5,  fa
 
 ## 3. Self-improvement — with a human in the loop
 `.github/workflows/self-improve.yml` runs weekly (and on demand): it runs the project's own scanners
-(`pip-audit` for vulnerable dependencies, `bandit` for static security, `ruff` for lint) and, **if anything turns
+(`pip-audit` for vulnerable dependencies, `bandit` for static security and `ruff` for lint across `fortress/`, `tools/`, `integrations/` and `tests/`) **plus the program's own self-checks**: the threat-model assumptions ledger (every enforced claim still has its module and test), the compliance evidence drift check, a 50,000-target differential fuzz of `canon()`, and the adversarial replay demo. And, **if anything turns
 up, opens/updates a GitHub issue labelled `self-improve`** for a maintainer to review. It has only `issues:write`
 permission — it **never edits code, pushes, or merges**. The program proposes; a person decides and acts. This
 sits alongside the existing CI (unit + attack suite + mutation + coverage-guided fuzzing) that already catches

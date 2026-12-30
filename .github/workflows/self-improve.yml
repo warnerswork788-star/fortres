@@ -37,12 +37,32 @@ jobs:
           pip-audit -r requirements.lock --desc 2>&1 | tail -n 60 >> findings.md || true
           echo "" >> findings.md
           echo "## Static security (bandit, high severity)" >> findings.md
-          bandit -q -r fortress -lll 2>&1 | tail -n 40 >> findings.md || true
+          bandit -q -r fortress tools integrations -lll 2>&1 | tail -n 40 >> findings.md || true
           echo "" >> findings.md
           echo "## Lint (ruff)" >> findings.md
-          ruff check fortress billing 2>&1 | tail -n 40 >> findings.md || true
-          # A crude "is there anything to look at" signal: vulnerabilities found, or bandit/ruff issues.
-          if grep -qiE "vulnerabilit|Issue:|[1-9][0-9]* error" findings.md; then
+          ruff check --select E9,F,B fortress billing tools tests 2>&1 | tail -n 40 >> findings.md || true   # CI's rule set
+          # The program's own self-checks. Each one either passes quietly or records a FAIL: line for a human.
+          check() {    # check <title> <command...>: run it, keep the tail of its output, flag a non-zero exit
+            title="$1"; shift
+            echo "" >> findings.md; echo "## $title" >> findings.md
+            "$@" > out.txt 2>&1; rc=$?
+            tail -n 25 out.txt >> findings.md
+            [ "$rc" -ne 0 ] && echo "FAIL: $title (exit $rc)" >> findings.md
+            return 0
+          }
+          export SERVER_SECRET=self-improve-scan-secret-0123456789abcdef ALLOWED_HOSTS=127.0.0.1
+          check "Threat-model assumptions ledger (every enforced claim still has its module + test)" \
+                python -m tools.assumptions check
+          check "Compliance evidence drift (control docs vs the committed baseline)" \
+                python -m tools.evidence_bundle check
+          check "Deep differential fuzz of canon() (path-normalisation soundness)" \
+                python -m tools.diff_fuzz --n 50000
+          check "Adversarial replay (smuggling, SSRF, SCIM->CAE, DPoP, audit tamper)" \
+                python -m tools.replay_demo
+          # Something to look at: real vulnerabilities, bandit/ruff issues, or a failed self-check. (Matches result
+          # lines only: the old bare "vulnerabilit" pattern matched this file's own section heading, so an issue was
+          # filed every week even when everything was clean.)
+          if grep -qiE "Found [1-9][0-9]* known vulnerabilit|Issue:|Found [1-9][0-9]* error|^FAIL:" findings.md; then
             echo "has_findings=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_findings=false" >> "$GITHUB_OUTPUT"

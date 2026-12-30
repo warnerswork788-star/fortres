@@ -25,7 +25,9 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert j["ok"] is True
     c = j["components"]
     assert c["store"] == "ok"
-    assert c["store_breaker"] in ("closed", "half-open", "open")   # store circuit breaker (degrade-safe)
+    assert isinstance(c["config_warnings"], list)               # inert/misconfigured settings (diagnostic)
+    assert isinstance(c["ja4_attest_failures"], int) and isinstance(c["client_integrity_beacons"], int)
+    assert c["store_breaker"] in ("closed", "half-open", "probing", "open")   # store circuit breaker (degrade-safe)
     assert c["signing_keys"] >= 1
     assert "multi_tenant" in c and "tenants" in c
     # newer subsystems are reported:
@@ -48,10 +50,10 @@ def test_selfcheck_reports_healthy(monkeypatch):
     assert c["tracing"] in ("on", "off")                       # OpenTelemetry gate-decision spans
     assert c["ja4_ua_check"] in ("on", "off")
     assert c["ja4_attest"] in ("on", "off")                    # signed JA4 header attestation                  # JA4(TLS)<->User-Agent consistency friction
-    assert c["fastpath"] in ("rust", "python")                 # optional CIDR-match accelerator
-    assert c["fips"] in ("on", "off")                          # FIPS-approved algorithms only
-    assert c["hsm"] in ("pkcs11", "off")                       # PKCS#11/HSM-backed signer
-    assert c["vault_transit"] in ("vault", "off")              # Vault Transit signer
+    assert c["fastpath"] in ("rust", "python", "degraded")                 # optional CIDR-match accelerator
+    assert c["fips"] in ("on", "off", "degraded")                          # FIPS-approved algorithms only
+    assert c["hsm"] in ("pkcs11", "off", "degraded")                       # PKCS#11/HSM-backed signer
+    assert c["vault_transit"] in ("vault", "off", "degraded")              # Vault Transit signer
     assert c["client_integrity"] in ("on", "off")
     assert c["risk_scoring"] in ("on", "off")
     assert c["ai_scraper_policy"] in ("off","allow","limit","tarpit","block")  # AI scraper class                  # risk-scored friction budget              # browser automation/headless friction

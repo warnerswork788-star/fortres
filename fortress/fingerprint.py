@@ -93,6 +93,9 @@ def _ja4_browser_tls(ja4):
     return ver in ("12", "13") and alpn == "h2"
 
 
+ATTEST_FAILURES = 0          # JA4 headers present but unsigned/forged (selfcheck signal)
+
+
 def attested_ja4(h):
     """The client's JA4 (TLS) fingerprint from JA4_HEADER -- but only if it can be trusted.
 
@@ -108,6 +111,8 @@ def attested_ja4(h):
             hmac.new(JA4_ATTEST_KEY.encode(), ja4.encode("utf-8", "replace"), hashlib.sha256).hexdigest(),
             sig.strip().lower()):
         return ja4
+    global ATTEST_FAILURES
+    ATTEST_FAILURES += 1                                 # selfcheck: a rising count => terminator isn't signing
     METRICS.inc("fortress_ja4_attest_fail_total")      # present but unsigned/forged -> not trusted
     return ""
 
