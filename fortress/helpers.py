@@ -182,6 +182,11 @@ def canon(path):
         rest = path[i + 3:]             # servers route on the PATH, not the authority -- strip scheme://authority
         slash = rest.find("/")          # so trap/login matching can't be dodged by hiding the path behind a host
         path = rest[slash:] if slash != -1 else "/"
+    # Matrix params are stripped by servlet containers (Tomcat/Jetty) on the RAW path, BEFORE percent-decoding, so a
+    # ';'-segment that hides an encoded slash (/x;a%2fb;/admin) is dropped WHOLE rather than split by the decoded
+    # slash. Strip here too: the post-decode strip alone would decode %2f first and leave a surviving segment behind
+    # (/;x=1%2f%u002e;/admin -> canon /%u002e/admin instead of /admin), dodging a path rule a servlet still routes.
+    path = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
     for _ in range(8):                  # decode to a FIXED POINT (cap 8): a backend that percent-decodes N times
         dec = _decode_step(path)        # would otherwise see traversal that a fixed 2-pass decode leaves encoded
         if dec == path:                 # (e.g. %25252e%25252e -> .. on the 3rd pass), dodging trap/login matching

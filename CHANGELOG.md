@@ -86,6 +86,17 @@ servers. Each fix below has a regression test that fails on the code before it.
   tarpitted or counted, and each request logged a traceback. `Metrics.inc` now takes the metric as `metric`, freeing
   `name` as a label. Found by the pen-test campaign's new scraper family. **Affects v31 (AI-scraper policy) and v32.**
 
+- **Servlet matrix-param + encoded-slash path bypass (found pen-testing v32-rc).** A servlet container (Tomcat/
+  Jetty) strips a `;`-matrix segment from the RAW request target BEFORE decoding, so `/;x=1%2f%u002e;/admin/.`
+  (the whole first segment is one matrix param) collapses to `/admin`. Two problems combined: the ASGI server
+  decodes `%2f` to `/` before the gate, splitting that segment; and `canon()` then stripped matrix params only
+  after decoding, leaving `/%2e/admin`, so a path rule for `/admin` did not fire and a non-admin was forwarded
+  (a servlet backend then serves `/admin`). Fixed on both sides: `canon()` strips matrix params before decoding
+  too (dropping a segment that hides an encoded slash whole), and the gate's protection matchers (policy, SSO,
+  DPoP, step-up, risk) now classify the RAW request target rather than the server-decoded path -- "classify what
+  you forward". Normal paths (no literal `;`) are unchanged. Verified: Node and Werkzeug do not route it to
+  `/admin`, a servlet does, and the gate now denies it. **Affects v31-v32** (the policy/DPoP/step-up matchers).
+
 Still informational: a leading `//host/...` is routed as an authority only by backends that misparse it
 (Werkzeug, gunicorn, Go and Node treat it as a path).
 

@@ -77,6 +77,12 @@ class Fortress:
         forced = forced_request(h)
         now = time.time()
         ua = h.get("user-agent", "")
+        # Classify what we FORWARD, not what the ASGI server pre-decoded. The server turns %2f into '/' in `path`
+        # before the gate sees it, which splits a `;`-matrix segment that hides an encoded slash -- so a servlet
+        # (Tomcat/Jetty) stripping that whole segment from the RAW bytes routes /;x=1%2f.;/admin to /admin while
+        # canon(path) sees /%2e/admin. The protection matchers (policy, SSO, DPoP, step-up, risk) therefore match
+        # on the RAW request target via cpath; canon() fully decodes it, so a path without this trick is unchanged.
+        cpath = ctx["raw"].decode("latin-1", "replace") if ctx.get("raw") else path
 
         async def S(aw, default):
             """Store call. With FAIL_OPEN only counters/bans are skipped on an outage;
@@ -298,7 +304,7 @@ class Fortress:
                 METRICS.inc("fortress_client_integrity_bot_total")
             a = _risk.assess(bot=bot, ja4_mismatch=mm, hosting=(owner_verdict(exact) == "hosting"),
                              feed_bad=bool(Feeds.blocked(exact)), has_session=False,
-                             sensitivity=_risk.sensitivity_from_config(path, method))
+                             sensitivity=_risk.sensitivity_from_config(cpath, method))
             METRICS.inc("fortress_risk_tier_total", tier=a["tier"])
             if a["tier"] == "high":
                 ctx["appeal"] = True
@@ -375,7 +381,7 @@ class Fortress:
                         ctx["crawler"] = bot
                         return None
                 if upstream:            # a first visit or an expired session is normal for a website: no strike
-                    if nav and _oidc.enabled() and _oidc.required(path):
+                    if nav and _oidc.enabled() and _oidc.required(cpath):
                         try:
                             return ("redirect", await _oidc.authorize_url(path))
                         except Exception:
@@ -413,7 +419,7 @@ class Fortress:
         # CAE step-up: a high-sensitivity route demands a FRESH identity. If the OIDC identity is older than the
         # freshness budget, force a re-trip to the IdP (which re-reflects current claims / any revocation) -- so a
         # claims change is bounded to CAE_FRESH_SECONDS here, not the cookie TTL.
-        if _identity and _cae.enabled() and _cae.needs_stepup(path) and not _cae.fresh(_identity):
+        if _identity and _cae.enabled() and _cae.needs_stepup(cpath) and not _cae.fresh(_identity):
             METRICS.inc("fortress_cae_stepup_total")
             if nav and _oidc.enabled():
                 try:
@@ -423,7 +429,7 @@ class Fortress:
             return 401, "Re-verification required for this resource."
         # DPoP (RFC 9449) sender-constraint: on a protected path, require a valid proof-of-possession and bind
         # the session to the client's key, so a stolen cookie is useless from another machine.
-        if upstream and _dpop.required(path):
+        if upstream and _dpop.required(cpath):
             try:
                 _jkt = await _dpop.verify(method, path, h, store)
             except _dpop.DpopError as e:
@@ -445,7 +451,7 @@ class Fortress:
                     ctx["dpop_bind"] = _new_bind              # first protected request: bind on the response
         if upstream and _policy.enabled():
             identity = _identity
-            allow, why = _policy.decide(path, method, identity)
+            allow, why = _policy.decide(cpath, method, identity)
             if not allow:
                 log.info("policy denied %s %s (%s)", method, path, why)
                 return 403, "Forbidden."
