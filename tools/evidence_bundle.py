@@ -7,7 +7,14 @@ signs the whole bundle (HMAC-SHA256). Verification recomputes every hash and the
 forged bundle is caught.
 
     python -m tools.evidence_bundle build  [--out evidence.json] [--image REF]
-    python -m tools.evidence_bundle verify evidence.json
+    python -m tools.evidence_bundle verify evidence.json      # an EARLIER bundle (e.g. a release's) vs this tree
+    python -m tools.evidence_bundle check                     # drift: control docs vs the committed baseline
+    python -m tools.evidence_bundle baseline [--write]        # accept the current control docs as the baseline
+
+`check` is the CI drift gate: docs/evidence-baseline.json pins the hash of every control doc, so editing one
+fails CI until someone deliberately reviews it and re-baselines (`baseline --write`) in the same change. (A
+build-then-verify of the same tree can never fail, so it is not a drift check; `verify` is for a bundle that was
+built earlier.)
 
 Signing key: EVIDENCE_SIGNING_KEY, else SERVER_SECRET; if neither is set the bundle is written unsigned and
 verify says so. Stdlib only (runs in a minimal CI step). Exit 0 ok; 2 usage; 4 verification failed.
@@ -24,6 +31,12 @@ import sys
 
 _EVIDENCE_FILES = ["docs/CONTROLS_MAP.md", "docs/SOC2_EVIDENCE.md", "docs/THREAT_MODEL.md",
                    "docs/READINESS.md", "docs/GATE0.md", "requirements.lock"]
+
+
+# The drift baseline covers the compliance/control documents (not requirements.lock: dependency bumps are already
+# reviewed on their own, and the lockfile hash stays in the signed release bundle).
+_BASELINE = "docs/evidence-baseline.json"
+_BASELINE_FILES = [f for f in _EVIDENCE_FILES if f != "requirements.lock"] + ["docs/assumptions.json"]
 
 
 def _sha256(path):
@@ -99,7 +112,56 @@ def verify(bundle, root="."):
     return (not problems), problems
 
 
+def current_hashes(root="."):
+    return {rel: _sha256(os.path.join(root, rel)) for rel in _BASELINE_FILES}
+
+
+def check(root="."):
+    """Drift check: every control doc must still match the committed baseline. Returns (ok, problems)."""
+    try:
+        with open(os.path.join(root, _BASELINE), encoding="utf-8") as fh:
+            base = json.load(fh)["files"]
+    except (OSError, ValueError, KeyError) as e:
+        return False, ["cannot read the evidence baseline %s (%s)" % (_BASELINE, e)]
+    problems = []
+    for rel, digest in current_hashes(root).items():
+        if rel not in base:
+            problems.append("%s is not in the baseline" % rel)
+        elif base[rel] != digest:
+            problems.append("%s changed since the evidence baseline was last reviewed" % rel)
+    problems += ["%s is in the baseline but is no longer tracked" % rel for rel in base if rel not in _BASELINE_FILES]
+    return (not problems), problems
+
+
+def write_baseline(root="."):
+    data = {"schema": "fortress-evidence-baseline/1",
+            "note": "SHA-256 of each control doc as last reviewed. Regenerate deliberately with "
+                    "`python -m tools.evidence_bundle baseline --write` in the same change that edits a doc.",
+            "files": current_hashes(root)}
+    with open(os.path.join(root, _BASELINE), "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    return data
+
+
 def main(argv):
+    if argv and argv[0] == "check":
+        ok, problems = check()
+        if ok:
+            print("evidence baseline OK: %d control docs match their reviewed hashes" % len(_BASELINE_FILES))
+            return 0
+        for p in problems:
+            print("FAIL:", p)
+        print("If the change is intended, review it and run `python -m tools.evidence_bundle baseline --write`, "
+              "then commit docs/evidence-baseline.json with it.")
+        return 4
+    if argv and argv[0] == "baseline":
+        if "--write" in argv:
+            write_baseline()
+            print("wrote", _BASELINE)
+        else:
+            print(json.dumps(current_hashes(), indent=2, sort_keys=True))
+        return 0
     if not argv or argv[0] not in ("build", "verify"):
         print(__doc__)
         return 2

@@ -1,0 +1,12 @@
+{
+  "files": {
+    "docs/CONTROLS_MAP.md": "886cb6033e33143e5873a32d7017fbc36dbdeb6eedb43309b9291e1a342d84cf",
+    "docs/GATE0.md": "9a077f4324fa19d0250a6f00cf19e273384c3b7244ba4051adfae1758b650c75",
+    "docs/READINESS.md": "ff44e6290e03781985693f75521475aa3cc139e6b2eb677a72d1b4d4e1d19664",
+    "docs/SOC2_EVIDENCE.md": "23e911407f94edad66964c92092efebd669e1ad72d6dca2f0f402904828115ca",
+    "docs/THREAT_MODEL.md": "b6db2bb1032cee1366417281148d9824c7d97f81ffccf2592b5a9ebb1247d427",
+    "docs/assumptions.json": "8617877306ab3d7f94f6566f7856507c070d636d873bc10fa7534149a97ea237"
+  },
+  "note": "SHA-256 of each control doc as last reviewed. Regenerate deliberately with `python -m tools.evidence_bundle baseline --write` in the same change that edits a doc.",
+  "schema": "fortress-evidence-baseline/1"
+}

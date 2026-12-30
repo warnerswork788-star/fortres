@@ -213,7 +213,7 @@ RISK_EXPORT_PATHS = tuple(x.strip().lower() for x in os.getenv("RISK_EXPORT_PATH
 
 # AI training / RAG scrapers as their own policy class (fortress/crawlers.py::ai_scraper_claim). These bots
 # self-identify by User-Agent; govern them on their own terms instead of a generic bot block. off (default, no
-# change) | allow (let through, skip bot friction) | limit (AI_SCRAPER_RATE requests/min per IP, else 429) |
+# change) | allow (classify + count only; still gated) | limit (AI_SCRAPER_RATE requests/min per IP, else 429) |
 # tarpit (delay AI_SCRAPER_TARPIT seconds) | block (403). AI_SCRAPER_UAS extends the built-in token list.
 AI_SCRAPER_POLICY = os.getenv("AI_SCRAPER_POLICY", "off").strip().lower()
 if AI_SCRAPER_POLICY not in ("off", "allow", "limit", "tarpit", "block"):

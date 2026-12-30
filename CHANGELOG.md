@@ -3,6 +3,49 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## v32 — security fix, v31 corrections, and auto-repair for the v31 additions
+
+**Security — upgrade from v31.** Every protection that applies by path matched the **raw** request path: policy
+rules, SSO-required paths (`OIDC_PATHS`), DPoP-required paths, CAE step-up paths and risk sensitivity. A
+spelling such as `//admin/x`, `/./admin/x`, `/ADMIN/X`, `/admin;x=1/y` or a percent-encoded form fell through to a
+broader rule, e.g. an authenticated non-admin reaching `/admin` behind nginx forward-auth (nginx merges slashes
+before routing). All five now compare in canonical form (`helpers.path_under`). Path *exemptions*
+(`GATEWAY_OPEN_PATHS`, `API_KEY_PATHS`) still accept only plain raw paths, so nothing becomes more exempt. A new
+regression test drives the real gate as an authenticated non-admin across 12 spellings. **Affects v31 only**
+(v30 and earlier don't contain these matchers).
+
+**Corrections to v31**
+- **Store breaker:** half-open is now single-flight. In v31 every concurrent request probed the dead store (200 of
+  200 waited the full timeout); now exactly one does and the rest short-circuit.
+- **Evidence drift check:** CI now compares control docs with a committed, reviewed baseline
+  (`docs/evidence-baseline.json`) and fails on an unreviewed edit. v31's CI step built and verified the same tree,
+  which can never fail.
+- **`AI_SCRAPER_POLICY=allow`** is documented as what it is: classify and count only, still gated. v31's docs said
+  it lets crawlers through, which a User-Agent-only rule can never do safely.
+- **Assumptions ledger:** the egress claim now says private/loopback destinations are refused only with
+  `EGRESS_ALLOW`; a new enforced claim covers canonical path matching.
+- **Load-test harness:** the default path is this mode's health route, ASGI mode sends an allowed Host, and it
+  warns when the first request is already refused. v31's ~3,970 req/s sample measured refusals of a path that
+  isn't a route in default mode; the corrected single-source run shows 200, then 429, then 403.
+- **Scorecard workflow:** pinned to v2.6.0, whose image is on ghcr.io. v2.4.0 pulled from gcr.io, which no longer
+  serves it, so the workflow had failed on every run since it was added.
+
+**Auto-repair extended to the v31 additions**
+- *Runtime self-healing:* the HSM signer reopens its token after a 30 s cooldown (v31 stayed dead until restart)
+  and drops a stale token handle; the Rust fast-path falls back to pure Python on a runtime error; the breaker
+  probes single-flight.
+- *Self-diagnosis:* `hsm`, `vault_transit`, `fastpath` and `fips` distinguish `degraded` (configured but impaired)
+  from `off`; new `ja4_attest_failures`, `client_integrity_beacons` and `config_warnings` (settings that look on
+  but can't work, also logged at startup). The 503 set is unchanged: only core components flip liveness.
+- *Self-improvement:* the weekly scan also runs the assumptions ledger, the evidence drift check, a 50,000-target
+  `canon()` differential fuzz and the replay demo; bandit and ruff cover `tools/`, `integrations/` and `tests/`.
+  Its "anything to review?" check no longer matches its own section heading (it used to file an issue every
+  week).
+
+Verified before merge: full test suite **1131 passed**, attack suite **570 / 0**, differential fuzz 8,070 targets
+with 0 gating bugs, policy fixtures 8/8, replay demo all defended, assumptions ledger and evidence baseline OK,
+ruff + bandit clean.
+
 ## v31 — hardening release
 
 A sequenced hardening program against the architecture/zero-trust/bot-defense/evidence roadmap. Every item was
@@ -12,7 +55,7 @@ clean.
 **Resilience**
 - **Store circuit breaker** (`fortress/stores.py`): after `STORE_CB_FAILS` consecutive store failures a worker
   short-circuits for `STORE_CB_COOLDOWN`, so a Redis/SQLite outage degrades gracefully per worker (one timeout
-  per cooldown, not one per request) with a half-open probe to recover — no thundering herd. `selfcheck:
+  per cooldown, not one per request) with a half-open probe to recover — no thundering herd. *(Not true at half-open in v31; fixed in v32.)* `selfcheck:
   store_breaker`.
 
 **Zero-trust / auth**
@@ -38,7 +81,7 @@ clean.
 - **One-command adversarial-replay demo** (`tools/replay_demo.py`): replays smuggling, SSRF, SCIM→CAE and a DPoP
   challenge against the real modules, then verifies the tamper-evident audit chain.
 - **Signed CI evidence bundle** (`tools/evidence_bundle.py`): binds the git commit + control-doc hashes +
-  SBOM/SLSA refs under an HMAC signature; the CI `static` job builds + verifies it so docs can't drift.
+  SBOM/SLSA refs under an HMAC signature; the CI `static` job builds + verifies it so docs can't drift. *(It could not detect drift; fixed in v32.)*
 - **Machine-checkable threat-model assumptions ledger** (`docs/assumptions.json`, `tools/assumptions.py`):
   separates what Fortress enforces from what it requires of the terminator/operator/IdP; every "enforced" claim
   must point to a module + test that exist, checked in CI.

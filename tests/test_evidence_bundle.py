@@ -41,3 +41,42 @@ def test_unsigned_without_key(monkeypatch):
     assert b["signature"]["alg"] == "none"
     ok, problems = ev.verify(b, root=ROOT)
     assert not ok and any("UNSIGNED" in p for p in problems)
+
+
+# ---- v32: a drift check that can actually fail ------------------------------------------------------------
+def _tree(tmp_path):
+    """A throwaway copy of every baselined doc, so the drift tests never touch the real repo."""
+    import shutil
+    for rel in ev._BASELINE_FILES:
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, rel), dst)
+    return str(tmp_path)
+
+
+def test_committed_baseline_matches_the_tree():
+    ok, problems = ev.check(root=ROOT)
+    assert ok, problems                                  # CI runs exactly this: docs match their reviewed hashes
+
+
+def test_editing_a_control_doc_fails_the_drift_check(tmp_path):
+    root = _tree(tmp_path)
+    ev.write_baseline(root)
+    assert ev.check(root)[0] is True
+    with open(os.path.join(root, "docs/CONTROLS_MAP.md"), "a", encoding="utf-8") as fh:
+        fh.write("\nan unreviewed edit\n")
+    ok, problems = ev.check(root)
+    assert not ok and any("CONTROLS_MAP.md changed" in p for p in problems)
+    ev.write_baseline(root)                             # the deliberate re-baseline accepts it
+    assert ev.check(root)[0] is True
+
+
+def test_missing_baseline_is_a_failure_not_a_pass(tmp_path):
+    root = _tree(tmp_path)
+    ok, problems = ev.check(root)
+    assert not ok and "cannot read the evidence baseline" in problems[0]
+
+
+def test_lockfile_is_not_in_the_drift_baseline():
+    assert "requirements.lock" not in ev._BASELINE_FILES      # dependency bumps don't trip the doc-drift gate
+    assert "requirements.lock" in ev._EVIDENCE_FILES          # ...but the release bundle still pins it

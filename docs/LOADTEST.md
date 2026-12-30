@@ -10,7 +10,7 @@ Fortress ships a self-contained harness plus standard k6 / wrk scripts.
 ## 1. Built-in harness (no external tool) — `tools/loadtest.py`
 ```
 # raw gate throughput, in-process (deterministic, CI-safe)
-python -m tools.loadtest --asgi --duration 5 --concurrency 32 --path /.fortress/healthz --json
+python -m tools.loadtest --asgi --duration 5 --concurrency 32 --json
 
 # against a running instance over real HTTP
 python -m tools.loadtest --url http://127.0.0.1:8000 --duration 30 --concurrency 100 --path /
@@ -20,11 +20,19 @@ python -m tools.loadtest --duration 10 --concurrency 64
 ```
 Reports requests, throughput (req/s), error rate, latency **p50/p90/p95/p99/max** and a **status histogram**.
 
-**Interpreting the status mix:** a single client IP hammering Fortress will quickly see `429`/`403` — that is the
-**per-source abuse defense working as designed**, not an error. So a single-source run measures the **gate's
-decision/reject throughput under flood**, which is exactly what you want to size for a volumetric attack. To
-measure the **success path** (`200`s), drive it the way real traffic arrives: many source IPs (k6/distributed) or
-authenticated sessions, and point `--path` at a route your policy allows.
+**Interpreting the status mix:** `--path` defaults to the health route for the current mode (`/healthz`, or
+`/.fortress/healthz` in gateway/forward-auth mode). A single client IP hammering it sees the real sequence: the
+first ~60 requests are served (`200`), then rate-limited (`429`), then banned (`403`). That is the **per-source
+abuse defense working as designed**, so a single-source run mostly measures the **gate's reject throughput under
+flood**, which is what you want to size for a volumetric attack. To measure the **success path** (`200`s), drive
+it the way real traffic arrives: many source IPs (k6, distributed) or authenticated sessions.
+
+The harness warns when the **first** request is already refused, because then the whole run measured refusals of
+a path that isn't a route for this mode. (v31's published sample, ~3,970 req/s, made exactly that mistake: it hit
+`/.fortress/healthz` in default mode, where it isn't a route. v32 fixes the default and adds the warning.)
+
+Reference run on the development container (in-process, 32 concurrent, one source, v32): ~3,100 req/s, p50
+0.27 ms, p99 0.70 ms, status `{200: 59, 429: 10, 403: 9,337}`. Relative only, as above.
 
 ## 2. k6 (recommended for a fixed host) — `deploy/loadtest/fortress.js`
 ```

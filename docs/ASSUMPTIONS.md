@@ -9,13 +9,14 @@ claim points to the module + test that back it, so this table cannot drift from 
 | # | property | evidence |
 |---|----------|----------|
 | `canon` | Trap/login/honeypot classification resists path-normalization and smuggling tricks (multi-encoding, backslash, matrix params, absolute-URI). | `fortress/helpers.py`, `tests/test_diff_fuzz.py` |
+| `protection-paths` | Every protection that applies by path -- policy rules, SSO-required paths, DPoP-required paths, CAE step-up and risk sensitivity -- matches in canonical form, so //, /./, ../, case, ;params and percent-encodings cannot step outside a rule. Path EXEMPTIONS (gateway open paths, API-key paths) accept only plain raw paths, so canonicalisation never widens what is exempt. | `fortress/helpers.py`, `tests/test_path_normalization.py` |
 | `session-integrity` | Session and CSRF tokens are keyed-MAC bound and tenant-scoped; forged or cross-tenant tokens are rejected. | `fortress/helpers.py`, `tests/test_gate.py` |
 | `rate-ban` | Per-IP/session/network rate limits and bans throttle floods and credential stuffing. | `fortress/helpers.py`, `fortress/middleware.py`, `tests/test_gate.py` |
-| `ssrf-egress` | Outbound requests to link-local/cloud-metadata/private addresses are refused, with connect-time IP pinning against DNS rebinding. | `fortress/egress.py`, `tests/test_egress.py` |
+| `ssrf-egress` | Outbound requests to link-local / cloud-metadata destinations are always refused (including IPv4-mapped, 6to4 and NAT64 forms), with connect-time IP pinning against DNS rebinding. Private and loopback destinations are refused only when EGRESS_ALLOW restricts egress -- by default they pass, because tenant upstreams normally live on private networks. | `fortress/egress.py`, `tests/test_egress.py` |
 | `cae-revocation` | A revoked subject is evicted fleet-wide within store-visibility, checked every request; sensitive routes can demand fresh re-verification. | `fortress/cae.py`, `tests/test_cae_stepup.py` |
 | `oidc-alg-pin` | id_token signatures are verified with an asymmetric-only pinned alg set; alg-confusion and alg:none are impossible. | `fortress/oidc.py`, `tests/test_oidc.py` |
 | `audit-chain` | Security events are hash-chained and (optionally) externally anchored; tampering is detectable. | `fortress/audit.py`, `tests/test_audit.py` |
-| `fail-closed-store` | A store outage fails closed by default (or degrade-safe with FAIL_OPEN) and a circuit breaker prevents a thundering herd. | `fortress/stores.py`, `tests/test_store_breaker.py` |
+| `fail-closed-store` | A store outage fails closed by default (or degrade-safe with FAIL_OPEN); a per-worker circuit breaker short-circuits during the cooldown and probes with a single request at half-open, so an outage costs one timeout per worker per cooldown, not one per request. | `fortress/stores.py`, `tests/test_store_breaker.py` |
 
 ## Required of the TLS terminator / ingress
 

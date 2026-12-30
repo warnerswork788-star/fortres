@@ -360,7 +360,7 @@ class Fortress:
                 elif AI_SCRAPER_POLICY == "tarpit":
                     METRICS.inc("fortress_ai_scraper_total", name=ai, action="tarpit")
                     await asyncio.sleep(AI_SCRAPER_TARPIT)
-                else:
+                else:   # allow = observe: classified + counted, but still gated (a UA-only pass is spoofable)
                     METRICS.inc("fortress_ai_scraper_total", name=ai, action="allow")
 
         if path not in PUBLIC and not open_path:
