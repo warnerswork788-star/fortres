@@ -143,3 +143,18 @@ def test_multi_tenant_with_forward_auth_is_refused_at_startup(tmp_path):
     r = subprocess.run([sys.executable, "-c", "import fortress.config"], cwd=ROOT, capture_output=True, text=True,
                        env=_env(tmp_path, UPSTREAM_URL="", FORWARD_AUTH="traefik"), timeout=60)
     assert r.returncode != 0 and "not supported with FORWARD_AUTH" in r.stderr, r.stderr
+
+
+def test_log_level_is_case_insensitive_and_never_crashes(tmp_path):
+    # A casual lowercase LOG_LEVEL (or an unknown value) must not crash the process at import. Regression: it was
+    # passed verbatim to logging.basicConfig, which is case-sensitive and raises ValueError on 'warning'/'bogus'.
+    code = """
+    import logging, fortress.config  # noqa: F401
+    print("LEVEL=" + logging.getLevelName(logging.getLogger().level))
+    """
+    for value, expect in (("warning", "WARNING"), ("WARNING", "WARNING"), ("debug", "DEBUG"),
+                          ("bogus", "INFO"), ("", "INFO")):
+        r = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], cwd=ROOT,
+                           env=_env(tmp_path, LOG_LEVEL=value), capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, "LOG_LEVEL=%r crashed startup:\n%s" % (value, r.stdout + r.stderr)
+        assert ("LEVEL=" + expect) in r.stdout, (value, r.stdout, r.stderr)

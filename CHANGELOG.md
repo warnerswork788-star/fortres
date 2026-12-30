@@ -3,6 +3,20 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased — standalone binary (drop-in, no runtime)
+
+- **Fortress now ships as a single self-contained executable** (`fortress_main.py` + `fortress.spec`, frozen with
+  PyInstaller). No Python, virtualenv or container needed on the host: drop the binary on any supported platform
+  and run it. The app you protect stays any-language/any-OS/any-hardware (Fortress is in front over HTTP or beside
+  it as forward-auth). The `release-binaries` workflow builds **linux-amd64, linux-arm64, windows-amd64,
+  macos-arm64 and macos-amd64**, smoke-tests each (boot + `/.fortress/healthz`), and uploads artifacts. The binary
+  also runs the offline operator verifiers as subcommands (`version`, `verify-audit`, `verify-anchor`, `evidence`,
+  `policy-check`, `firewall`, `admin`), so audit/evidence checks need nothing installed either. OIDC (Authlib),
+  Redis and WebAuthn are bundled; configuration is unchanged (environment variables; see `docs/BINARY.md`).
+- **`LOG_LEVEL` is now case-insensitive and crash-proof.** `logging.basicConfig` previously received `LOG_LEVEL`
+  verbatim, so a casual `LOG_LEVEL=warning` (lowercase) or an unknown value raised `ValueError` at startup and the
+  process never came up. It now accepts any case, a numeric level, or an unknown value (falling back to `INFO`).
+
 ## v32 — security fixes, v31 corrections, and auto-repair for the v31 additions
 
 **Security — upgrade from v31.** Every protection that applies by path matched the **raw** request path: policy

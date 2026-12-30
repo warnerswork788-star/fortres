@@ -539,6 +539,21 @@ port reachable only from the machine it runs on (for an HTTPS proxy there) and `
 (QUICKSTART.md, option A). Release images run on x86-64 and ARM (arm64) servers from v19 on; v18 is x86-64 only.
 Without `UPSTREAM_URL` the container runs the built-in example app.
 
+## Standalone binary (no runtime)
+
+Fortress also ships as a single self-contained executable — no Python, virtualenv or container. Drop it on any
+Linux/macOS/Windows host (amd64 or arm64) and run it; configuration is the same environment variables as the
+container. The app you protect can be any language, OS or hardware.
+
+```bash
+export SERVER_SECRET=<32+ random chars> ALLOWED_HOSTS=example.com UPSTREAM_URL=http://127.0.0.1:3000
+./fortress                      # a bare run starts the gateway
+./fortress verify-audit audit.jsonl   # the offline operator verifiers are built in too
+```
+
+Download per-platform binaries from the `release-binaries` workflow, or build with
+`pyinstaller --clean -y fortress.spec`. See `docs/BINARY.md`.
+
 ## Deploy on Render
 
 This repository includes a `render.yaml` Blueprint. As shipped it runs the built-in example app; set
