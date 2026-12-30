@@ -245,6 +245,10 @@ jobs:
           # `kind delete cluster` frees the ports only when kind's own node holds them.
           busy() { sudo ss -Hltnp '( sport = :80 or sport = :443 )' | awk '$4 ~ /^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]):/'; }
           free_ports() { local c; c=$(docker ps -q --filter publish=80 --filter publish=443); [ -n "$c" ] && docker rm -f $c || true; }
+          # Hold 127.0.0.2:443 the way GitHub's outbound-proxy does on some runners, so EVERY run proves kind needs no
+          # wildcard bind (where the real proxy is already there this bind just fails, and the condition holds anyway).
+          sudo python3 -c 'import socket, time; s = socket.socket(); s.bind(("127.0.0.2", 443)); s.listen(); time.sleep(3600)' &
+          sleep 1
           echo "::group::listeners on 80/443 before kind (info)"; sudo ss -Hltnp '( sport = :80 or sport = :443 )' || true; echo "::endgroup::"
           if [ -n "$(busy)" ]; then echo "::warning::ports 80/443 on 127.0.0.1 already in use:"; busy; free_ports; sleep 5; fi
           if ! kind create cluster --config kind.yaml --wait 120s; then
