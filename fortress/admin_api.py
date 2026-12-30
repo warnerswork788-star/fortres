@@ -1,5 +1,6 @@
 """Fortress: admin_api. Part of the fortress package; see fortress_app.py for the documentation."""
 from __future__ import annotations
+import hashlib
 import ipaddress
 import json
 import logging
@@ -7,11 +8,48 @@ import os
 import re
 from urllib.parse import parse_qs
 from fastapi.responses import JSONResponse
-from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, AI_SCRAPER_POLICY, CAE_FRESH_SECONDS, CAE_STEPUP_PATHS, CLIENT_INTEGRITY, CONFIG_SIGNING_KEY, FIPS_MODE, RISK_SCORING, FORTRESS_PROFILE, JA4_ATTEST_KEY, JA4_UA_CHECK, LOG_REDACT, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
+from .config import (ADMIN_PATH, AUDIT_ANCHOR_FILE, AUDIT_LOG, AI_SCRAPER_POLICY, CAE_FRESH_SECONDS, CAE_STEPUP_PATHS, CLIENT_INTEGRITY, CONFIG_SIGNING_KEY, FIPS_MODE, RISK_SCORING, FORTRESS_PROFILE, JA4_ATTEST_KEY, JA4_HEADER, JA4_UA_CHECK, RISK_HIGH, LOG_REDACT, EGRESS_ALLOW, GATEWAY, MULTI_TENANT, OIDC, OTEL, POLICY, SECRETS,
                      SHADOW_MODE, SIEM, STREAM_IDLE_TIMEOUT, STREAM_MAX_DURATION, STREAM_MAX_BYTES,
                      STREAM_CONCURRENCY_MAX, TENANTS_FILE, TOTP_PATHS, WEBAUTHN)
 from . import hsm as _hsm
 from . import vault_transit as _vault
+
+
+def _fips_enforcing():
+    """True when the OpenSSL provider actually enforces FIPS: a FIPS provider refuses MD5 for security use."""
+    try:
+        hashlib.md5(b"")  # nosec B324 - probe only; the digest is discarded
+        return False
+    except ValueError:
+        return True
+
+
+def config_warnings():
+    """Settings that look ON but cannot do anything -- the self-diagnosis for the newer subsystems, so an operator
+    is never silently unprotected. Pure config reads (no network); also logged once at startup."""
+    from . import config as _c
+    from . import risk as _risk
+    from .feeds import URLS as _feed_urls
+    from .networks import HOSTING_ASNS as _hosting
+    w = []
+    if CAE_STEPUP_PATHS and not OIDC:
+        w.append("CAE_STEPUP_PATHS is set but OIDC is off: step-up re-verification never runs")
+    if JA4_ATTEST_KEY and not JA4_HEADER:
+        w.append("JA4_ATTEST_KEY is set but JA4_HEADER is empty: there is no JA4 to verify")
+    if _c._flag("JA4_UA_CHECK", False) and not JA4_HEADER:
+        w.append("JA4_UA_CHECK is on but JA4_HEADER is empty: the check is disabled")
+    reachable = _risk._W_NOSESSION + max(_risk._SENS.values())   # the best score with no bot signal at all
+    if RISK_SCORING and not (CLIENT_INTEGRITY or JA4_UA_CHECK or _hosting or _feed_urls) and RISK_HIGH > reachable:
+        w.append("RISK_SCORING is on with no bot signals (CLIENT_INTEGRITY, JA4_UA_CHECK, HOSTING_ASNS, "
+                 "BLOCKLIST_URLS): the score can never reach RISK_HIGH, so it never raises friction")
+    if FIPS_MODE and not _fips_enforcing():
+        w.append("FIPS_MODE is on but the OpenSSL provider is not enforcing FIPS (MD5 is still available): "
+                 "this is not a FIPS deployment until it runs on a FIPS-enabled OpenSSL")
+    return w
+
+
+for _w in config_warnings():    # startup self-diagnosis: say it once, loudly, at boot (selfcheck repeats it)
+    logging.getLogger("fortress").warning("config: %s", _w)
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
 from . import fastpath as _fastpath
@@ -22,10 +60,15 @@ from .acl import (ACL, ALLOW_IPS, BLOCK_IPS, SCIM_TOKEN, _too_broad)
 from .helpers import (BAN_CACHE, normalize_ip)
 
 def _in_nets(ip, nets):
+    """Is this EXACT client address inside one of `nets`? Callers pass client_addr(), not client_ip(): client_ip()
+    collapses IPv6 to its /64, which ip_address() can't parse, so v31 refused every IPv6 admin -- and a /64 could
+    never satisfy a single-host restriction anyway."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
     return any(a in n for n in nets)
 
 
@@ -64,7 +107,14 @@ async def admin(scope, receive, send, admin_ip):
         return await reply(400, {"detail": "JSON object expected."})
     try:
         if action == "status" and method == "GET":
-            bans = [{"who": k[4:], "seconds_left": t} for k, t in await store.scan("ban:", 1000)]
+            bans = []                           # every namespace: in multi-tenant mode bans live per tenant
+            for ns in tenancy.every_namespace():
+                with tenancy.bound(ns):
+                    rows = await store.scan("ban:", 1000)
+                cut = len(ns.prefix if ns else "") + 4
+                for k, t in rows:
+                    bans.append(dict({"who": k[cut:], "seconds_left": t}, **({"tenant": ns.id if ns else None}
+                                                                              if MULTI_TENANT else {})))
             lists = {"block": [], "allow": []}
             for k, t in await store.scan("acl:", 10000):
                 _, kind, net = k.split(":", 2)
@@ -87,16 +137,27 @@ async def admin(scope, receive, send, admin_ip):
             comp["store_breaker"] = store.breaker_state()               # closed|half-open|open (degrade-safe)
             comp["signing_keys"] = len(SECRETS)
             comp["gateway_mode"] = GATEWAY
-            comp["fips"] = "on" if FIPS_MODE else "off"                          # FIPS-approved algorithms only
-            comp["fastpath"] = "rust" if _fastpath.available() else "python"  # optional CIDR-match accelerator
+            # FIPS: on = FIPS_MODE and the provider enforces it; degraded = FIPS_MODE on a non-FIPS provider
+            comp["fips"] = ("on" if _fips_enforcing() else "degraded") if FIPS_MODE else "off"
+            comp["fastpath"] = _fastpath.status()       # rust | python | degraded (fell back after a native failure)
             comp["hsm"] = _hsm.status()                                # PKCS#11/HSM-backed signer (off unless configured)
             comp["vault_transit"] = _vault.status()                    # Vault Transit signer (off unless configured)
             comp["client_integrity"] = "on" if CLIENT_INTEGRITY else "off"  # browser automation/headless friction
+            try:
+                from . import client_integrity as _ci_d
+                comp["client_integrity_beacons"] = _ci_d.BEACONS if CLIENT_INTEGRITY else 0   # 0 long after on => not embedded
+            except Exception:   # noqa: BLE001
+                comp["client_integrity_beacons"] = None
             comp["risk_scoring"] = "on" if RISK_SCORING else "off"        # risk-scored continuous friction budget
             comp["ai_scraper_policy"] = AI_SCRAPER_POLICY                  # AI scraper class: off|allow|limit|tarpit|block
             comp["profile"] = FORTRESS_PROFILE                             # deployment profile: full|edge-lite|iap
             comp["ja4_ua_check"] = "on" if JA4_UA_CHECK else "off"         # JA4(TLS)<->User-Agent consistency friction
             comp["ja4_attest"] = "on" if JA4_ATTEST_KEY else "off"         # require signed JA4 header
+            try:
+                from . import fingerprint as _fp_d
+                comp["ja4_attest_failures"] = _fp_d.ATTEST_FAILURES if JA4_ATTEST_KEY else 0  # rising => not signing
+            except Exception:   # noqa: BLE001
+                comp["ja4_attest_failures"] = None
             comp["multi_tenant"] = MULTI_TENANT
             comp["tenants"] = len(tenancy.registry.tenants)
             comp["config_version"] = tenancy.registry.config_version() if MULTI_TENANT else "-"
@@ -168,6 +229,10 @@ async def admin(scope, receive, send, admin_ip):
                 comp["upstreams"] = (1 if GATEWAY else 0) + len(tenant_ups)
             except Exception:   # noqa: BLE001
                 comp["upstreams"] = None
+            try:
+                comp["config_warnings"] = config_warnings()    # inert/misconfigured settings (diagnostic only)
+            except Exception:   # noqa: BLE001
+                comp["config_warnings"] = None
             # core-down conditions only (so a transient feed/backend issue doesn't flap liveness): the store and
             # at least one signing key must be present, and the multi-tenant table must not have lost its file.
             healthy = (comp["store"] == "ok" and comp["signing_keys"] >= 1
@@ -208,12 +273,13 @@ async def admin(scope, receive, send, admin_ip):
             return await reply(200, {"ok": True, "done": done, "ttl": used})
         if action == "unban":
             who = str(data.get("who", ""))
+            extra = []
             if not _WHO_RE.fullmatch(who):
                 try:
                     if who.startswith("net:"):          # a banned network, as listed by status
                         net = ipaddress.ip_network(who[4:])
                         who = "net:" + str(net)
-                        await store.delete("pb:" + str(net))
+                        extra = ["pb:" + str(net)]
                     elif "/" in who:                     # an IPv6 /64, as bans record IPv6 visitors
                         net = ipaddress.ip_network(who)
                         if net.version != 6 or net.prefixlen != 64:
@@ -224,8 +290,12 @@ async def admin(scope, receive, send, admin_ip):
                 except ValueError:
                     return await reply(400, {"detail": "who must be an IP address, net:<range>, k:<key name> or "
                                                        "s:<session id>."})
-            for k in ("ban:" + who, "st:" + who):
-                await store.delete(k)
+            # Lift it everywhere it can be: the global namespace and, in multi-tenant mode, every tenant's (v31 ran
+            # unbound only, so in multi-tenant mode an unban reached no tenant).
+            for ns in tenancy.every_namespace():
+                with tenancy.bound(ns):
+                    for k in extra + ["ban:" + who, "st:" + who]:
+                        await store.delete(k)
             BAN_CACHE.pop(who, None)
             done = "unbanned %s" % who
         elif action in ("block", "allow", "remove"):

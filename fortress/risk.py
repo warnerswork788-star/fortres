@@ -13,6 +13,7 @@ triggers behave exactly as before. See docs/RISK.md.
 from __future__ import annotations
 
 from .config import RISK_ELEVATED, RISK_HIGH
+from .helpers import canon, path_under
 
 # Signal weights (points). Tuned so no single soft signal escalates a low-risk read on its own, but a couple of
 # signals -- or any signal on a sensitive route -- do. A known-bad feed hit alone is already high.
@@ -27,10 +28,10 @@ _SENS = {"read": 0, "write": 20, "export": 25, "auth": 25}   # route-sensitivity
 def route_sensitivity(path, method, auth_paths=(), export_paths=()):
     """Classify a request: 'auth' (login/register/MFA), 'export' (bulk-read), 'write' (mutating method), or
     'read'. Pure -- the caller passes the configured path sets."""
-    p = (path or "").lower()
-    if any(p == a or p.startswith(a) for a in auth_paths if a):
+    c = canon(path)                     # canonical, so //login can't dodge the auth boost
+    if any(path_under(path, a if a.endswith("*") else a + "*", c) for a in auth_paths if a):
         return "auth"
-    if any(p == e or p.startswith(e) for e in export_paths if e):
+    if any(path_under(path, e if e.endswith("*") else e + "*", c) for e in export_paths if e):
         return "export"
     if (method or "GET").upper() not in ("GET", "HEAD", "OPTIONS"):
         return "write"

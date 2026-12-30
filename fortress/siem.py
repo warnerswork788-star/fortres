@@ -36,6 +36,19 @@ def _cef_escape(v):
     return _scrub(v).replace("\\", "\\\\").replace("=", "\\=")
 
 
+def _cef_header(v):
+    """A CEF header field: backslash FIRST, then pipe (the CEF spec's order). v31 escaped only the pipe, so a request
+    path containing a backslash before a pipe broke out of the Name field and forged the Severity field."""
+    return _scrub(v).replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _kv_value(v):
+    """An RFC 5424 body value: quoted when it holds whitespace, '=', a quote or a backslash, so a request path with
+    an encoded space (".../x ip=6.6.6.6") can't add a forged key=value field for SIEM field extraction."""
+    t = _scrub(v)
+    return json.dumps(t) if any(c.isspace() or c in '="\\' for c in t) else t
+
+
 def _format(kind, level, msg, fields):
     """Render one event in the configured wire format (without the syslog PRI framing)."""
     fields, msg = _redact.fields(fields), _redact.text(msg)   # strip secrets/PII before they leave the process
@@ -45,11 +58,10 @@ def _format(kind, level, msg, fields):
     if SIEM_FORMAT == "cef":
         ext = " ".join("%s=%s" % (_cef_escape(k), _cef_escape(v)) for k, v in fields.items())
         sev = _CEF_SEV.get(level, 5)
-        header = "CEF:0|Fortress|gateway|1|%s|%s|%d|" % (
-            _scrub(kind).replace("|", "\\|"), _scrub(msg).replace("|", "\\|"), sev)
+        header = "CEF:0|Fortress|gateway|1|%s|%s|%d|" % (_cef_header(kind), _cef_header(msg), sev)
         return header + ext
     # rfc5424 MSG body: "kind msg key=val ..."
-    kv = " ".join("%s=%s" % (k, _scrub(v)) for k, v in fields.items())
+    kv = " ".join("%s=%s" % (k, _kv_value(v)) for k, v in fields.items())
     return ("%s %s %s" % (_scrub(kind), _scrub(msg), kv)).strip()
 
 

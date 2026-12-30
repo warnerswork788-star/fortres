@@ -40,6 +40,9 @@ CHALLENGE_JS = (
 )
 
 
+BEACONS = 0                     # signal blobs received since start (selfcheck signal)
+
+
 def score(sig: dict) -> tuple[int, list[str]]:
     """Pure heuristic scorer: a signal blob -> (suspicion score, reasons). Higher = more bot-like. No I/O, so it
     is fully unit-testable without a browser."""
@@ -96,6 +99,8 @@ def _key(ip: str) -> str:
 async def record(sig: dict, ip: str) -> dict:
     """Score a posted blob and, for a 'bot' verdict, flag the client (presence key, TTL). Returns the server-side
     verdict for logging/metrics (the client is NOT told, so the response can't be used to tune evasion)."""
+    global BEACONS
+    BEACONS += 1                        # selfcheck: still 0 long after enabling => collector not on your pages
     pts, why = score(sig if isinstance(sig, dict) else {})
     v = verdict(pts)
     if v == "bot":

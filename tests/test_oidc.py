@@ -202,3 +202,12 @@ def test_jwks_rotation_self_heals(idp):
     ok, rt, reason, _id = _run(O.callback(_code(n), O._mk_state("/x", n)))
     # first decode fails against the stale/empty set; the self-heal refetches the real JWKS and the login succeeds
     assert ok is True, reason
+
+
+def test_safe_return_to_refuses_open_redirect_spellings():
+    # v32 hardening: browsers drop tab/CR/LF inside URLs, so "/\t/evil.com" would act as "//evil.com"
+    for bad in ("//evil.com", "/\\evil.com", "http://evil.com", "https:evil.com", "/\t/evil.com", "/\n/evil.com",
+                "/\r\n/evil.com", "/\x7f/evil.com", "javascript:alert(1)", None, 42):
+        assert O._safe_return_to(bad) == "/", repr(bad)
+    for good in ("/", "/dashboard", "/a/b?x=1", "/%2F/stays-local", "/.//same-site"):
+        assert O._safe_return_to(good) == good

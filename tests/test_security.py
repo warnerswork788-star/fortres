@@ -785,6 +785,16 @@ def test_admin_without_a_usable_address_refused(monkeypatch):
     assert client().get("/security/admin/status", headers=auth).status_code == 403
 
 
+def test_admin_refused_cleanly_when_the_exact_address_fails(monkeypatch):
+    # v32: ADMIN_NETWORKS is checked against the exact address (client_addr); its failure is a clean 403, not a 500
+    auth = _admin(monkeypatch)
+
+    def broken(scope):
+        raise ValueError("no address")
+    monkeypatch.setattr(M, "client_addr", broken)
+    assert client().get("/security/admin/status", headers=auth).status_code == 403
+
+
 def test_admin_block_listed_then_removed_and_store_outage(monkeypatch):
     auth = _admin(monkeypatch)
     c = client()

@@ -1,5 +1,6 @@
 """Fortress: helpers. Part of the fortress package; see fortress_app.py for the documentation."""
 from __future__ import annotations
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -32,6 +33,11 @@ def _h(*parts):
     process SECRET (== SECRETS[0]). What we issue is always signed with the newest key."""
     ks = tenancy.secrets()
     return _mac(ks[0] if ks else SECRET, *parts)
+
+def _h_all(*parts):
+    """The MAC of `parts` under EVERY key on the active keyring, primary first. For store keys derived from a MAC
+    (lookups, not verification): something written before a key rotation must still be found after it."""
+    return [_mac(key, *parts) for key in (tenancy.secrets() or SECRETS)]
 
 def _h_valid(sig, *parts):
     """True if `sig` matches the MAC of `parts` under any key on the active verification keyring. In multi-tenant
@@ -177,6 +183,35 @@ def canon(path):
     path = "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
     path = posixpath.normpath("/" + path.lstrip("/"))
     return path.lower().rstrip("/") or "/"
+
+
+@functools.lru_cache(maxsize=4096)
+def canon_rule(rule):
+    """canon() of a CONFIGURED rule path (a small, fixed set), cached so matching many rules per request is cheap.
+    Never call this on request paths: those are attacker-chosen and unbounded."""
+    return canon(rule or "/")
+
+
+def path_under(path, rule, canonical=None):
+    """Does a protection RULE cover this request path? Both sides are compared in canonical form, so //, /./, ../,
+    case, ;params, percent-encoding and absolute-URI targets can't move a request out from under a rule while the
+    proxy/app in front of the upstream still routes it there (nginx merges slashes, Tomcat resolves dot-segments,
+    IIS ignores case). Use this for every matcher that decides whether a protection APPLIES -- policy, SSO, DPoP,
+    step-up, risk. (Matchers that EXEMPT a path, GATEWAY_OPEN_PATHS and API_KEY_PATHS, go the other way: they only
+    accept a plain raw path, so canonicalisation can never widen what is exempt.)
+
+    Prefix semantics: by default a segment-boundary prefix ('/app' covers '/app' and '/app/x', not '/apple'); a
+    trailing '*' makes it a string prefix ('/api*' also covers '/apiv2'). '/' covers everything. Pass
+    `canonical=canon(path)` when matching many rules against one request."""
+    c = canonical if canonical is not None else canon(path)
+    star = rule.endswith("*")
+    r = rule[:-1] if star else rule
+    rc = canon_rule(r)
+    if rc == "/":
+        return True
+    if star and not r.endswith("/"):
+        return c.startswith(rc)
+    return c == rc or c.startswith(rc + "/")
 
 SUBRESOURCE = {"image", "script", "style", "iframe", "frame", "embed", "object", "audio", "video",
                "track", "font", "manifest", "worker", "sharedworker", "serviceworker", "report", "xslt"}

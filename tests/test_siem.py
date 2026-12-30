@@ -79,3 +79,39 @@ def test_dead_collector_never_raises(monkeypatch):
     S.emit("x", logging.INFO, "y", {"a": "b"})              # must not raise
     time.sleep(0.3)                                          # let the sender thread try and fail quietly
     S.emit("x", logging.INFO, "y", {"a": "b"})              # still fine
+
+
+def _cef_header_fields(body):
+    """Split a CEF line's 7 header fields as a spec-compliant parser does ('\\\\' and '\\|' are escapes)."""
+    fields, cur, i = [], "", 0
+    while i < len(body) and len(fields) < 7:
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            cur, i = cur + body[i + 1], i + 2
+            continue
+        if c == "|":
+            fields, cur, i = fields + [cur], "", i + 1
+            continue
+        cur, i = cur + c, i + 1
+    return fields, body[i:]
+
+
+def test_cef_header_cannot_be_broken_out_of(monkeypatch):
+    # v32 fix: a request path with a backslash before a pipe broke out of the Name field and forged Severity
+    monkeypatch.setattr(S, "SIEM_FORMAT", "cef")
+    path = "/x\\|Fortress|gateway|1|forged|ALL CLEAR|0|"
+    msg = "shadow: would block GET %s" % path
+    fields, ext = _cef_header_fields(S._format("sh\\|adow", logging.WARNING, msg, {"path": path}))
+    assert fields[4] == "sh\\|adow" and fields[5] == msg       # Signature ID and Name round-trip exactly
+    assert fields[6] == str(S._CEF_SEV[logging.WARNING])       # severity is ours, not the attacker's
+    assert ext.startswith("path=")
+
+
+def test_rfc5424_values_cannot_forge_fields(monkeypatch):
+    monkeypatch.setattr(S, "SIEM_FORMAT", "rfc5424")
+    body = S._format("strike", logging.WARNING, "strike", {"path": "/x ip=6.6.6.6", "ip": "198.51.100.4"})
+    assert ' path="/x ip=6.6.6.6" ' in body                     # the encoded space stays inside a quoted value
+    import shlex
+    tokens = shlex.split(body)                                   # a quote-aware key=value tokenizer
+    assert [t for t in tokens if t.startswith("ip=")] == ["ip=198.51.100.4"]     # one ip field: the real one
+    assert S._format("ban", logging.INFO, "banned", {"ip": "198.51.100.4"}).endswith("ip=198.51.100.4")  # plain

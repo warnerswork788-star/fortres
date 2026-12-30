@@ -106,3 +106,48 @@ def test_disabled_breaker_never_opens(monkeypatch):
         assert g.breaker_state() == "closed"
         assert inner.calls == 20                    # every call reached the backend (no short-circuit)
     _run(go())
+
+
+def test_half_open_is_single_flight(monkeypatch):
+    """v32: at half-open exactly ONE call probes the backend; every concurrent call short-circuits until the probe
+    resolves. (v31 let every concurrent request through, so each cooldown ended in a burst of full timeouts.)"""
+    monkeypatch.setattr(stores, "STORE_TIMEOUT", 0.2)
+    g, inner = _fresh(monkeypatch, fails=2, cooldown=0.3)
+    inner.mode = "hang"
+
+    async def one():
+        t = time.monotonic()
+        try:
+            await g.exists("k")
+        except stores.StoreDown:
+            pass
+        return time.monotonic() - t
+
+    async def go():
+        for _ in range(2):
+            await one()
+        await asyncio.sleep(0.35)                       # cooldown over -> half-open
+        assert g.breaker_state() == "half-open"
+        inner.calls = 0
+        durations = await asyncio.gather(*[one() for _ in range(200)])
+        assert inner.calls == 1                         # exactly one probe reached the dead backend
+        assert sum(d > 0.15 for d in durations) == 1    # only the probe waited the timeout; the rest were instant
+        assert g.breaker_state() == "open"              # the failed probe re-opened the breaker
+    _run(go())
+
+
+def test_successful_probe_under_load_closes_breaker(monkeypatch):
+    g, inner = _fresh(monkeypatch, fails=2, cooldown=0.2)
+    inner.mode = "fail"
+
+    async def go():
+        for _ in range(2):
+            with pytest.raises(stores.StoreDown):
+                await g.exists("k")
+        await asyncio.sleep(0.25)
+        inner.mode = "ok"                               # backend recovered
+        res = await asyncio.gather(*[g.exists("k") for _ in range(50)], return_exceptions=True)
+        assert sum(r is True for r in res) >= 1         # the probe (at least) got through
+        assert g.breaker_state() == "closed"
+        assert await g.exists("k") is True              # and normal traffic flows again
+    _run(go())

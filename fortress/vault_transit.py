@@ -70,6 +70,14 @@ def verify(data: bytes, mac: str) -> bool:
         return False
 
 
+def wanted() -> bool:
+    """True when the operator pointed Fortress at a Vault (whether or not it is usable right now)."""
+    return bool(VAULT_ADDR)
+
+
 def status() -> str:
-    """selfcheck signal: 'vault' when Vault is reachable and the key signs, else 'off'."""
-    return "vault" if available() else "off"
+    """selfcheck signal: 'off' (not configured), 'vault' (reachable, key signs), or 'degraded' (VAULT_ADDR set but
+    the token/key is missing or Vault is unreachable). Each call is a fresh request, so it recovers by itself."""
+    if not wanted():
+        return "off"
+    return "vault" if available() else "degraded"

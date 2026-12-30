@@ -28,7 +28,7 @@ import httpx
 from . import stores
 from .config import (OIDC, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URL, OIDC_SCOPES,
                      OIDC_PATHS, OIDC_ALLOWED_EMAILS, OIDC_ALLOWED_DOMAINS, OIDC_ALLOWED_SUBS, OIDC_STATE_TTL, SEC)
-from .helpers import _h, _h_valid
+from .helpers import _h, _h_valid, canon, path_under
 
 log = logging.getLogger("fortress.oidc")
 CALLBACK_PATH = SEC + "/oidc/callback"
@@ -50,7 +50,8 @@ def required(path):
     """True when this path sits behind SSO. Prefix match on OIDC_PATHS ("/" protects everything)."""
     if not OIDC:
         return False
-    return any(path == p or path.startswith(p if p.endswith("/") else p + "/") or p == "/" for p in OIDC_PATHS)
+    c = canon(path)                     # canonical, so //app or /APP can't skip SSO (helpers.path_under)
+    return any(path_under(path, p, c) for p in OIDC_PATHS)
 
 
 def _b64e(b):
@@ -63,7 +64,11 @@ def _b64d(s):
 
 def _safe_return_to(path):
     """Prevent open redirects: only a local, single-slash path is allowed; anything else becomes "/"."""
-    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "\\" in path:
+    if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "\\" in path
+            or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path)):
+        # Control characters too: browsers strip tab/CR/LF from URLs, so "/\t/evil.com" would act as
+        # "//evil.com". Not reachable today (the gate refuses such paths and Starlette percent-encodes the
+        # Location), but this function must be safe on its own.
         return "/"
     return path[:2048]
 

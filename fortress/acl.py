@@ -8,6 +8,7 @@ import time
 from .stores import (StoreDown, store)
 from . import secrets_source
 from . import fastpath
+from . import tenancy
 
 ADMIN_TOKEN = secrets_source.resolve("ADMIN_TOKEN")
 if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
@@ -77,7 +78,12 @@ class ACL:
     @classmethod
     async def refresh(cls):
         out = {"block": [], "allow": []}
-        for key, _ttl in await store.scan("acl:", 10000):
+        # The lists are one process-wide cache written by the admin API (unbound), so read them unbound too: v31
+        # scanned under whichever tenant's request triggered the refresh, so in multi-tenant mode an admin block
+        # reached no tenant at all.
+        with tenancy.unbound():
+            rows = await store.scan("acl:", 10000)
+        for key, _ttl in rows:
             _, kind, net = key.split(":", 2)
             try:
                 out[kind].append(_normalize(ipaddress.ip_network(net)))

@@ -13,8 +13,8 @@ import logging
 import time
 
 from .config import CAE_FRESH_SECONDS, CAE_STEPUP_PATHS, OIDC, SESSION_TTL
-from .helpers import _h
-from . import stores
+from .helpers import _h, _h_all, canon, path_under
+from . import stores, tenancy
 
 log = logging.getLogger("fortress.cae")
 
@@ -32,8 +32,10 @@ def enabled():
 
 def needs_stepup(path):
     """True if `path` is a configured step-up (fresh-re-verification) route."""
-    p = (path or "").lower()
-    return bool(CAE_STEPUP_PATHS) and any(p == s or p.startswith(s) for s in CAE_STEPUP_PATHS if s)
+    if not CAE_STEPUP_PATHS:
+        return False
+    c = canon(path)                     # canonical, so //admin or /./admin can't skip step-up
+    return any(path_under(path, s if s.endswith("*") else s + "*", c) for s in CAE_STEPUP_PATHS if s)
 
 
 def fresh(identity, now=None):
@@ -51,25 +53,49 @@ def staleness_budget():
 
 
 def _key(subject):
-    # MAC the subject so the store key never reveals who was revoked; tenant-aware via _h.
+    # MAC the subject so the store key never reveals who was revoked. Written under the primary key ...
     return "cae:rev:" + _h("cae-revoke", subject or "")
+
+
+def _lookup_keys(subject):
+    # ... and looked up under every key on the keyring: v31 looked up the primary only, so rotating SERVER_SECRET
+    # silently un-revoked everyone -- while the revoked user's old session still verified under the retired key.
+    return ["cae:rev:" + m for m in _h_all("cae-revoke", subject or "")]
+
+
+def _forms(subject):
+    """The keys one identifier is revoked/checked under. Emails are matched case-insensitively (identity_from_claims
+    lower-cases the email claim; an IdP's SCIM userName may not be)."""
+    s = (subject or "").strip() if isinstance(subject, str) else ""
+    if not s:
+        return ()
+    return tuple(sorted({s, s.lower()})) if "@" in s else (s,)
 
 
 async def revoke(subject, ttl=None):
     """Mark `subject` (an OIDC sub or email) revoked for `ttl` seconds (default a full session lifetime). All of
-    that subject's sessions, on every instance, are refused until the key expires. Returns the ttl used."""
+    that subject's sessions, on every instance AND every tenant, are refused until the key expires. Returns the ttl
+    used. Written in the global namespace: revocations come from operator-level sources (admin API, SCIM, IdP)."""
     ttl = int(ttl or SESSION_TTL)
-    await stores.store.set(_key(subject), ttl)
+    with tenancy.unbound():
+        for f in _forms(subject):
+            await stores.store.set(_key(f), ttl)
     log.info("cae: revoked subject (ttl=%ds)", ttl)
     return ttl
 
 
-async def is_revoked(subject):
-    """True if this subject has an active revocation. Fail-OPEN on a store outage (the normal session/MFA gates
-    still apply); a store-down 503 is handled upstream by the gate's own fail-closed path."""
-    if not subject:
-        return False
+async def is_revoked(*subjects):
+    """True if ANY of `subjects` -- the session's OIDC sub AND email -- has an active revocation. v31 checked only
+    the sub, so a revocation by email (the SCIM userName default at Okta/Entra, and what the admin API documents)
+    never matched a user whose sub is opaque. Fail-OPEN on a store outage (the normal session/MFA gates still
+    apply); a store-down 503 is handled upstream by the gate's own fail-closed path."""
     try:
-        return await stores.store.exists(_key(subject))
+        with tenancy.unbound():
+            for subject in subjects:
+                for f in _forms(subject):
+                    for k in _lookup_keys(f):
+                        if await stores.store.exists(k):
+                            return True
     except stores.StoreDown:
         return False
+    return False

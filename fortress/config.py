@@ -162,6 +162,11 @@ if FORWARD_AUTH not in ("", "nginx", "traefik", "caddy", "envoy"):
 if FORWARD_AUTH and GATEWAY:
     sys.exit("Use either UPSTREAM_URL (Fortress forwards traffic) or FORWARD_AUTH (your proxy asks Fortress), not both.")
 EDGE = GATEWAY or bool(FORWARD_AUTH)          # Fortress guards another app (gateway or forward-auth)
+if MULTI_TENANT and FORWARD_AUTH:
+    # Forward-auth decisions are made before any tenant is bound, so sessions signed with a tenant's key never
+    # verify there: v31 started, then refused every tenant's visitors. Refuse the combination instead.
+    sys.exit("MULTI_TENANT=1 needs gateway mode (UPSTREAM_URL plus a per-tenant upstream_url); it is not supported "
+             "with FORWARD_AUTH.")
 SESSION_RATE_MAX = _int("SESSION_RATE_MAX", 1200 if EDGE else 120, 1)   # per session per minute, all IPs
 BAN_TTL = _int("BAN_TTL", 3600, 1)
 STRIKE_LIMIT = _int("STRIKE_LIMIT", 10, 1)
@@ -213,7 +218,7 @@ RISK_EXPORT_PATHS = tuple(x.strip().lower() for x in os.getenv("RISK_EXPORT_PATH
 
 # AI training / RAG scrapers as their own policy class (fortress/crawlers.py::ai_scraper_claim). These bots
 # self-identify by User-Agent; govern them on their own terms instead of a generic bot block. off (default, no
-# change) | allow (let through, skip bot friction) | limit (AI_SCRAPER_RATE requests/min per IP, else 429) |
+# change) | allow (classify + count only; still gated) | limit (AI_SCRAPER_RATE requests/min per IP, else 429) |
 # tarpit (delay AI_SCRAPER_TARPIT seconds) | block (403). AI_SCRAPER_UAS extends the built-in token list.
 AI_SCRAPER_POLICY = os.getenv("AI_SCRAPER_POLICY", "off").strip().lower()
 if AI_SCRAPER_POLICY not in ("off", "allow", "limit", "tarpit", "block"):

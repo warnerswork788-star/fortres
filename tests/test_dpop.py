@@ -70,10 +70,11 @@ def test_jkt_and_bound_cookie_roundtrip():
     key = _key()
     jkt = D.jkt_of(json.loads(key.as_json(is_private=False)))
     assert len(jkt) == 43           # base64url SHA-256, no padding
-    c = D.bind_cookie(jkt)
-    assert D.bound_jkt(c) == jkt
-    assert D.bound_jkt(jkt + ".deadbeef") is None     # forged signature
-    assert D.bound_jkt(None) is None
+    c = D.bind_cookie(jkt, "sid-1")
+    assert D.bound_jkt(c, "sid-1") == jkt
+    assert D.bound_jkt(c, "sid-2") is None             # minted for another session -> worthless here
+    assert D.bound_jkt(jkt + ".deadbeef", "sid-1") is None     # forged signature
+    assert D.bound_jkt(None, "sid-1") is None
 
 
 # ---- verify() ---------------------------------------------------------------------------------------------
