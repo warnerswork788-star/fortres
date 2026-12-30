@@ -31,8 +31,9 @@ The harness warns when the **first** request is already refused, because then th
 a path that isn't a route for this mode. (v31's published sample, ~3,970 req/s, made exactly that mistake: it hit
 `/.fortress/healthz` in default mode, where it isn't a route. v32 fixes the default and adds the warning.)
 
-Reference run on the development container (in-process, 32 concurrent, one source, v32): ~3,100 req/s, p50
-0.27 ms, p99 0.70 ms, status `{200: 59, 429: 10, 403: 9,337}`. Relative only, as above.
+Reference run on the development container (in-process, 32 concurrent, one external source, v32): ~3,070 req/s,
+p50 0.29 ms, p99 0.72 ms, status `{200: 59, 429: 10, 403: 9,135}`. Relative only, as above. In-process runs present
+as an ordinary external client from a per-run 198.51.100.x address, never as the loopback trusted proxy.
 
 ## 2. k6 (recommended for a fixed host) — `deploy/loadtest/fortress.js`
 ```

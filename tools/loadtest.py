@@ -88,7 +88,12 @@ async def _with_asgi(path, duration, concurrency):
     # Send a Host this configuration accepts (an empty set means '*', no validation). v31 always sent
     # 'lt.local', which a restricted ALLOWED_HOSTS refuses with 400 -- so the run measured refusals.
     host = sorted(ALLOWED_HOSTS)[0] if ALLOWED_HOSTS else "localhost"
-    transport = httpx.ASGITransport(app=app)
+    # Present as an ordinary EXTERNAL client from a per-run documentation-range address (198.51.100.0/24), not
+    # httpx's default 127.0.0.1: loopback is often the trusted proxy, and hammering it would rate-limit/ban the
+    # proxy itself (and leak rate-limit state into anything else sharing the store).
+    import secrets
+    client = ("198.51.100.%d" % (secrets.randbelow(254) + 1), 40000)
+    transport = httpx.ASGITransport(app=app, client=client)
     async with httpx.AsyncClient(transport=transport, base_url="http://%s" % host, timeout=10) as c:
         return await _run(c, path, duration, concurrency)
 
