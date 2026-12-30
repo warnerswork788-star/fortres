@@ -529,6 +529,45 @@ def routed_models(target, rule):
     return hit
 
 
+def fam_universal():
+    """Universality check for 'classify what you forward': a servlet (Tomcat/Jetty) strips a ';'-matrix segment
+    hiding an encoded slash BEFORE decoding, so /;x=1%2f%u002e;/admin routes to /admin. EVERY path-based security
+    decision -- policy groups, DPoP, MFA (TOTP), honeypot, SSO -- must enforce on that obscured form, not just the
+    policy matcher. For each protected class we send a form a servlet routes to the protected path, as an under-
+    privileged visitor, and the gate must NOT forward it to the app untouched."""
+    out = []
+
+    def obscured(path):
+        bare = path.strip("/")
+        cands = ["/;x=1%2f%u002e;/" + bare + "/.", "/;a%2fb;/" + bare, "/%2e;x=%2f;/" + bare,
+                 "/;%2f%2e%2e;/" + bare, "/x;p=%2f;/../" + bare]
+        return [c for c in cands if "servlet" in routed_models(c, path if path.endswith("*") else path)]
+
+    # (protected path, rule-for-servlet-check, groups or None, nav, mode)
+    classes = [("/admin", "/admin", ("staff",), False, "refuse"),             # policy group
+               ("/finance/q1", "/finance*", ("staff",), False, "refuse"),     # policy group (wildcard)
+               ("/api/secure/data", "/api/secure", ("staff",), False, "refuse"),  # DPoP (session, no proof)
+               ("/mfa/settings", "/mfa", ("staff",), False, "refuse"),        # TOTP (session, no MFA cookie)
+               ("/trap-door", "/trap-door", ("staff",), False, "honeypot"),   # honeypot
+               ("/sso/page", "/sso", None, True, "refuse")]                   # SSO (anon nav)
+    for path, rule, groups, nav, mode in classes:
+        for form in obscured(path):
+            def fn(run, form=form, rule=rule, groups=groups, nav=nav, mode=mode, path=path):
+                ck = visitor_for("gw", groups).cookie() if groups else None
+                r, got = send_as("gw", "GET", form, ck, nav=nav)
+                sh = shape(r, got)
+                if mode == "honeypot":
+                    if got is not None:
+                        return "finding", "servlet routes %r to the honeypot %s but it reached the app" % (form, path), sh
+                    return ("pass", "honeypot enforced (HTTP %d)" % r.status, sh) if r.status == 404 \
+                        else ("info", "refused but not 404 (HTTP %d)" % r.status, sh)
+                if got is not None:
+                    return "finding", "servlet routes %r to protected %s but the gate forwarded it" % (form, rule), sh
+                return "pass", "enforced on the obscured %s (HTTP %d)" % (rule, r.status), sh
+            out.append(Pathway("universal", "gw", (mode, form), fn))
+    return out
+
+
 # ---------------------------------------------------------------------------------------------- pathway registry
 @dataclass
 class Pathway:
@@ -2618,14 +2657,14 @@ FAMILIES = {"policy": fam_policy, "anon": fam_anon, "dpop-path": fam_dpop_paths,
             "ban": fam_ban, "ws": fam_ws, "tenant": fam_tenant, "oidc": fam_oidc, "dos": fam_dos, "siem": fam_siem,
             "upstream": fam_upstream, "signin": fam_signin, "race": fam_race, "cookie": fam_cookie, "dpop2": fam_dpop2,
             "oidc2": fam_oidc2, "parser": fam_parser, "scraper": fam_scraper, "metering": fam_metering,
-            "evidence": fam_evidence, "combo": fam_combo}
+            "evidence": fam_evidence, "combo": fam_combo, "universal": fam_universal}
 NEEDS = {"policy": PATH_SERVERS, "anon": PATH_SERVERS, "dpop-path": PATH_SERVERS, "mfa-path": PATH_SERVERS,
          "identity": PATH_SERVERS, "mfa-cookie": PATH_SERVERS, "xss": ("gw", "fa-traefik", "oidc"),
          "method": ("gw", "fa-nginx", "fa-envoy", "mt"), "apikey": PATH_SERVERS, "tenant": ("mt",), "oidc": ("oidc",),
          # multi-tenant parity for the request-handling invariants (spoof/smuggle/crlf/admin/ws also target mt)
          "spoof": ("gw", "mt"), "smuggle": ("gw", "mt"), "crlf": ("gw", "mt"), "admin": ("gw", "mt"), "ws": ("gw", "mt"),
          "upstream": ("gw", "mt"), "race": ("gw", "oidc"), "cookie": ("gw", "mt"), "dpop2": ("gw",), "oidc2": ("oidc",),
-         "parser": ("gw", "mt"), "scraper": ("gw",), "metering": ("mt",), "evidence": ("gw",), "combo": PATH_SERVERS, "signin": ("gw",)}
+         "parser": ("gw", "mt"), "scraper": ("gw",), "metering": ("mt",), "evidence": ("gw",), "combo": PATH_SERVERS, "signin": ("gw",), "universal": ("gw",)}
 
 
 # ---------------------------------------------------------------------------------------------- servers
@@ -2696,7 +2735,7 @@ def start(wanted):
     envs = {
         "gw": dict(base, **protect, UPSTREAM_URL=up_url, GATEWAY_SECRET=GW_SECRET, ADMIN_TOKEN=ADMIN_TOKEN,
                    ADMIN_NETWORKS="127.0.0.1/32", SIEM_SYSLOG="127.0.0.1:%d" % siem.getsockname()[1], SIEM_FORMAT="cef",
-                   GATEWAY_TIMEOUT="2", AI_SCRAPER_POLICY="block", LOGIN_PATHS="/signin",
+                   GATEWAY_TIMEOUT="2", AI_SCRAPER_POLICY="block", LOGIN_PATHS="/signin", HONEYPOTS="/trap-door",
                    LOGIN_VISITOR_MAX="8", LOGIN_ACCOUNT_MAX="4",
                    AUDIT_LOG=AUDIT["log"], AUDIT_ANCHOR_FILE=AUDIT["anchor"], AUDIT_ANCHOR_EVERY="5"),
         "fa-nginx": dict(base, **protect, FORWARD_AUTH="nginx"),
