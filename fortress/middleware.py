@@ -427,12 +427,20 @@ class Fortress:
             except _dpop.DpopError as e:
                 log.info("dpop refused %s %s: %s", method, path, e)
                 return 401, "DPoP proof of possession required."
-            _bound = _dpop.bound_jkt(cookie_value(h.get("cookie", ""), DPOP_COOKIE))
-            if _bound and _bound != _jkt:
-                log.info("dpop key mismatch on %s %s", method, path)
-                return 401, "DPoP key mismatch; sign in again."
-            if not _bound:
-                ctx["dpop_bind"] = _dpop.bind_cookie(_jkt)   # first protected request: bind on the response
+            if sid:
+                # One key per session, enforced server-side: a thief can't drop the binding cookie (or bring one
+                # minted for another session) to get the stolen session re-bound to their own key.
+                try:
+                    _ok, _new_bind = await _dpop.check_binding(
+                        sid, _jkt, cookie_value(h.get("cookie", ""), DPOP_COOKIE), store)
+                except StoreDown:
+                    log.error("dpop binding check unavailable: store down -- refusing")
+                    return 401, "DPoP proof of possession required."   # fail closed, like the jti replay guard
+                if not _ok:
+                    log.info("dpop key mismatch on %s %s", method, path)
+                    return 401, "DPoP key mismatch; sign in again."
+                if _new_bind:
+                    ctx["dpop_bind"] = _new_bind              # first protected request: bind on the response
         if upstream and _policy.enabled():
             identity = _identity
             allow, why = _policy.decide(path, method, identity)

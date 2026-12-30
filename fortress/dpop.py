@@ -21,7 +21,7 @@ import json
 import logging
 import time
 
-from .config import DPOP_PATHS, DPOP_LEEWAY, COOKIE_SECURE
+from .config import DPOP_PATHS, DPOP_LEEWAY, COOKIE_SECURE, SESSION_TTL
 from .helpers import _h, _h_valid, canon, path_under
 from .stores import StoreDown
 
@@ -141,14 +141,41 @@ async def verify(method, path, headers, store):
     return jkt_of(jwk)
 
 
-def bind_cookie(jkt):
-    """Value for the signed zt_dpop cookie that binds a session to this key's thumbprint."""
-    return "%s.%s" % (jkt, _h("dpop-bind", jkt))
+def bind_cookie(jkt, sid):
+    """Value for the signed zt_dpop cookie that records which key THIS session is bound to. The MAC covers the
+    session id, so the cookie is worthless with any other session."""
+    return "%s.%s" % (jkt, _h("dpop-bind", sid, jkt))
 
 
-def bound_jkt(cookie_value):
-    """The jkt a valid zt_dpop cookie binds to, or None if absent/forged."""
+def bound_jkt(cookie_value, sid):
+    """The jkt a valid zt_dpop cookie binds THIS session to, or None if absent, forged, or minted for another
+    session."""
     if not cookie_value or "." not in cookie_value:
         return None
     jkt, sig = cookie_value.rsplit(".", 1)
-    return jkt if _h_valid(sig, "dpop-bind", jkt) else None
+    return jkt if _h_valid(sig, "dpop-bind", sid, jkt) else None
+
+
+async def check_binding(sid, jkt, cookie_value, store):
+    """Enforce that a session is bound to exactly ONE DPoP key. Returns (ok, new_bind_cookie_or_None).
+
+    The binding lives server-side: `dpop:s:<sid>` records THAT the session is bound (claimed with an atomic
+    set-if-absent, so two racing first requests can't bind two keys) and `dpop:k:<sid>:<key>` records WHICH key.
+    v31 kept it only in the zt_dpop cookie and re-bound whenever that cookie was absent, so a stolen session cookie
+    plus the thief's own key passed. The cookie (MAC'd with the session id, so worthless with another session) is
+    still issued: it lets the owner's parallel first requests through before the server record is visible, and it
+    keeps the owner bound if the store loses the record. Trust on first use remains: a thief who uses a stolen
+    session BEFORE its owner does binds first, and the owner is then refused and must sign in again.
+    Raises StoreDown if the store can't be consulted -- the caller must then refuse."""
+    bound = bound_jkt(cookie_value, sid)
+    if bound is not None and bound != jkt:
+        return False, None                            # this session's own binding names another key
+    kmark = "dpop:k:%s:%s" % (sid, hashlib.sha256(jkt.encode()).hexdigest()[:32])
+    if await store.exists(kmark):
+        return True, None                             # the key this session is bound to
+    if await store.add("dpop:s:" + sid, SESSION_TTL + 60):
+        await store.set(kmark, SESSION_TTL + 60)      # first protected request for this session: this key wins
+        return True, bind_cookie(jkt, sid)
+    # Already bound: to another key (refuse), or to this one by a concurrent first request whose record isn't
+    # visible yet (its own binding cookie, or a second look, says so).
+    return bool(bound == jkt or await store.exists(kmark)), None

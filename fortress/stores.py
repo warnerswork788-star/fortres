@@ -29,7 +29,10 @@ class StoreBase:
         return out
 
 
-PROTECTED_PREFIXES = ("ban:", "used:", "st:", "rev:", "acl:")   # bans, replay marks, strikes, revocations kept longest
+PROTECTED_PREFIXES = ("ban:", "used:", "st:", "rev:", "acl:",       # bans, replay marks, strikes, revocations
+                      "totp:", "dpop:", "oidc:n:", "wa:sc:")       # MFA/DPoP/OIDC replay marks, key bindings,
+# WebAuthn sign counts: evicted last. (v31 left these out, and as the shortest-lived keys they went FIRST, so a
+# flood of fresh counters could reopen a TOTP/DPoP/OIDC replay window or reset a sign count.)
 
 
 class MemoryStore(StoreBase):
