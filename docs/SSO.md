@@ -50,7 +50,7 @@ session and bounces to `OIDC_POST_LOGOUT_URL` (or `/`).
 | `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | — | Confidential-client credentials (required). |
 | `OIDC_REDIRECT_URL` | — | Full https URL of the callback, registered at the IdP (required). |
 | `OIDC_SCOPES` | `openid email profile` | Requested scopes. |
-| `OIDC_PATHS` | `/` | Comma-separated path prefixes that require SSO. |
+| `OIDC_PATHS` | `/` | Comma-separated path prefixes that require SSO, compared in canonical form (so `//app` or `/APP` can't skip SSO). |
 | `OIDC_ALLOWED_EMAILS` / `_DOMAINS` / `_SUBS` | — | Optional authorization allowlist. None set ⇒ trust the IdP's user base. |
 | `OIDC_STATE_TTL` | `600` | Seconds a login round-trip may take. |
 | `OIDC_POST_LOGOUT_URL` | `/` | Where logout sends the browser. |

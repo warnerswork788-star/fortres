@@ -24,7 +24,11 @@ satisfy only rules that require nothing.
 ```
 
 - **Matching:** the **longest** matching path prefix whose `methods` cover the request wins (`"*"` = any method).
-  `"/admin"` matches `/admin` and `/admin/anything`.
+  `"/admin"` matches `/admin` and `/admin/anything`. Request and rule are both compared in **canonical form**
+  (`canon()`: percent-decoding to a fixed point, `//` and `.`/`..` collapsed, `;params` dropped, lower-cased), so
+  `//admin/x`, `/./admin/x`, `/ADMIN/X`, `/admin;x=1/y` and `/%61dmin/x` all fall under the `/admin` rule, as a
+  normalising proxy or app will route them. *(Security fix in v32: v31 matched the raw path, so those spellings
+  fell through to a broader rule.)*
 - **`require` semantics:** within a dimension the identity needs **any one** value (member of `admins` *or* …);
   across dimensions it needs **all** present dimensions (a group **and** a domain). Dimensions: `groups`,
   `roles`, `emails`, `domains`. `"authenticated": true` just requires a logged-in identity; `{}` allows anyone.

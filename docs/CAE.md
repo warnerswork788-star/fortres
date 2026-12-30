@@ -19,7 +19,7 @@ So the deterministic budget is: `revocation ≤ store-visibility + 1 request`; `
 on step-up routes, else `≤ ID_COOKIE_TTL` elsewhere.
 
 ## Step-up (fresh re-verification) on sensitive routes
-Set `CAE_STEPUP_PATHS` (comma list of path prefixes) and `CAE_FRESH_SECONDS` (default 300). The identity cookie
+Set `CAE_STEPUP_PATHS` (comma list of path prefixes, compared in canonical form so `//admin` or `/./admin` can't skip step-up) and `CAE_FRESH_SECONDS` (default 300). The identity cookie
 carries an issued-at (`iat`); on a step-up route, an identity older than the budget is refused: a navigation is
 **redirected to the IdP** (`authorize_url`) to re-verify (which re-reflects current claims and any revocation),
 and an API call gets `401 Re-verification required`. A missing/zero `iat` fails safe (forces re-auth).

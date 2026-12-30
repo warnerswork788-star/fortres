@@ -22,7 +22,7 @@ import logging
 import time
 
 from .config import DPOP_PATHS, DPOP_LEEWAY, COOKIE_SECURE
-from .helpers import _h, _h_valid
+from .helpers import _h, _h_valid, canon, path_under
 from .stores import StoreDown
 
 log = logging.getLogger("fortress.dpop")
@@ -55,7 +55,12 @@ def enabled():
 
 
 def required(path):
-    return enabled() and any(path == p or path.startswith(p.rstrip("*")) for p in DPOP_PATHS)
+    """True if this path demands a DPoP proof. String-prefix semantics as before (DPOP_PATHS entries are
+    prefixes), now compared in canonical form so //api or /API can't skip the proof (helpers.path_under)."""
+    if not enabled():
+        return False
+    c = canon(path)
+    return any(path_under(path, p if p.endswith("*") else p + "*", c) for p in DPOP_PATHS)
 
 
 def _b64url_decode(s):

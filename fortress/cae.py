@@ -13,7 +13,7 @@ import logging
 import time
 
 from .config import CAE_FRESH_SECONDS, CAE_STEPUP_PATHS, OIDC, SESSION_TTL
-from .helpers import _h
+from .helpers import _h, canon, path_under
 from . import stores
 
 log = logging.getLogger("fortress.cae")
@@ -32,8 +32,10 @@ def enabled():
 
 def needs_stepup(path):
     """True if `path` is a configured step-up (fresh-re-verification) route."""
-    p = (path or "").lower()
-    return bool(CAE_STEPUP_PATHS) and any(p == s or p.startswith(s) for s in CAE_STEPUP_PATHS if s)
+    if not CAE_STEPUP_PATHS:
+        return False
+    c = canon(path)                     # canonical, so //admin or /./admin can't skip step-up
+    return any(path_under(path, s if s.endswith("*") else s + "*", c) for s in CAE_STEPUP_PATHS if s)
 
 
 def fresh(identity, now=None):

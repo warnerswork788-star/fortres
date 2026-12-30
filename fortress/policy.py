@@ -20,7 +20,7 @@ import json
 import time
 
 from .config import (POLICY, POLICY_FILE, POLICY_DEFAULT, POLICY_GROUPS_CLAIM, POLICY_ROLES_CLAIM)
-from .helpers import _h, _h_valid
+from .helpers import _h, _h_valid, canon, canon_rule, path_under
 
 RULES = []
 if POLICY:
@@ -104,19 +104,21 @@ def _satisfies(identity, require):
     return True
 
 
-def _path_matches(rule_path, path):
-    return path == rule_path or rule_path == "/" or path.startswith(
-        rule_path if rule_path.endswith("/") else rule_path + "/")
+def _path_matches(rule_path, path, canonical=None):
+    """Segment-boundary prefix match in CANONICAL form (see helpers.path_under): //admin, /./admin, /ADMIN,
+    /admin;x=1 and percent-encoded spellings all fall under an /admin rule, as the upstream will route them."""
+    return path_under(path, rule_path, canonical)
 
 
 def decide_with(rules, default, path, method, identity):
     """Pure policy evaluation against an ARBITRARY ruleset -- the engine `decide()` uses, exposed so an offline
     tool (tools/policy_check.py) can test/diff a candidate bundle without loading it as the live policy."""
-    best = None
+    best, best_len, c = None, -1, canon(path)
     for r in rules:
-        if _path_matches(r["path"], path) and ("*" in r.get("methods", ["*"]) or method in r.get("methods", ["*"])):
-            if best is None or len(r["path"]) > len(best["path"]):
-                best = r
+        if _path_matches(r["path"], path, c) and ("*" in r.get("methods", ["*"]) or method in r.get("methods", ["*"])):
+            rl = len(canon_rule(r["path"]))           # precedence by the canonical rule, not its spelling
+            if best is None or rl > best_len:
+                best, best_len = r, rl
     if best is None:
         return (default != "deny", "default")
     if _satisfies(identity, best.get("require", {})):
