@@ -133,11 +133,8 @@ def test_binding_survives_loss_of_the_server_record_via_its_own_cookie():
     key = _key()
     _v, bind = _gate(ip, token, key)
 
-    jkt = D.jkt_of(json.loads(key.as_json(is_private=False)))
-
     async def wipe():                                   # drop the server-side record (every backend)
         await store.delete("dpop:s:" + sid)
-        await store.delete("dpop:k:%s:%s" % (sid, hashlib.sha256(jkt.encode()).hexdigest()[:32]))
         assert not await store.exists("dpop:s:" + sid)
     asyncio.run(wipe())
     assert _gate(ip, token, _key(), bind)[0] == (401, "DPoP key mismatch; sign in again.")   # cookie names the key
@@ -146,7 +143,7 @@ def test_binding_survives_loss_of_the_server_record_via_its_own_cookie():
 
 def test_replay_marks_are_evicted_last_in_the_memory_store():
     from fortress import stores
-    for k in ("totp:0:123", "dpop:abc", "dpop:s:sid", "dpop:k:sid:x", "oidc:n:n", "wa:sc:cred", "used:ch"):
+    for k in ("totp:0:123", "dpop:abc", "dpop:s:sid", "oidc:n:n", "wa:sc:cred", "used:ch"):
         assert k.startswith(stores.PROTECTED_PREFIXES), k
 
     async def go():
@@ -156,4 +153,18 @@ def test_replay_marks_are_evicted_last_in_the_memory_store():
         for i in range(80):                                   # flood of fresh, longer-lived counters
             await m.incr("flood:%d" % i, 3600)
         assert await m.add("totp:0:1", 61) is False           # still there: the code can't be replayed
+    asyncio.run(go())
+
+
+def test_claim_is_atomic_under_concurrency():
+    # The binding's store primitive: of 50 concurrent first claims with different values, exactly one wins and
+    # every caller sees that same value (the first v32 fix wrote the claim and the key in two steps: on Redis an
+    # owner's parallel first request could land in between and be refused).
+    from fortress.stores import store
+
+    async def go():
+        key = "dpop:s:claim-%s" % uuid.uuid4().hex
+        got = await asyncio.gather(*[store.claim(key, v, 60) for v in range(1, 51)])
+        assert len(set(got)) == 1 and got[0] in range(1, 51), got
+        assert await store.claim(key, 999, 60) == got[0]          # later claims see the winner, never replace it
     asyncio.run(go())

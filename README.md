@@ -57,7 +57,8 @@ What happens:
 - A visitor without a session sees "Checking your browser" for about a second, then your page. Returning
   visitors go straight through. Scanners, scripts and bots that can't run the check never reach your app.
 - Every request is checked first: bans, rate limits, honeypots, request smuggling, oversized or slow
-  requests, attack patterns, Host spoofing, cross-site form posts (CSRF).
+  requests, attack patterns, Host spoofing (a malformed `Host` is refused, never forwarded), request targets
+  that backends would route differently (a raw `#`, overlong UTF-8), cross-site form posts (CSRF).
 - Your app receives the real visitor address in `X-Forwarded-For`/`X-Real-IP` (fakes are removed),
   `X-Fortress-Verified` (`1` for a visitor who passed the check, `key:NAME` for an app or script with an API key,
   `allowlist`, or `0` on open paths), and, if you set `GATEWAY_SECRET`, `X-Fortress-Auth: <secret>`.
@@ -538,6 +539,21 @@ port reachable only from the machine it runs on (for an HTTPS proxy there) and `
 (QUICKSTART.md, option A). Release images run on x86-64 and ARM (arm64) servers from v19 on; v18 is x86-64 only.
 Without `UPSTREAM_URL` the container runs the built-in example app.
 
+## Standalone binary (no runtime)
+
+Fortress also ships as a single self-contained executable — no Python, virtualenv or container. Drop it on any
+Linux/macOS/Windows host (amd64 or arm64) and run it; configuration is the same environment variables as the
+container. The app you protect can be any language, OS or hardware.
+
+```bash
+export SERVER_SECRET=<32+ random chars> ALLOWED_HOSTS=example.com UPSTREAM_URL=http://127.0.0.1:3000
+./fortress                      # a bare run starts the gateway
+./fortress verify-audit audit.jsonl   # the offline operator verifiers are built in too
+```
+
+Download per-platform binaries from the `release-binaries` workflow, or build with
+`pyinstaller --clean -y fortress.spec`. See `docs/BINARY.md`.
+
 ## Deploy on Render
 
 This repository includes a `render.yaml` Blueprint. As shipped it runs the built-in example app; set
@@ -685,7 +701,16 @@ and raw sockets. They cover:
 
 Each attack passes when the app defends correctly.
 
+`attacks/pathway_campaign.py` is the breadth test: about 5,150 *distinct* attack pathways (policy, anonymous and
+open-path escapes, DPoP, second factor, sessions and identities, header spoofing, smuggling, proof of work, admin,
+reflection, CRLF, Host, methods, CSRF, API keys, bans, WebSockets, tenants, OIDC/CAE/SCIM, resource exhaustion, SIEM
+output) against live gateway, forward-auth (nginx, Traefik, Envoy), multi-tenant and OIDC servers. No pathway runs
+more than 3 times, so the volume comes from variety; 32 positive controls must pass first, or it refuses to judge.
+It runs in CI on every pull request.
+
 ```bash
+python attacks/pathway_campaign.py                     # everything (about 25 seconds)
+python attacks/pathway_campaign.py --families policy,host --json report.json
 python attacks/run_attacks.py            # memory + sqlite stores
 REDIS_URL=redis://127.0.0.1:6379/15 python attacks/run_attacks.py redis   # also: several copies sharing Redis
 PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # only some phases

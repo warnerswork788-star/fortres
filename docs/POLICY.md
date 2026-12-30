@@ -76,6 +76,14 @@ is in `examples/policy.example.json`.
   anonymous to the policy engine. Use `{}` (allow) rules, or enable OIDC, accordingly.
 - **Policy is enforced on WebSocket upgrades too**, not only HTTP — the WS handler runs the same gate decision
   (regression-tested in `tests/test_policy_ws.py`).
+- **Groups and roles match exactly** (case-sensitive): they are opaque IdP identifiers, so `Admins` does not
+  satisfy a rule that requires `admins`. Emails and domains stay case-insensitive. (Until v32 groups and roles were
+  lower-cased on both sides, which let a user who could create or join a group differing only by case satisfy the
+  rule.) If your policy spells a group differently from your IdP, requests now fail closed: fix the spelling.
+- **Open paths (`GATEWAY_OPEN_PATHS`) still pass through the policy.** They skip the session check, not
+  authorization, so a catch-all rule like `{"path": "/", "require": {"authenticated": true}}` refuses anonymous
+  webhooks. Allow each one explicitly, e.g. `{"path": "/webhooks/stripe", "require": {}}`. `selfcheck` and the
+  startup log name any open path the policy refuses (`config_warnings`).
 - **API-key clients are governed by `API_KEY_PATHS`, not the policy engine.** A valid API key authenticates a
   machine client by its own path allowlist and bypasses the identity-based policy check. Scope keys with
   `API_KEY_PATHS` so a key can only reach the paths it should; do **not** rely on a policy rule to constrain an

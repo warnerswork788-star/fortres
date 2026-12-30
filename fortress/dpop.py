@@ -120,7 +120,7 @@ async def verify(method, path, headers, store):
         claims = _jwt.decode(proof, key)               # verifies the signature with the embedded public key
     except Exception as e:   # noqa: BLE001
         raise DpopError("bad signature") from e
-    if str(claims.get("htm", "")).upper() != str(method).upper():
+    if claims.get("htm") != method:                    # exact: HTTP methods are case-sensitive (RFC 9110 9.1)
         raise DpopError("htm mismatch")
     if not _htu_matches(str(claims.get("htu", "")), request_url(path, headers.get("host", ""))):
         raise DpopError("htu mismatch")
@@ -156,26 +156,25 @@ def bound_jkt(cookie_value, sid):
     return jkt if _h_valid(sig, "dpop-bind", sid, jkt) else None
 
 
+def _fp(jkt):
+    """The key thumbprint as a 60-bit integer: what the store records as the session's bound key."""
+    return int(hashlib.sha256(jkt.encode()).hexdigest()[:15], 16)
+
+
 async def check_binding(sid, jkt, cookie_value, store):
     """Enforce that a session is bound to exactly ONE DPoP key. Returns (ok, new_bind_cookie_or_None).
 
-    The binding lives server-side: `dpop:s:<sid>` records THAT the session is bound (claimed with an atomic
-    set-if-absent, so two racing first requests can't bind two keys) and `dpop:k:<sid>:<key>` records WHICH key.
-    v31 kept it only in the zt_dpop cookie and re-bound whenever that cookie was absent, so a stolen session cookie
-    plus the thief's own key passed. The cookie (MAC'd with the session id, so worthless with another session) is
-    still issued: it lets the owner's parallel first requests through before the server record is visible, and it
-    keeps the owner bound if the store loses the record. Trust on first use remains: a thief who uses a stolen
-    session BEFORE its owner does binds first, and the owner is then refused and must sign in again.
+    The binding lives server-side as ONE atomic claim: `dpop:s:<sid>` is set-if-absent WITH the key's fingerprint,
+    and every request compares against the fingerprint it holds. v31 kept the binding only in the zt_dpop cookie
+    and re-bound whenever that cookie was absent, so a stolen session cookie plus the thief's own key passed.
+    (The first v32 fix claimed the session and wrote which key in two steps, so an owner's parallel first request
+    landing between them was refused; seen on Redis.) The cookie -- MAC'd with the session id, so worthless with
+    another session -- still pins the key if the store loses the record. Trust on first use remains: a thief who
+    uses a stolen session BEFORE its owner does binds first, and the owner is then refused and must sign in again.
     Raises StoreDown if the store can't be consulted -- the caller must then refuse."""
     bound = bound_jkt(cookie_value, sid)
     if bound is not None and bound != jkt:
         return False, None                            # this session's own binding names another key
-    kmark = "dpop:k:%s:%s" % (sid, hashlib.sha256(jkt.encode()).hexdigest()[:32])
-    if await store.exists(kmark):
-        return True, None                             # the key this session is bound to
-    if await store.add("dpop:s:" + sid, SESSION_TTL + 60):
-        await store.set(kmark, SESSION_TTL + 60)      # first protected request for this session: this key wins
-        return True, bind_cookie(jkt, sid)
-    # Already bound: to another key (refuse), or to this one by a concurrent first request whose record isn't
-    # visible yet (its own binding cookie, or a second look, says so).
-    return bool(bound == jkt or await store.exists(kmark)), None
+    if await store.claim("dpop:s:" + sid, _fp(jkt), SESSION_TTL + 60) != _fp(jkt):
+        return False, None                            # bound to another key
+    return True, (None if bound == jkt else bind_cookie(jkt, sid))

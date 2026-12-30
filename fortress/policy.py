@@ -99,7 +99,13 @@ def _satisfies(identity, require):
         "domains": {domain} if domain else set(),
     }
     for dim, wanted in dims.items():
-        if not ({str(x).lower() for x in wanted} & {x.lower() for x in have[dim]}):
+        if dim in ("emails", "domains"):
+            ok = {str(x).lower() for x in wanted} & have[dim]          # case-insensitive by standard
+        else:
+            # Groups and roles are opaque IdP identifiers: exact match. v31 lower-cased both sides, so a user who
+            # could create or join "Admins" (an IdP that treats it as distinct from "admins") satisfied "admins".
+            ok = {str(x) for x in wanted} & have[dim]
+        if not ok:
             return False
     return True
 

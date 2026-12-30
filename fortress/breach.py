@@ -21,7 +21,7 @@ import logging
 
 from .config import (BREACH_API, BREACH_FAIL_OPEN, BREACH_MIN_COUNT, BREACH_MIN_LENGTH, BREACH_TIMEOUT, FIPS_MODE,
                      PASSWORD_FIELDS, REGISTER_PATHS, log)
-from .helpers import canon
+from .helpers import canon, canon_views
 from .login import MalformedLogin, _parse_pairs
 from .observability import METRICS, security_event
 
@@ -47,7 +47,7 @@ a1b2c3 123qwe qweqwe q1w2e3r4 1234qwer passpass loveme freedom ninja mustang 777
 
 def is_register(path, method):
     """A password-setting request: a state-changing request to a REGISTER_PATHS path, however the path is spelled."""
-    return bool(_PATHS) and method not in ("GET", "HEAD", "OPTIONS") and canon(path) in _PATHS
+    return bool(_PATHS) and method not in ("GET", "HEAD", "OPTIONS") and any(c in _PATHS for c in canon_views(path))
 
 
 def passwords_in(body, content_type, query=b""):

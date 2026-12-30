@@ -61,7 +61,7 @@ jobs:
         with: {python-version: "3.13"}
       - run: pip install bandit==1.9.4 pip-audit==2.10.1 ruff==0.17.6
       - run: ruff check --select E9,F,B --output-format concise .
-      - run: bandit -q -r fortress_app.py fortress/ tools/ integrations/
+      - run: bandit -q -r fortress_app.py fortress_main.py fortress/ tools/ integrations/
       # Front-door H2/H3 hardening lint: the shipped terminator examples must keep the required settings.
       - run: python -m tools.h2_conformance examples/nginx.conf examples/envoy.yaml
       # Differential/parser-divergence fuzz: canon() must stay structurally sound over a large corpus.
@@ -176,6 +176,11 @@ jobs:
           key: maven-${{ hashFiles('attacks/mw_java/pom.xml') }}
       - run: pip install -r requirements-dev.txt redis==8.2.0
       - run: python attacks/run_attacks.py ${{ matrix.store }}
+      # The pathway-capped campaign: ~5,150 distinct attacks (none run more than 3 times) against live gateway,
+      # forward-auth (nginx/traefik/envoy), multi-tenant and OIDC servers. Its servers use their own memory stores,
+      # so it runs once, on the memory leg. authlib drives the DPoP proofs and the mock IdP.
+      - if: matrix.store == 'memory'
+        run: pip install -r requirements-oidc.txt && python attacks/pathway_campaign.py
 
   kind:
     # The Helm chart on a real Kubernetes cluster: kind, each supported ingress controller, Fortress's own image.

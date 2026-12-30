@@ -3,6 +3,20 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased — standalone binary (drop-in, no runtime)
+
+- **Fortress now ships as a single self-contained executable** (`fortress_main.py` + `fortress.spec`, frozen with
+  PyInstaller). No Python, virtualenv or container needed on the host: drop the binary on any supported platform
+  and run it. The app you protect stays any-language/any-OS/any-hardware (Fortress is in front over HTTP or beside
+  it as forward-auth). The `release-binaries` workflow builds **linux-amd64, linux-arm64, windows-amd64,
+  macos-arm64 and macos-amd64**, smoke-tests each (boot + `/.fortress/healthz`), and uploads artifacts. The binary
+  also runs the offline operator verifiers as subcommands (`version`, `verify-audit`, `verify-anchor`, `evidence`,
+  `policy-check`, `firewall`, `admin`), so audit/evidence checks need nothing installed either. OIDC (Authlib),
+  Redis and WebAuthn are bundled; configuration is unchanged (environment variables; see `docs/BINARY.md`).
+- **`LOG_LEVEL` is now case-insensitive and crash-proof.** `logging.basicConfig` previously received `LOG_LEVEL`
+  verbatim, so a casual `LOG_LEVEL=warning` (lowercase) or an unknown value raised `ValueError` at startup and the
+  process never came up. It now accepts any case, a numeric level, or an unknown value (falling back to `INFO`).
+
 ## v32 — security fixes, v31 corrections, and auto-repair for the v31 additions
 
 **Security — upgrade from v31.** Every protection that applies by path matched the **raw** request path: policy
@@ -55,6 +69,61 @@ keys, admin and SCIM authentication, tenant hostname ownership, body and JSON li
 (no untrusted input in `run:` steps, every action pinned by SHA, least-privilege permissions), the container and
 Helm security context, and fail-closed behaviour in all six language integrations.
 
+**Security — found by a pathway-capped pen-test campaign.** `attacks/pathway_campaign.py` ran 5,162 attacks over
+5,154 distinct pathways (no pathway more than 3 times) against live gateway, forward-auth, multi-tenant and OIDC
+servers. Each fix below has a regression test that fails on the code before it.
+- **Policy and second-factor bypass with a raw `#` (High).** gunicorn (Flask/Django) and Node's URL parser
+  (Express) cut the path at a raw `#`, so `/admin#panel` is routed as `/admin`, while every path rule here saw
+  `/admin#panel`. Reproduced against a real gunicorn backend: a staff member reached `/admin`, and `/mfa#settings`
+  reached `/mfa` without the second factor. RFC 9112 doesn't allow a raw `#` in a request target, so it is now
+  refused (400) at every entry point. **Policy part: v31. Second-factor part: v30 and v31.**
+- **Host header injection (Medium-High).** Only the text before the first `:` of `Host` was checked, so
+  `Host: app.example:@evil.example` passed `ALLOWED_HOSTS` and reached the app verbatim as `X-Forwarded-Host`. A
+  password-reset link built from it points at `evil.example`. A `Host` that isn't a valid `host[:port]` is now
+  refused (400), as RFC 9112 requires. **Affects v20 (the oldest release checked) through v31.**
+- **Groups and roles matched case-insensitively (Low-Medium, IdP-dependent).** `Admins` satisfied a rule requiring
+  `admins`. They now match exactly; emails and domains stay case-insensitive. **Affects v31.**
+- **Spoofable headers reached the app (Low-Medium).** Client copies of `X-Envoy-*` (an Envoy/Istio sidecar behind
+  the gate would honour them), `X-Original-Host`, `X-Host`, `X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`,
+  `X-ProxyUser-Ip`, `X-Forwarded-By`, `X-Forwarded-Uri` and `X-Forwarded-Method` are now stripped.
+- **Windows/IIS and Unicode path aliases (Low).** `/admin.`, `/admin%20`, `/admin::$DATA` and full-width
+  `/ａｄｍｉｎ` escaped every path rule; `canon()` now folds them, which can only widen what a rule covers. Overlong
+  UTF-8 escapes (`%c0%ae`), which no valid encoder produces, are refused.
+- **DPoP `htm` compared case-insensitively (Info).** It now must equal the request method exactly (RFC 9449).
+- **Open paths refused by a catch-all policy rule, silently (usability).** `selfcheck` `config_warnings` and the
+  startup log now name any `GATEWAY_OPEN_PATHS` entry the policy refuses to anonymous visitors.
+
+- **AI-scraper policy crashed the gate (correctness, fail-closed).** With `AI_SCRAPER_POLICY` set to
+  block/limit/tarpit/allow, every request from a recognised AI-scraper User-Agent raised `TypeError` in the metrics
+  counter (`Metrics.inc` took the metric as `name`, and the counter also labels by `name=<scraper>`). The gate
+  caught it and answered 400, so the scraper was still refused, but the policy never actually blocked, rate-limited,
+  tarpitted or counted, and each request logged a traceback. `Metrics.inc` now takes the metric as `metric`, freeing
+  `name` as a label. Found by the pen-test campaign's new scraper family. **Affects v31 (AI-scraper policy) and v32.**
+
+- **"Classify what you forward" made universal.** The servlet matrix+%2f fix now covers EVERY path-based
+  security decision, not just the policy/SSO/DPoP/step-up/risk matchers: honeypot matching and MFA-required
+  (TOTP/WebAuthn) in the gate, and login- and register-path protection in the proxy, all classify the RAW
+  forwarded target too. Forward-auth modes (nginx `$request_uri`, Envoy `raw_path`, Traefik) already carry
+  the raw original URI, so they are covered by the same change. The campaign's new `universal` family drives
+  the obfuscation against policy, DPoP, MFA, honeypot and SSO and asserts each enforces.
+
+- **Servlet matrix-param + encoded-slash path bypass (found pen-testing v32-rc).** A servlet container (Tomcat/
+  Jetty) strips a `;`-matrix segment from the RAW request target BEFORE decoding, so `/;x=1%2f%u002e;/admin/.`
+  (the whole first segment is one matrix param) collapses to `/admin`. Two problems combined: the ASGI server
+  decodes `%2f` to `/` before the gate, splitting that segment; and `canon()` then stripped matrix params only
+  after decoding, leaving `/%2e/admin`, so a path rule for `/admin` did not fire and a non-admin was forwarded
+  (a servlet backend then serves `/admin`). Fixed without weakening protection for other servers: `canon()` stays
+  faithful to proxies that keep `;` literal and decode `%2f` into real segments (nginx, Go `net/http`), so it
+  still matches what they route; a new `canon_servlet()` captures the strip-first servlet reading; and protection
+  matching tests BOTH readings via `canon_views`/`path_under`, enforcing if either reaches a rule (over-match,
+  never under-match). The gate also classifies the RAW forwarded target (not the ASGI-decoded path) everywhere.
+  Normal paths (no literal `;`) are unchanged. Verified against **live nginx and Go** (`diff_fuzz --live`,
+  0 gating divergences), Node and Werkzeug (do not route it to `/admin`), and a servlet (does) -- the gate now
+  denies it. **Affects v31-v32** (the policy/DPoP/step-up matchers).
+
+Still informational: a leading `//host/...` is routed as an authority only by backends that misparse it
+(Werkzeug, gunicorn, Go and Node treat it as a path).
+
 **Corrections to v31**
 - **Store breaker:** half-open is now single-flight. In v31 every concurrent request probed the dead store (200 of
   200 waited the full timeout); now exactly one does and the rest short-circuit.
@@ -83,9 +152,9 @@ Helm security context, and fail-closed behaviour in all six language integration
   Its "anything to review?" check no longer matches its own section heading (it used to file an issue every
   week).
 
-Verified before merge: full test suite **1131 passed**, attack suite **570 / 0**, differential fuzz 8,070 targets
+Verified before merge: full test suite **1206 passed**, attack suite **570 / 0**, differential fuzz 8,070 targets
 with 0 gating bugs, policy fixtures 8/8, replay demo all defended, assumptions ledger and evidence baseline OK,
-ruff + bandit clean.
+ruff + bandit clean, and the pen-test campaign at 0 findings over 5,154 pathways.
 
 ## v31 — hardening release
 

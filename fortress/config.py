@@ -32,7 +32,11 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(out, default=str)
 
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+_ll = os.getenv("LOG_LEVEL", "INFO").strip()
+# Accept any case ("warning"), a number ("20") or a name; fall back to INFO on anything unknown, so a casual
+# LOG_LEVEL never crashes the process at startup (logging._checkLevel is case-sensitive and raises).
+_lvl = int(_ll) if _ll.isdigit() else logging.getLevelName(_ll.upper())
+logging.basicConfig(level=_lvl if isinstance(_lvl, int) else logging.INFO)
 # httpx logs every request URL at INFO: alert webhook URLs are secrets (Slack, Teams) and upstream URLs can carry
 # credentials, so keep it to warnings, before any client exists
 logging.getLogger("httpx").setLevel(logging.WARNING)
