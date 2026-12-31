@@ -69,6 +69,10 @@ def fields(mapping):
             out[k] = text(v)
         elif isinstance(v, dict):
             out[k] = fields(v)
+        elif isinstance(v, (list, tuple)):
+            # A sink that logs list/tuple-valued fields (e.g. a list of header lines) must not smuggle a secret
+            # past redaction just because it is inside a sequence: scrub string items, recurse into dict items.
+            out[k] = type(v)(text(x) if isinstance(x, str) else fields(x) if isinstance(x, dict) else x for x in v)
         else:
             out[k] = v
     return out
