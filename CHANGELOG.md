@@ -3,6 +3,21 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased — threat edges + redaction (roadmap Track 5)
+
+- **Redaction at every sink, not just the structured ones.** The three direct `log.info` lines on DPoP/policy
+  denials now run the request path through `redact.text()` like the structured sinks (SIEM, OpenTelemetry,
+  `security_event`/audit) already do, so a `;jsessionid=`/`token=` in a path can't land un-masked in an operator
+  log. `redact.fields()` now also scrubs **list/tuple-valued** fields (a secret inside a sequence — e.g. a list of
+  header lines — was previously passed through), closing the last gap in the "a log pipeline is a copy of your
+  traffic" guarantee. New tests lock both.
+- **Threat-edge audit (egress / fastpath / ACL): no new gaps found; invariants confirmed locked.** Re-verified
+  that the egress guard refuses cloud-metadata/link-local at both config and connect time, un-embeds IPv4-mapped /
+  6to4 / NAT64 so a v6 wrapper can't smuggle a blocked v4 destination, and refuses a mixed DNS answer (rebinding);
+  that the ACL folds IPv4-mapped IPv6 into v4 space so a `::ffff:` form can't dodge a v4 rule; and that the Rust
+  fast-path and the pure-Python fallback agree byte-for-byte (3,000-case randomized parity, version isolation).
+  These are exercised by the existing egress/rebind/fastpath suites — documented here as the audit's outcome.
+
 ## Unreleased — continuous assurance (roadmap Track 1)
 
 - **Cross-backend store parity test.** One spec runs against Memory, SQLite and Redis (and through the
