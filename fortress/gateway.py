@@ -436,9 +436,12 @@ async def proxy(scope, receive, send, reject, ctx):
         # concurrency cap). A client over the concurrency cap is refused BEFORE the body starts.
         skind = _stream.classify(resp.headers)
         stream_ident = None
+        stream_tenant = None
         if skind and _stream.concurrency_enabled():
             stream_ident = ctx.get("sid") or client_ip(scope)
-            if not _stream.acquire(stream_ident):
+            _t = tenancy.current()
+            stream_tenant = _t.id if _t is not None else None
+            if not _stream.acquire(stream_ident, stream_tenant):
                 log.info("stream refused: concurrency cap for %s (kind=%s)", stream_ident, skind)
                 return await reject(429, "Too many concurrent streams. Close some and retry.")
         try:
@@ -453,7 +456,7 @@ async def proxy(scope, receive, send, reject, ctx):
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
             if stream_ident is not None:
-                _stream.release(stream_ident)
+                _stream.release(stream_ident, stream_tenant)
     finally:
         await resp.aclose()
 

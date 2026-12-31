@@ -97,3 +97,34 @@ def test_guard_duration_cap_stops(monkeypatch):
             clock[0] += 5          # after the first chunk, the clock is 5s > the 1s ceiling
     out = _run(_collect(S.guard(_ticking(), "sse")))
     assert out == [b"1"]           # first relayed at elapsed 0; next sees 5s > 1s -> close
+
+
+def test_tenant_cap_bounds_fanout_across_identities(monkeypatch):
+    """A per-TENANT cap stops one tenant's many identities from monopolising the worker's stream slots, even when
+    the per-identity cap is off."""
+    monkeypatch.setattr(S, "STREAM_CONCURRENCY_MAX", 0)       # per-identity off
+    monkeypatch.setattr(S, "STREAM_TENANT_MAX", 2)
+    S._active.clear(); S._by_tenant.clear()
+    assert S.acquire("sidA1", "tenant-A") is True            # tenant-A, identity 1
+    assert S.acquire("sidA2", "tenant-A") is True            # tenant-A, identity 2 (different identity)
+    assert S.acquire("sidA3", "tenant-A") is False           # tenant-A at its aggregate cap -> refused
+    assert S.acquire("sidB1", "tenant-B") is True            # a different tenant is independent
+    S.release("sidA1", "tenant-A")
+    assert S.acquire("sidA3", "tenant-A") is True            # a freed tenant slot is reusable
+
+
+def test_tenant_and_identity_caps_both_apply(monkeypatch):
+    """With both caps on, the tighter one wins."""
+    monkeypatch.setattr(S, "STREAM_CONCURRENCY_MAX", 1)
+    monkeypatch.setattr(S, "STREAM_TENANT_MAX", 5)
+    S._active.clear(); S._by_tenant.clear()
+    assert S.acquire("sid1", "tenant-A") is True
+    assert S.acquire("sid1", "tenant-A") is False            # per-identity cap (1) bites first
+    assert S.acquire("sid2", "tenant-A") is True             # a second identity under the tenant cap is fine
+
+
+def test_tenant_cap_off_is_ignored(monkeypatch):
+    monkeypatch.setattr(S, "STREAM_CONCURRENCY_MAX", 0)
+    monkeypatch.setattr(S, "STREAM_TENANT_MAX", 0)
+    S._active.clear(); S._by_tenant.clear()
+    assert all(S.acquire("x", "tenant-A") for _ in range(1000))
