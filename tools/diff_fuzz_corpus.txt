@@ -1,0 +1,95 @@
+# diff_fuzz LOCKED regression corpus. One request-target per line; '#' starts a comment; blank lines ignored.
+# Every line is replayed on EVERY diff_fuzz run (plain and --live-nginx/--live-go). A gating failure on any of
+# these is a real canon() bug and fails the run. APPEND new shapes here when a finding is triaged, so it can
+# never silently regress. Read literally: backslashes and percent-escapes are NOT unescaped by the loader.
+#
+# -- historical parser-splitting corpus --
+/login
+/login/
+/LOGIN
+/login;jsessionid=abc
+/login;a=b/c
+/a/./b
+/a/../b
+/a/%2e%2e/b
+/a/%252e%252e/b
+/%2e%2e/admin
+/%252e%252e/admin
+/foo//bar
+/foo/%2fbar
+/foo%2Fbar
+/foo%255cbar
+/foo\bar
+/./%2e/./
+/..%2f..%2fetc/passwd
+/admin%00.php
+/admin%09
+/admin%20
+/trap/%2e
+/%41dmin
+/a/b/c/../../../../etc
+/LOGIN;X=Y/../admin
+/app/..;/admin
+/%u002e%u002e/admin
+/.%2e/.%2e/admin
+/foo?a=../b
+/foo#/../bar
+# -- smuggling / desync / ambiguous-separator --
+/admin/./
+/admin/.
+//admin
+/%2e/admin
+/a/%2e%2e/%2e%2e/admin
+/a/..%2F..%2Fadmin
+/a%2f%2e%2e%2fadmin
+/%2e%2e%2f%2e%2e%2fadmin
+/login%2f..%2fadmin
+/login/..%5cadmin
+/login/..%255cadmin
+/.%2F.%2Fadmin
+/admin%2e
+/admin.
+/admin%20/
+/admin/%2e%2e/login
+/ADMIN/../Login
+/a/b/%2e%2e/%2e%2e/%2e%2e/admin
+/%2f%2fadmin
+/login;a=1;b=2/../admin
+# -- multi-pass percent-decoding + overlong --
+/%25252e%25252e/admin
+/%2525252e/admin
+/%252e%2e/admin
+/%c0%ae%c0%ae/admin
+/%e0%80%ae/admin
+# -- absolute-URI / authority-form targets --
+http://evil.example/admin
+//evil.example/admin
+/\evil.example/admin
+/%5c%5cevil/admin
+https://u:p@evil.example/..%2fadmin
+/@evil.example/../admin
+# -- control-char / separator smuggling --
+/admin%0d%0ax
+/admin%0a/login
+/admin%09/..%2flogin
+/admin%0b
+/admin%0c
+/login%00/../admin
+# -- obs-fold / chunked-trailer shaped --
+/admin%20HTTP/1.1
+/a/..%2f..%2f..%2f..%2f..%2fetc%2fpasswd
+/login/%2e%2e;/%2e%2e;/admin
+# -- v33 regressions: servlet matrix-param + encoded slash (a servlet strips ';seg' before decoding) --
+/;x=1%2f%u002e;/admin/.
+/;a%2fb;/admin
+/x;p=%2fy;/admin/panel
+/;%2f%2e%2e;/finance/q1
+# -- v33 regressions: proxy-diff under-protection shapes (canon must match nginx/Go, not over-collapse) --
+/A;%2fb\
+/admin//;\a%2fb;;
+/b%2f/;login\adminlogin;
+/;%2f%2fb\%2e//%2e
+/admin%2f//a;;%2f\%25
+# -- v33 regressions: combinatorial exotics (legacy-IIS %u / fullwidth) --
+/%ef%bc%8f//%u002e./finance/%2e
+/%ef%bc%8f%2e%u002e/admin%23x

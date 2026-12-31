@@ -45,6 +45,26 @@ def test_fields_is_recursive_and_safe_on_nondict():
     assert R.text(12345) == 12345              # non-string passthrough
 
 
+def test_fields_scrubs_list_and_tuple_items():
+    # A secret must not slip past redaction just because a sink logs it inside a sequence (e.g. a list of header
+    # lines, or a tuple of positional args captured as a field): string items are pattern-scrubbed, dict items
+    # recursed, scalars kept, and the sequence type is preserved.
+    out = R.fields({"headers": ["Authorization: Bearer eyJ.sekret.sig", "Accept: */*"],
+                    "qs": ("token=leak1", "uid=7"),
+                    "events": [{"cookie": "zt=abc"}, {"ok": 1}]})
+    assert out["headers"] == ["Authorization: Bearer ***", "Accept: */*"]
+    assert out["qs"] == ("token=***", "uid=7") and isinstance(out["qs"], tuple)
+    assert out["events"][0]["cookie"] == R.MASK and out["events"][1]["ok"] == 1
+
+
+def test_path_secret_contract_for_direct_logs():
+    # The contract middleware.gate relies on when it logs _redact.text(path) on dpop/policy denials: a matrix
+    # session id or a path/query secret in the request target is masked, an ordinary path is left intact.
+    assert R.text("/account;jsessionid=9F8E7D6C5B4A") == "/account;jsessionid=***"
+    assert R.text("/reset/confirm?token=abc123DEF&uid=7") == "/reset/confirm?token=***&uid=7"
+    assert R.text("/admin/users/42") == "/admin/users/42"
+
+
 # ---- wired into the emit paths ------------------------------------------------------------------------
 def test_siem_formatter_redacts(monkeypatch):
     from fortress import siem
