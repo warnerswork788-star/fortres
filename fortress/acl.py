@@ -72,8 +72,27 @@ class ACL:
     """Allow/block lists: static ones from the environment plus the admin API's (kept in the shared store and
     re-read every ACL_REFRESH seconds, so all instances agree). A store outage keeps the last good lists."""
     nets = {"block": [], "allow": []}
+    # O(log n) query structures, lazily (re)built from `nets` whenever the lists change -- see _ensure_prepared.
+    block_prepared = None
+    allow_prepared = None
+    _prep_src = (None, None)
     loaded = 0.0
     loading = None
+
+    @classmethod
+    def _ensure_prepared(cls):
+        """Rebuild the prepared block/allow structures iff any input list changed (identity compare, O(1)).
+        Tracks ALL four inputs -- the static BLOCK_IPS/ALLOW_IPS and the dynamic cls.nets lists -- so a refresh,
+        an admin change, or a test that swaps a module global is always reflected and the fast-path structure can
+        never go stale relative to the lists it answers for. In production only cls.nets changes (every refresh
+        builds new list objects); the build is therefore amortised to once per list change, not per request."""
+        bl, al = cls.nets["block"], cls.nets["allow"]
+        src = (bl, al, BLOCK_IPS, ALLOW_IPS)
+        if cls.block_prepared is None or len(cls._prep_src) != len(src) \
+                or any(a is not b for a, b in zip(cls._prep_src, src, strict=False)):
+            cls.block_prepared = fastpath.Prepared(BLOCK_IPS + bl)
+            cls.allow_prepared = fastpath.Prepared(ALLOW_IPS + al)
+            cls._prep_src = src
 
     @classmethod
     async def refresh(cls):
@@ -89,7 +108,7 @@ class ACL:
                 out[kind].append(_normalize(ipaddress.ip_network(net)))
             except (KeyError, ValueError):
                 continue
-        cls.nets = out
+        cls.nets = out          # _ensure_prepared() rebuilds the fast-path structures on the next match()
 
     @classmethod
     async def _refresh_once(cls):
@@ -118,10 +137,11 @@ class ACL:
         a = as_network(ip)
         if a is None:
             return None
+        cls._ensure_prepared()
         # An address group (an IPv6 /64, as bans use) is blocked if any blocked entry touches it, and allowed
         # only if an allowed entry covers all of it: unsure always means not allowed.
-        if fastpath.overlaps_any(a, BLOCK_IPS + cls.nets["block"]):
+        if cls.block_prepared.overlaps(a):          # O(log n) over the (possibly large) block list
             return "block"
-        if fastpath.subnet_of_any(a, ALLOW_IPS + cls.nets["allow"]):
+        if cls.allow_prepared.contains(a):          # allowed only if an entry covers ALL of an address group
             return "allow"
         return None
