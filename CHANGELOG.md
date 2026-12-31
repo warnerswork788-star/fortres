@@ -64,6 +64,19 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   slots and starve other tenants. Complements the existing per-identity cap and per-tenant upstream pools;
   control-plane/auth routes are served by Fortress directly and never touch the upstream pool.
 
+## Unreleased — shadow-mode replay + repo navigation
+
+- **`tools/shadow_replay.py`:** replay a captured request log through the gate in `SHADOW_MODE` and get a
+  per-request would-allow / would-block / would-step-up report -- with the same secret/PII redaction as the
+  live logs, against a throwaway stub (your real backend is never touched). Lets an operator see what stricter
+  settings (a new policy, PoW, the AI-scraper trap, tighter limits) would do before enabling them. Builds on
+  the existing audit-only `SHADOW_MODE`; protocol-integrity refusals (malformed/smuggling, store-down) still
+  show as enforced. Covered by `tests/test_shadow_replay.py`.
+- **Docs for evaluators:** README gains a *What's in this repo (core vs. lab)* map so the gateway (`fortress/`,
+  entrypoints, `integrations/`, `accel/`, chart) is distinguishable at a glance from the test/assurance lab
+  (`tests/`, `attacks/`, `fuzz/`, `tools/`). QUICKSTART gains a *Try your settings safely first* section
+  (live `SHADOW_MODE` canary + the offline replay).
+
 ## Unreleased — module refactor (roadmap Track 4)
 
 - **`stores.py` split for reviewability (no behavior change).** The 538-line module is now a 104-line public

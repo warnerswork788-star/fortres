@@ -9,6 +9,27 @@ known limits.
 **Installing Fortress to protect your own app?** Follow [QUICKSTART.md](QUICKSTART.md): a 15-minute guide that
 uses the signed release image.
 
+### What's in this repo (core vs. lab)
+
+The tree is large because the test/assurance lab is extensive. To evaluate the actual gateway, you only need the
+first group:
+
+| The product | |
+|---|---|
+| `fortress/` | the gateway: the request `middleware`, `gateway` proxy, auth (`oidc`/`dpop`/`cae`/`totp`/`webauthn`), `acl`/`feeds`/`egress`, `stores`, `pathrules`, `redact`, `audit`, tenancy/metering |
+| `fortress_app.py`, `fortress_main.py` | the entrypoints (ASGI app; standalone-binary CLI) |
+| `integrations/` | drop-in middleware clients (Python, Node, Go, PHP, Ruby, Java) |
+| `accel/` | optional Rust CIDR accelerator (pure-Python fallback always present) |
+| `charts/`, `deploy/`, `Dockerfile` | Helm chart and deployment |
+| `docs/` | configuration, API, publishing, operations |
+
+| The lab (how it's proven, not shipped to protect you) | |
+|---|---|
+| `tests/` | the unit/attack/property/parity suites |
+| `attacks/` | the pathway-capped pen-test campaign and mock backends |
+| `fuzz/` | coverage-guided fuzz harnesses and corpora |
+| `tools/` | operator + assurance tooling (`mutate`, `diff_fuzz`, `shadow_replay`, evidence/firewall/policy helpers) |
+
 ## Quick start
 
 Requires Python 3.11+.
