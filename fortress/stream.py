@@ -21,11 +21,13 @@ import asyncio
 import logging
 import time
 
-from .config import (STREAM_IDLE_TIMEOUT, STREAM_MAX_DURATION, STREAM_MAX_BYTES, STREAM_CONCURRENCY_MAX)
+from .config import (STREAM_IDLE_TIMEOUT, STREAM_MAX_DURATION, STREAM_MAX_BYTES, STREAM_CONCURRENCY_MAX,
+                     STREAM_TENANT_MAX)
 
 log = logging.getLogger("fortress.stream")
 
 _active = {}        # identity -> count of live SSE/gRPC streams on this worker
+_by_tenant = {}     # tenant id -> count of live streams on this worker (fair-share across its identities)
 
 
 def classify(headers):
@@ -42,29 +44,38 @@ def classify(headers):
 
 
 def concurrency_enabled():
-    return STREAM_CONCURRENCY_MAX > 0
+    return STREAM_CONCURRENCY_MAX > 0 or STREAM_TENANT_MAX > 0
 
 
-def acquire(identity):
-    """Reserve a concurrency slot for `identity`. False if it is already at STREAM_CONCURRENCY_MAX (refuse the
-    stream). No-op True when the cap is off."""
-    if STREAM_CONCURRENCY_MAX <= 0:
-        return True
-    n = _active.get(identity, 0)
-    if n >= STREAM_CONCURRENCY_MAX:
+def acquire(identity, tenant=None):
+    """Reserve a concurrency slot for `identity` (and, when STREAM_TENANT_MAX is set, for its `tenant`). False if
+    EITHER cap is already reached, so one tenant's fan-out across many identities cannot monopolise the worker's
+    stream slots and starve other tenants / control-plane routes. No await between check and reserve (one event
+    loop per worker), so the two counters move together atomically."""
+    if STREAM_CONCURRENCY_MAX > 0 and _active.get(identity, 0) >= STREAM_CONCURRENCY_MAX:
         return False
-    _active[identity] = n + 1
+    if STREAM_TENANT_MAX > 0 and tenant is not None and _by_tenant.get(tenant, 0) >= STREAM_TENANT_MAX:
+        return False
+    if STREAM_CONCURRENCY_MAX > 0:
+        _active[identity] = _active.get(identity, 0) + 1
+    if STREAM_TENANT_MAX > 0 and tenant is not None:
+        _by_tenant[tenant] = _by_tenant.get(tenant, 0) + 1
     return True
 
 
-def release(identity):
-    if STREAM_CONCURRENCY_MAX <= 0:
-        return
-    n = _active.get(identity, 0) - 1
-    if n > 0:
-        _active[identity] = n
-    else:
-        _active.pop(identity, None)
+def release(identity, tenant=None):
+    if STREAM_CONCURRENCY_MAX > 0:
+        n = _active.get(identity, 0) - 1
+        if n > 0:
+            _active[identity] = n
+        else:
+            _active.pop(identity, None)
+    if STREAM_TENANT_MAX > 0 and tenant is not None:
+        n = _by_tenant.get(tenant, 0) - 1
+        if n > 0:
+            _by_tenant[tenant] = n
+        else:
+            _by_tenant.pop(tenant, None)
 
 
 def active_total():

@@ -453,6 +453,7 @@ STREAM_IDLE_TIMEOUT = _int("STREAM_IDLE_TIMEOUT", 300, 0)     # seconds with no 
 STREAM_MAX_DURATION = _int("STREAM_MAX_DURATION", 0, 0)       # hard wall-clock ceiling per stream (0 = unlimited)
 STREAM_MAX_BYTES = _int("STREAM_MAX_BYTES", 0, 0)            # most bytes relayed in one stream (0 = unlimited)
 STREAM_CONCURRENCY_MAX = _int("STREAM_CONCURRENCY_MAX", 0, 0)  # concurrent SSE/gRPC streams per identity (0 = off)
+STREAM_TENANT_MAX = _int("STREAM_TENANT_MAX", 0, 0)      # concurrent SSE/gRPC streams per TENANT on this worker (0 = off)
 WS_PER_IP = _int("WS_PER_IP", 32, 1)                      # open WebSockets per client address (per process)
 
 
