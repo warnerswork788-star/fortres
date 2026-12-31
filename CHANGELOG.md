@@ -3,16 +3,6 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
-## Unreleased — envelope encryption (AES-256-GCM + RSA-4096-OAEP)
-
-- **Hybrid envelope encryption** (`fortress/envelope.py`): encrypt data so only the holder of an RSA
-  private key can read it. AES-256-GCM locks the data (authenticated; any tamper is rejected), RSA-OAEP
-  (SHA-256) wraps the one-time data key. Fortress holds only the public key (encrypt-only); the private key
-  stays offline/KMS/HSM, so a stolen host yields ciphertext only. Audited `cryptography` library; RSA keys
-  below 3072 bits refused (4096 default). First consumer: `python -m tools.evidence_bundle seal ... --to
-  <pubkey>` / `open ... --key <privkey>` for confidential evidence/audit exports. See `docs/ENCRYPTION.md`.
-  (Confidential identity cookies and at-rest payload encryption build on the same primitive next.)
-
 ## Unreleased — threat edges + redaction (roadmap Track 5)
 
 - **Redaction at every sink, not just the structured ones.** The three direct `log.info` lines on DPoP/policy
@@ -27,6 +17,16 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   that the ACL folds IPv4-mapped IPv6 into v4 space so a `::ffff:` form can't dodge a v4 rule; and that the Rust
   fast-path and the pure-Python fallback agree byte-for-byte (3,000-case randomized parity, version isolation).
   These are exercised by the existing egress/rebind/fastpath suites — documented here as the audit's outcome.
+
+## Unreleased — envelope encryption (AES-256-GCM + RSA-4096-OAEP)
+
+- **Hybrid envelope encryption** (`fortress/envelope.py`): encrypt data so only the holder of an RSA
+  private key can read it. AES-256-GCM locks the data (authenticated; any tamper is rejected), RSA-OAEP
+  (SHA-256) wraps the one-time data key. Fortress holds only the public key (encrypt-only); the private key
+  stays offline/KMS/HSM, so a stolen host yields ciphertext only. Audited `cryptography` library; RSA keys
+  below 3072 bits refused (4096 default). First consumer: `python -m tools.evidence_bundle seal ... --to
+  <pubkey>` / `open ... --key <privkey>` for confidential evidence/audit exports. See `docs/ENCRYPTION.md`.
+  (Confidential identity cookies and at-rest payload encryption build on the same primitive next.)
 
 ## Unreleased — continuous assurance (roadmap Track 1)
 
