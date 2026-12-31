@@ -48,6 +48,27 @@ CORPUS = [
 ]
 
 
+def _load_corpus():
+    """The LOCKED regression corpus lives in tools/diff_fuzz_corpus.txt (append-only), so a triaged finding can be
+    nailed down without editing code. Union it with the inline list; fall back to inline if the file is missing."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diff_fuzz_corpus.txt")
+    seen, out = set(), []
+    for src in (_read_lines(path), CORPUS):
+        for t in src:
+            if t and t not in seen:
+                seen.add(t)
+                out.append(t)
+    return out
+
+
+def _read_lines(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return [ln.rstrip("\n") for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
+    except OSError:
+        return []
+
+
 def backend_model(target):
     """A conservative model of how a typical backend/proxy routes a path: drop query/fragment, decode once,
     treat backslash as slash, resolve dot-segments and collapse slashes. (Does NOT strip ;matrix params or
@@ -101,7 +122,7 @@ def _random_targets(n, rng):
 
 def run(n=2000, seed=1337):
     rng = random.Random(seed)  # nosec B311 - deterministic fuzz corpus
-    targets = list(CORPUS) + list(_random_targets(n, rng))
+    targets = list(_load_corpus()) + list(_random_targets(n, rng))
     bugs, info = [], []
     for t in targets:
         for kind, detail in gating(t):
