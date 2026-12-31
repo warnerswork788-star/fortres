@@ -3,6 +3,23 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased — atomic single-use consume + stateful auth fuzzing
+
+- **Atomic single-use `take()` closes a WebAuthn challenge replay race.** The WebAuthn assertion/registration
+  challenge was consumed with `exists()` **then** `delete()` — two round trips, so two assertions replayed
+  concurrently could both pass the `exists()` check before either `delete()` ran, defeating the single-use guard.
+  A new store primitive `take(key) -> bool` (atomic delete-if-present: Redis `DEL` count, SQLite
+  `DELETE … RETURNING`/rowcount, in-process pop with no await between read and delete) makes the consume atomic —
+  the first of N concurrent requests wins, every replay loses. Every other single-use flow (DPoP jti, OIDC nonce,
+  PoW, TOTP) already used the atomic `add`/`claim` and was unaffected; the audit confirmed quota (increment-first)
+  and the sliding-window lockout (one `multi` round trip) were already race-safe, so no change was needed there.
+- **Stateful auth-flow fuzzer.** `tests/test_stateful_auth_fuzz.py` is a Hypothesis `RuleBasedStateMachine` that
+  drives random interleavings of challenge issue → consume → replay, DPoP session bind → rebind, and
+  revoke, asserting the invariants that must hold under *every* ordering: single-use is consumable exactly once,
+  a DPoP binding is sticky (no other key can steal a bound session), and a revocation stays in force for its ttl.
+- Store parity now covers `take` (single-use, expiry, and a 16-way concurrent-consume "exactly one winner" check)
+  on Memory/SQLite/Redis and through the Guarded breaker.
+
 ## Unreleased — incident replay regression suite (roadmap Track 2)
 
 - **`tools/replay_demo.py` is now an incident regression suite.** Alongside the original smuggling / SSRF /

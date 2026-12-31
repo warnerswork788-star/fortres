@@ -146,7 +146,7 @@ def test_verify_fails_closed_when_the_store_is_down(monkeypatch):
 
         async def boom(*a, **k):
             raise StoreDown("down")
-        monkeypatch.setattr(store, "exists", boom)       # replay guard unavailable
+        monkeypatch.setattr(store, "take", boom)         # replay guard (atomic single-use consume) unavailable
         with pytest.raises(StoreDown):                    # must propagate -> the route answers 503, never accepts
             await W.verify("s", assertion)
     run(go())
