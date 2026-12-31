@@ -35,6 +35,7 @@ def _shadow(verdict, path, method):
                    method=method, path=path, would=str(code))
     return None                                         # allow through (the request reaches the app, logged)
 from .stores import (StoreDown, store)
+from . import redact as _redact
 from .acl import (ACL, ADMIN_NETWORKS, ADMIN_TOKEN, SCIM_TOKEN)
 from .feeds import Feeds
 from .helpers import (BAN_CACHE, _b, _trusted, cache_ban, canon_views, overlong, check_session, client_addr, client_ip, cookie_value,
@@ -433,7 +434,7 @@ class Fortress:
             try:
                 _jkt = await _dpop.verify(method, path, h, store)
             except _dpop.DpopError as e:
-                log.info("dpop refused %s %s: %s", method, path, e)
+                log.info("dpop refused %s %s: %s", method, _redact.text(path), e)
                 return 401, "DPoP proof of possession required."
             if sid:
                 # One key per session, enforced server-side: a thief can't drop the binding cookie (or bring one
@@ -445,7 +446,7 @@ class Fortress:
                     log.error("dpop binding check unavailable: store down -- refusing")
                     return 401, "DPoP proof of possession required."   # fail closed, like the jti replay guard
                 if not _ok:
-                    log.info("dpop key mismatch on %s %s", method, path)
+                    log.info("dpop key mismatch on %s %s", method, _redact.text(path))
                     return 401, "DPoP key mismatch; sign in again."
                 if _new_bind:
                     ctx["dpop_bind"] = _new_bind              # first protected request: bind on the response
@@ -453,7 +454,7 @@ class Fortress:
             identity = _identity
             allow, why = _policy.decide(cpath, method, identity)
             if not allow:
-                log.info("policy denied %s %s (%s)", method, path, why)
+                log.info("policy denied %s %s (%s)", method, _redact.text(path), why)
                 return 403, "Forbidden."
             if why.startswith("shadow:"):      # a shadow (audit-only) rule would have denied: log + count, allow
                 METRICS.inc("fortress_shadow_rule_total", rule=why[len("shadow:rule:"):])

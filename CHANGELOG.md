@@ -12,6 +12,55 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   counter assertion), Host-header injection, the atomic single-use `claim()` binding, and login/register
   path obfuscation. `tests/test_replay_demo.py` asserts every scenario DEFENDED.
 
+## Unreleased — threat edges + redaction (roadmap Track 5)
+
+- **Redaction at every sink, not just the structured ones.** The three direct `log.info` lines on DPoP/policy
+  denials now run the request path through `redact.text()` like the structured sinks (SIEM, OpenTelemetry,
+  `security_event`/audit) already do, so a `;jsessionid=`/`token=` in a path can't land un-masked in an operator
+  log. `redact.fields()` now also scrubs **list/tuple-valued** fields (a secret inside a sequence — e.g. a list of
+  header lines — was previously passed through), closing the last gap in the "a log pipeline is a copy of your
+  traffic" guarantee. New tests lock both.
+- **Threat-edge audit (egress / fastpath / ACL): no new gaps found; invariants confirmed locked.** Re-verified
+  that the egress guard refuses cloud-metadata/link-local at both config and connect time, un-embeds IPv4-mapped /
+  6to4 / NAT64 so a v6 wrapper can't smuggle a blocked v4 destination, and refuses a mixed DNS answer (rebinding);
+  that the ACL folds IPv4-mapped IPv6 into v4 space so a `::ffff:` form can't dodge a v4 rule; and that the Rust
+  fast-path and the pure-Python fallback agree byte-for-byte (3,000-case randomized parity, version isolation).
+  These are exercised by the existing egress/rebind/fastpath suites — documented here as the audit's outcome.
+
+## Unreleased — continuous assurance (roadmap Track 1)
+
+- **Cross-backend store parity test.** One spec runs against Memory, SQLite and Redis (and through the
+  `Guarded` breaker), asserting identical `get`/`set`/`incr`/`add`/`claim`/`multi`/TTL and single-use
+  semantics, so a backend can't silently drift a primitive the gate's rate-limits/bans/replay-guards rely on.
+- **Locked diff-fuzz regression corpus.** `tools/diff_fuzz.py` now replays an append-only corpus
+  (`tools/diff_fuzz_corpus.txt`) on every run, including `--live-nginx`/`--live-go`, seeded with the v33
+  path-normalization regression shapes so a triaged finding can never silently come back.
+- **Mutation coverage extended to the auth-critical modules.** `policy.py`, `dpop.py`, `egress.py` and
+  `breach.py` are now mutation targets (also fixing a missing comma that had silently string-concatenated two
+  module paths in `SECURITY_MODULES`). The full test suite kills all 145 planted bugs locally. A blocking
+  PR gate for these modules is deferred until its CI dependency set matches the full suite (otherwise
+  optional-dep test skips inflate survivors); run on demand with
+  `python tools/mutate.py --all --files fortress/policy.py,fortress/dpop.py,fortress/egress.py,fortress/breach.py`.
+
+## Unreleased — module refactor (roadmap Track 4)
+
+- **`stores.py` split for reviewability (no behavior change).** The 538-line module is now a 104-line public
+  aggregator: `stores_base.py` holds `StoreBase`/`StoreDown`/`PROTECTED_PREFIXES`, `stores_backends.py` holds
+  the Memory/Redis/SQLite/Notes backends, and `stores.py` keeps the `Guarded` breaker, `make_store` and the
+  `store`/`notes` singletons and re-exports every public name. The runtime globals tests/callers monkeypatch
+  (`STORE_CB_FAILS`, `STORE_CB_COOLDOWN`, `STORE_TIMEOUT`, `store`) stay in `stores.py`, so `fortress.stores.X`
+  is unchanged. Verified behavior-identical: 1,227-1,230 pass on memory/sqlite/redis, store parity green,
+  campaign 0 findings.
+- **`canon`/path-rules extracted from `helpers.py` into `pathrules.py` (no behavior change).** The
+  decode-to-fixed-point `canon()`, the servlet strip-first reading, `canon_views`/`canon_rule` and
+  `path_under()` rule matching -- the security-critical path logic where the recent servlet/proxy-diff
+  bypasses lived -- now live in one focused, side-effect-free module (no store, tenancy or module globals),
+  re-exported from `helpers.py` so every `from fortress.helpers import canon, path_under, ...` is unchanged.
+  Verified identical: full suite 1,227 pass; diff-fuzz **2,081 targets, 0 gating bugs** vs live nginx+Go;
+  campaign 0 findings. The crypto/net-parse functions in `helpers.py` stay put (they read monkeypatched
+  module globals -- `COOKIE_SECURE`, `TRUSTED`, `BAN_CACHE`, the keyring -- so a mechanical move would risk
+  silently breaking those bindings for a cosmetic-only gain; deferred to a globals-to-config change).
+
 ## Unreleased — standalone binary (drop-in, no runtime)
 
 - **Fortress now ships as a single self-contained executable** (`fortress_main.py` + `fortress.spec`, frozen with
