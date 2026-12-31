@@ -3,18 +3,6 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
-## Unreleased — distributed-state hardening (roadmap Track 3)
-
-- **Bounded-staleness / split-brain guarantees locked by tests** (`tests/test_distributed_state.py`): a CAE
-  revocation is key-rotation-safe (survives a SERVER_SECRET rotation -- the v31 un-revoke bug), bounded by
-  its TTL, email-case-insensitive, and fails OPEN only on a store blip (the gate's own fail-closed 503 is
-  the backstop). The tenant-config **epoch fence** refuses a rollback (a replayed older bundle) and a
-  tampered signature, and the highwater never regresses.
-- **Per-tenant stream budget** (`STREAM_TENANT_MAX`, off by default): caps concurrent SSE/gRPC streams per
-  TENANT on a worker, so one tenant's fan-out across many identities can't monopolise the worker's stream
-  slots and starve other tenants. Complements the existing per-identity cap and per-tenant upstream pools;
-  control-plane/auth routes are served by Fortress directly and never touch the upstream pool.
-
 ## Unreleased — threat edges + redaction (roadmap Track 5)
 
 - **Redaction at every sink, not just the structured ones.** The three direct `log.info` lines on DPoP/policy
@@ -44,6 +32,18 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   PR gate for these modules is deferred until its CI dependency set matches the full suite (otherwise
   optional-dep test skips inflate survivors); run on demand with
   `python tools/mutate.py --all --files fortress/policy.py,fortress/dpop.py,fortress/egress.py,fortress/breach.py`.
+
+## Unreleased — distributed-state hardening (roadmap Track 3)
+
+- **Bounded-staleness / split-brain guarantees locked by tests** (`tests/test_distributed_state.py`): a CAE
+  revocation is key-rotation-safe (survives a SERVER_SECRET rotation -- the v31 un-revoke bug), bounded by
+  its TTL, email-case-insensitive, and fails OPEN only on a store blip (the gate's own fail-closed 503 is
+  the backstop). The tenant-config **epoch fence** refuses a rollback (a replayed older bundle) and a
+  tampered signature, and the highwater never regresses.
+- **Per-tenant stream budget** (`STREAM_TENANT_MAX`, off by default): caps concurrent SSE/gRPC streams per
+  TENANT on a worker, so one tenant's fan-out across many identities can't monopolise the worker's stream
+  slots and starve other tenants. Complements the existing per-identity cap and per-tenant upstream pools;
+  control-plane/auth routes are served by Fortress directly and never touch the upstream pool.
 
 ## Unreleased — module refactor (roadmap Track 4)
 
