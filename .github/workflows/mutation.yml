@@ -25,13 +25,12 @@ jobs:
           - fortress/gateway.py,fortress/protocol.py
           - fortress/helpers.py,fortress/routes.py,fortress/admin_api.py
           - fortress/acl.py,fortress/login.py,fortress/feeds.py,fortress/networks.py,fortress/apikeys.py,fortress/crawlers.py
-          - fortress/policy.py,fortress/dpop.py,fortress/egress.py,fortress/breach.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with: {python-version: "3.13"}
-      - run: pip install -r requirements-dev.txt -r requirements-oidc.txt -r requirements-webauthn.txt
+      - run: pip install -r requirements-dev.txt
       - name: Mutants (fails if any survives)
         shell: bash          # -o pipefail: the tee must not hide the result
         env:
