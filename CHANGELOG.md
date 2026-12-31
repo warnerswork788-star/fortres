@@ -3,6 +3,15 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased — incident replay regression suite (roadmap Track 2)
+
+- **`tools/replay_demo.py` is now an incident regression suite.** Alongside the original smuggling / SSRF /
+  SCIM-CAE / DPoP / audit-chain scenarios it replays the real findings this project fixed, each a
+  deterministic offline in-process check that must stay DEFENDED: the servlet matrix-param+`%2f` bypass
+  (caught in both backend readings; canon faithful to nginx/Go), the AI-scraper metric gate-crash (with a
+  counter assertion), Host-header injection, the atomic single-use `claim()` binding, and login/register
+  path obfuscation. `tests/test_replay_demo.py` asserts every scenario DEFENDED.
+
 ## Unreleased — standalone binary (drop-in, no runtime)
 
 - **Fortress now ships as a single self-contained executable** (`fortress_main.py` + `fortress.spec`, frozen with
