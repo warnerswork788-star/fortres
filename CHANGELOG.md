@@ -18,7 +18,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   optional-dep test skips inflate survivors); run on demand with
   `python tools/mutate.py --all --files fortress/policy.py,fortress/dpop.py,fortress/egress.py,fortress/breach.py`.
 
-## Unreleased — module refactor (roadmap Track 4, part 1)
+## Unreleased — module refactor (roadmap Track 4)
 
 - **`stores.py` split for reviewability (no behavior change).** The 538-line module is now a 104-line public
   aggregator: `stores_base.py` holds `StoreBase`/`StoreDown`/`PROTECTED_PREFIXES`, `stores_backends.py` holds
@@ -26,8 +26,16 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   `store`/`notes` singletons and re-exports every public name. The runtime globals tests/callers monkeypatch
   (`STORE_CB_FAILS`, `STORE_CB_COOLDOWN`, `STORE_TIMEOUT`, `store`) stay in `stores.py`, so `fortress.stores.X`
   is unchanged. Verified behavior-identical: 1,227-1,230 pass on memory/sqlite/redis, store parity green,
-  campaign 0 findings. (`helpers.py`: the pure canon/path-rules cluster is extracted next; the
-  monkeypatched-global-coupled crypto/parsing stays put pending a globals-to-config refactor.)
+  campaign 0 findings.
+- **`canon`/path-rules extracted from `helpers.py` into `pathrules.py` (no behavior change).** The
+  decode-to-fixed-point `canon()`, the servlet strip-first reading, `canon_views`/`canon_rule` and
+  `path_under()` rule matching -- the security-critical path logic where the recent servlet/proxy-diff
+  bypasses lived -- now live in one focused, side-effect-free module (no store, tenancy or module globals),
+  re-exported from `helpers.py` so every `from fortress.helpers import canon, path_under, ...` is unchanged.
+  Verified identical: full suite 1,227 pass; diff-fuzz **2,081 targets, 0 gating bugs** vs live nginx+Go;
+  campaign 0 findings. The crypto/net-parse functions in `helpers.py` stay put (they read monkeypatched
+  module globals -- `COOKIE_SECURE`, `TRUSTED`, `BAN_CACHE`, the keyring -- so a mechanical move would risk
+  silently breaking those bindings for a cosmetic-only gain; deferred to a globals-to-config change).
 
 ## Unreleased — standalone binary (drop-in, no runtime)
 
