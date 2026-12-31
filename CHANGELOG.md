@@ -3,6 +3,21 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased — continuous assurance (roadmap Track 1)
+
+- **Cross-backend store parity test.** One spec runs against Memory, SQLite and Redis (and through the
+  `Guarded` breaker), asserting identical `get`/`set`/`incr`/`add`/`claim`/`multi`/TTL and single-use
+  semantics, so a backend can't silently drift a primitive the gate's rate-limits/bans/replay-guards rely on.
+- **Locked diff-fuzz regression corpus.** `tools/diff_fuzz.py` now replays an append-only corpus
+  (`tools/diff_fuzz_corpus.txt`) on every run, including `--live-nginx`/`--live-go`, seeded with the v33
+  path-normalization regression shapes so a triaged finding can never silently come back.
+- **Mutation coverage extended to the auth-critical modules.** `policy.py`, `dpop.py`, `egress.py` and
+  `breach.py` are now mutation targets (also fixing a missing comma that had silently string-concatenated two
+  module paths in `SECURITY_MODULES`). The full test suite kills all 145 planted bugs locally. A blocking
+  PR gate for these modules is deferred until its CI dependency set matches the full suite (otherwise
+  optional-dep test skips inflate survivors); run on demand with
+  `python tools/mutate.py --all --files fortress/policy.py,fortress/dpop.py,fortress/egress.py,fortress/breach.py`.
+
 ## Unreleased — standalone binary (drop-in, no runtime)
 
 - **Fortress now ships as a single self-contained executable** (`fortress_main.py` + `fortress.spec`, frozen with
