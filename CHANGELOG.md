@@ -3,6 +3,16 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased — envelope encryption (AES-256-GCM + RSA-4096-OAEP)
+
+- **Hybrid envelope encryption** (`fortress/envelope.py`): encrypt data so only the holder of an RSA
+  private key can read it. AES-256-GCM locks the data (authenticated; any tamper is rejected), RSA-OAEP
+  (SHA-256) wraps the one-time data key. Fortress holds only the public key (encrypt-only); the private key
+  stays offline/KMS/HSM, so a stolen host yields ciphertext only. Audited `cryptography` library; RSA keys
+  below 3072 bits refused (4096 default). First consumer: `python -m tools.evidence_bundle seal ... --to
+  <pubkey>` / `open ... --key <privkey>` for confidential evidence/audit exports. See `docs/ENCRYPTION.md`.
+  (Confidential identity cookies and at-rest payload encryption build on the same primitive next.)
+
 ## Unreleased — standalone binary (drop-in, no runtime)
 
 - **Fortress now ships as a single self-contained executable** (`fortress_main.py` + `fortress.spec`, frozen with

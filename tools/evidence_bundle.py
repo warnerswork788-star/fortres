@@ -144,7 +144,40 @@ def write_baseline(root="."):
     return data
 
 
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
 def main(argv):
+    if argv and argv[0] in ("seal", "open"):
+        import json as _json
+        from fortress import envelope as _env
+        if not _env.available():
+            print("FAIL: cryptography not installed (pip install cryptography)")
+            return 2
+        try:
+            if argv[0] == "seal":
+                src = argv[1]
+                pub = _read(argv[argv.index("--to") + 1])
+                out = argv[argv.index("--out") + 1] if "--out" in argv else src + ".enc"
+                blob = _env.seal(_read(src).encode("utf-8"), pub)
+                with open(out, "w", encoding="utf-8") as fh:
+                    _json.dump(blob, fh)
+                print("sealed %s -> %s (%s; only the RSA private-key holder can open it)" % (src, out, blob["alg"]))
+                return 0
+            src = argv[1]
+            pw = argv[argv.index("--password") + 1] if "--password" in argv else None
+            priv = _read(argv[argv.index("--key") + 1])
+            out = argv[argv.index("--out") + 1] if "--out" in argv else (src[:-4] if src.endswith(".enc") else src + ".dec")
+            data = _env.open_(_json.load(open(src, encoding="utf-8")), _env.load_private_key(priv, pw))
+            with open(out, "wb") as fh:
+                fh.write(data)
+            print("opened %s -> %s" % (src, out))
+            return 0
+        except (OSError, ValueError, IndexError, _env.EnvelopeError) as e:
+            print("FAIL:", e)
+            return 4
     if argv and argv[0] == "check":
         ok, problems = check()
         if ok:
