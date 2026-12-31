@@ -22,6 +22,10 @@ os.environ.setdefault("ALLOWED_HOSTS", "localhost")
 os.environ.setdefault("STORE", "memory")
 os.environ.setdefault("AUDIT_LOG", os.path.join(_TMP, "audit.log"))
 os.environ.setdefault("DPOP_PATHS", "/api/")
+os.environ.setdefault("UPSTREAM_URL", "http://127.0.0.1:9")   # gateway mode (offline; nothing connects)
+os.environ.setdefault("LOGIN_PATHS", "/signin")
+os.environ.setdefault("REGISTER_PATHS", "/signup")
+os.environ.setdefault("BREACH_CHECK", "true")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
@@ -113,8 +117,73 @@ def scenario_audit():
                       % (bool(ok_clean), n_clean, bool(ok_tampered), problem)}
 
 
+def scenario_servlet_matrix():
+    """A servlet (Tomcat/Jetty) strips a ';'-matrix segment before decoding, so /;x=1%2f%u002e;/admin routes to
+    /admin. Protection matches BOTH the decode-first (nginx/Go) and strip-first (servlet) readings, and canon()
+    stays faithful to nginx/Go (it must NOT over-collapse, which would under-protect them)."""
+    from fortress.helpers import canon, path_under
+    caught = path_under("/;x=1%2f%u002e;/admin/.", "/admin")
+    faithful = canon("/A;%2fb\\") == "/a/b"              # matches what Go/nginx route; no servlet-style over-collapse
+    return {"name": "servlet matrix-param + encoded-slash", "defended": bool(caught and faithful),
+            "detail": "servlet reading of /;x=1%%2f%%u002e;/admin caught=%s; canon faithful to nginx/Go=%s" % (caught, faithful)}
+
+
+def scenario_ai_scraper_metric():
+    """Regression: the AI-scraper counter labels by name=<scraper>; a signature bug once made every AI-scraper
+    request raise in the metrics call and crash the gate. The counter must accept the label and increment."""
+    from fortress.observability import METRICS
+    key = ("fortress_ai_scraper_total", (("action", "block"), ("name", "gptbot")))
+    before = METRICS.c.get(key, 0)
+    try:
+        METRICS.inc("fortress_ai_scraper_total", name="gptbot", action="block")
+        ok = METRICS.c.get(key, 0) == before + 1
+        detail = "counter incremented without raising (%d -> %d)" % (before, METRICS.c.get(key, 0))
+    except Exception as e:   # noqa: BLE001
+        ok, detail = False, "metrics call raised: %r" % e
+    return {"name": "AI-scraper metric (gate-crash regression)", "defended": ok, "detail": detail}
+
+
+def scenario_host_injection():
+    """A Host header carrying CRLF/space/an injected header is rejected (hostname() returns ''), so it can't be
+    used to poison routing or smuggle a header."""
+    from fortress.helpers import hostname
+    bad = ["evil.example\r\nX-Injected: 1", "a b", "evil:99999", "exa mple.com", "@evil", "[::1"]
+    rejected = {h: (hostname(h) == "") for h in bad}
+    good = hostname("app.example.com") == "app.example.com"
+    return {"name": "Host header injection", "defended": all(rejected.values()) and good,
+            "detail": "malformed rejected=%s; valid host preserved=%s" % (rejected, good)}
+
+
+def scenario_dpop_single_use():
+    """The atomic store primitive claim() is set-if-absent WITH a value: a second claim returns the FIRST holder's
+    value, so a DPoP/PoW/OIDC single-use binding can't be won twice (the race the Redis leg once caught)."""
+    from fortress.stores import store
+
+    async def go():
+        k = "replay:claim:%d" % os.getpid()
+        a = await store.claim(k, 12345, 60)
+        b = await store.claim(k, 67890, 60)
+        return a, b
+    a, b = _run_async(go())
+    return {"name": "atomic single-use binding (claim)", "defended": (a == 12345 and b == 12345),
+            "detail": "first claim=%s, second claim returns the held value=%s (not the challenger)" % (a, b)}
+
+
+def scenario_path_obfuscated_login_register():
+    """Login and register protection match the forwarded target in both backend readings, so obfuscating the path
+    (a ';'-matrix segment hiding an encoded slash) can't dodge rate-limiting / breached-password checks."""
+    from fortress import breach, login
+    li = login.is_login("/;x=1%2f%u002e;/signin", "POST")
+    rg = breach.is_register("/;a%2fb;/signup", "POST")
+    plain = login.is_login("/signin", "POST") and breach.is_register("/signup", "POST")
+    return {"name": "login/register path obfuscation", "defended": bool(li and rg and plain),
+            "detail": "obfuscated signin caught=%s, signup caught=%s, plain still caught=%s" % (li, rg, plain)}
+
+
 def run():
-    scenarios = [scenario_smuggling(), scenario_ssrf(), scenario_scim_cae(), scenario_dpop(), scenario_audit()]
+    scenarios = [scenario_smuggling(), scenario_ssrf(), scenario_scim_cae(), scenario_dpop(),
+                 scenario_servlet_matrix(), scenario_ai_scraper_metric(), scenario_host_injection(),
+                 scenario_dpop_single_use(), scenario_path_obfuscated_login_register(), scenario_audit()]
     considered = [s for s in scenarios if s["defended"] is not None]
     return {"scenarios": scenarios, "all_defended": all(s["defended"] for s in considered)}
 

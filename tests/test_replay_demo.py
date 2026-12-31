@@ -24,3 +24,9 @@ def test_replay_demo_all_defended():
     assert names["SCIM deprovision -> CAE eviction"] is True
     assert names["tamper-evident audit chain"] is True
     assert names["DPoP stolen-token (no proof)"] in (True, None)
+    # v33 incident fixtures: each real finding this project fixed must stay DEFENDED
+    assert names["servlet matrix-param + encoded-slash"] is True
+    assert names["AI-scraper metric (gate-crash regression)"] is True
+    assert names["Host header injection"] is True
+    assert names["atomic single-use binding (claim)"] is True
+    assert names["login/register path obfuscation"] is True
