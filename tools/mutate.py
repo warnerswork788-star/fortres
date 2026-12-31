@@ -47,7 +47,11 @@ TARGETS = {
 # observability.py (logs, metrics, alerts) and config.py (settings are read once, at import, outside functions).
 SECURITY_MODULES = ["fortress/middleware.py", "fortress/helpers.py", "fortress/gateway.py", "fortress/acl.py",
                     "fortress/login.py", "fortress/feeds.py", "fortress/networks.py", "fortress/apikeys.py",
-                    "fortress/routes.py", "fortress/admin_api.py", "fortress/crawlers.py", "fortress/protocol.py"]
+                    "fortress/routes.py", "fortress/admin_api.py", "fortress/crawlers.py", "fortress/protocol.py"
+                    "fortress/policy.py",
+                    "fortress/dpop.py",
+                    "fortress/egress.py",
+                    "fortress/breach.py",]
 # Calls whose removal or numbers no security test should depend on: logging and monitoring.
 QUIET = {"log", "logging", "METRICS", "security_event", "ALERTS", "gauge", "print", "record_verdict", "store_down",
          "upstream_down", "_diag"}
