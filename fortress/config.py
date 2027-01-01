@@ -433,6 +433,12 @@ try:
         raise ValueError("RATE_CARD must be a JSON object {metric: price_per_unit}")
 except ValueError as e:
     sys.exit("RATE_CARD: %s" % e)
+# Decision webhooks (programmable data-plane hook): push signed, redacted gate-decision events to WEBHOOK_URL so
+# external automation can react. WEBHOOK_EVENTS optionally restricts which event types are sent (default: all);
+# WEBHOOK_SIGNING_KEY signs each delivery (else SERVER_SECRET). Off unless WEBHOOK_URL is set. See docs/WEBHOOKS.md.
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+WEBHOOK_EVENTS = frozenset(x.strip() for x in os.getenv("WEBHOOK_EVENTS", "").split(",") if x.strip())
+WEBHOOK_SIGNING_KEY = os.getenv("WEBHOOK_SIGNING_KEY", "").strip()
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
 PUBLIC = _OWN | {HEALTH, READY} | (set() if EDGE else {"/", "/robots.txt"})
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).

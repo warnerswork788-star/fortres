@@ -5,6 +5,13 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Decision webhooks: a programmable data-plane hook.** With `WEBHOOK_URL` set, Fortress pushes a compact,
+  already-redacted JSON event for notable gate decisions (block, policy/agent denial, authz decision, shadow
+  would-block, ...) to an HTTP endpoint, so external automation can react and build on the gate. Delivery is
+  strictly off the request path (bounded queue + background worker, best-effort), HMAC-signed
+  (`X-Fortress-Signature`, `WEBHOOK_SIGNING_KEY` else `SERVER_SECRET`) so receivers can verify authenticity, and
+  the destination is SSRF-screened by the egress guard. `WEBHOOK_EVENTS` filters which types are sent. Fans out
+  from the same `security_event` path as logs/audit/SIEM. See `docs/WEBHOOKS.md`.
 - **Identity-aware access portal (ZTNA app launcher).** A new `GET /.fortress/apps` shows each signed-in user
   only the applications their identity is entitled to reach, from an `APPS` catalog
   (`[{"name","url","description"?,"require"?}]`), filtered by the **same** rule engine that enforces per-route

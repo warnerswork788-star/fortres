@@ -191,3 +191,9 @@ def security_event(kind, level, msg, *args, **fields):
             siem.emit(kind, level, (msg % args if args else msg), ev)
     except Exception as _e:   # noqa: BLE001 - SIEM export must never affect the request path
         log.debug("siem emit skipped (%s)", type(_e).__name__)
+    try:
+        from . import webhooks
+        if webhooks.enabled():
+            webhooks.emit(kind, level, (msg % args if args else msg), ev)
+    except Exception as _e:   # noqa: BLE001 - webhook delivery must never affect the request path
+        log.debug("webhook emit skipped (%s)", type(_e).__name__)
