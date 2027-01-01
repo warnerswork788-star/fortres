@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Identity-aware access portal (ZTNA app launcher).** A new `GET /.fortress/apps` shows each signed-in user
+  only the applications their identity is entitled to reach, from an `APPS` catalog
+  (`[{"name","url","description"?,"require"?}]`), filtered by the **same** rule engine that enforces per-route
+  policy — so the launcher never offers a link the gate would deny. Returns an HTML launcher, or JSON with
+  `Accept: application/json`; app text is HTML-escaped; off (404) unless `APPS` is set. Turns authentication +
+  policy into a Zero-Trust access experience. See `docs/ACCESS_PORTAL.md`.
 - **Usage-metering & billing API: meter a tenant's OWN business metrics, not just gateway requests.** A trusted
   backend POSTs `{tenant, metric, quantity}` to `/.fortress/meter` (Bearer `METER_TOKEN`); Fortress aggregates
   each metric per-tenant per-period in the same tenant-isolated store behind quota, and `GET

@@ -1,6 +1,7 @@
 """Fortress: routes. Part of the fortress package; see fortress_app.py for the documentation."""
 from __future__ import annotations
 import asyncio
+import html as _html
 import hashlib
 import math
 import re
@@ -23,7 +24,7 @@ from . import webauthn as _webauthn
 from . import oidc as _oidc
 from . import policy as _policy
 from . import client_integrity as _client_integrity
-from .config import OIDC_POST_LOGOUT_URL, ID_COOKIE_NAME, ID_COOKIE_TTL
+from .config import OIDC_POST_LOGOUT_URL, ID_COOKIE_NAME, ID_COOKIE_TTL, APPS
 from fastapi.responses import RedirectResponse
 from fastapi.responses import Response
 
@@ -540,6 +541,50 @@ if(r.ok){location.reload();}else{const j=await r.json().catch(()=>({}));$("err")
 </script></body></html>"""
 
 WEBAUTHN_PAGE = WEBAUTHN_PAGE.replace('"/security/', '"%s/' % SEC)
+
+
+# ---------------------------------------------------------------- access portal (ZTNA app launcher)
+_APPS_PAGE = (
+    "<!doctype html><html><head><meta charset=utf-8><title>Your applications</title>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<style nonce=\"{nonce}\">body{{font:15px/1.5 system-ui,sans-serif;max-width:46rem;margin:3rem auto;"
+    "padding:0 1rem;color:#1a1a1a}}h1{{font-size:1.4rem}}.who{{color:#666;font-size:.9rem;margin-bottom:1.5rem}}"
+    "ul{{list-style:none;padding:0}}li{{margin:.5rem 0}}a{{display:block;padding:.9rem 1.1rem;border:1px solid "
+    "#ddd;border-radius:10px;text-decoration:none;color:inherit}}a:hover{{border-color:#888;background:#fafafa}}"
+    ".n{{font-weight:600;display:block}}.d{{color:#666;font-size:.9rem}}.empty{{color:#888}}</style></head>"
+    "<body><h1>Your applications</h1><div class=who>Signed in as {who}</div><ul>{rows}</ul></body></html>"
+)
+_APP_ROW = '<li><a href="{url}"><span class="n">{name}</span><span class="d">{desc}</span></a></li>'
+
+
+def _entitled(identity):
+    """The apps in the catalog whose access requirement this identity satisfies (same engine as per-route policy)."""
+    return [a for a in APPS if _policy._satisfies(identity, a.get("require", {}))]
+
+
+@app.get(SEC + "/apps", include_in_schema=False)
+async def apps(request: Request):
+    """Identity-aware access portal: show the signed-in user only the applications their identity is entitled to
+    reach. JSON with `Accept: application/json`, else an HTML launcher. 404 when no APPS catalog is configured."""
+    if not APPS:
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    sid = request.scope["state"].get("sid")
+    id_tok = cookie_value(request.headers.get("cookie", ""), ID_COOKIE_NAME) or ""
+    identity = _policy.identity_of(id_tok, sid) if sid else None
+    entitled = _entitled(identity)
+    if "application/json" in request.headers.get("accept", ""):
+        who = ({"sub": identity.get("sub"), "email": identity.get("email"),
+                "groups": identity.get("groups"), "roles": identity.get("roles")} if identity else None)
+        return JSONResponse({"identity": who,
+                             "apps": [{"name": a["name"], "url": a["url"], "description": a.get("description", "")}
+                                      for a in entitled]}, headers={"Cache-Control": "no-store"})
+    rows = "".join(_APP_ROW.format(url=_html.escape(a["url"], quote=True), name=_html.escape(a["name"]),
+                                   desc=_html.escape(a.get("description", ""))) for a in entitled) \
+        or "<li class=empty>No applications available for your account.</li>"
+    who = _html.escape((identity or {}).get("email") or (identity or {}).get("sub") or "anonymous")
+    return HTMLResponse(_APPS_PAGE.format(nonce=request.scope["state"].get("nonce", ""), who=who, rows=rows),
+                        headers={"Cache-Control": "no-store"})
+
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
