@@ -62,6 +62,7 @@ for _w in config_warnings():    # startup self-diagnosis: say it once, loudly, a
 from .observability import (ALERTS, security_event)
 from . import secrets_source as _secrets_source
 from . import fastpath as _fastpath
+from . import attest as _attest
 from . import dpop as _dpop
 from . import tenancy
 from .stores import (StoreDown, store)
@@ -94,6 +95,7 @@ async def admin(scope, receive, send, admin_ip):
        POST remove {"list": "block"|"allow", "cidr": "..."}
        GET  usage[?period=day|month]      -> per-tenant request counts (multi-tenant billing export)
        GET  selfcheck                     -> component health self-diagnosis (200 healthy / 503 degraded)
+       GET  attest                         -> signed runtime compliance attestation (controls + audit-chain)
        GET  tenants                        -> list tenants (no secrets); POST tenant / tenant-remove to manage"""
     action, method = scope["path"][len(ADMIN_PATH):], scope["method"]
 
@@ -247,6 +249,10 @@ async def admin(scope, receive, send, admin_ip):
             healthy = (comp["store"] == "ok" and comp["signing_keys"] >= 1
                        and comp.get("control_plane") != "missing")
             return await reply(200 if healthy else 503, {"ok": healthy, "components": comp})
+        if action == "attest" and method == "GET":
+            # Signed runtime compliance attestation: which controls are enforced + audit-chain integrity. An
+            # auditor/monitoring client pulls this and verifies the signature offline (`fortress attest verify`).
+            return await reply(200, _attest.build())
         if action == "tenants" and method == "GET":
             # Control-plane readout: every tenant, WITHOUT secrets. The dashboard is a separate client of this.
             # config_version is the fleet-convergence fingerprint: poll every instance and confirm they match.

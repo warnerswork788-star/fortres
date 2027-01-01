@@ -5,6 +5,13 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Runtime compliance attestation (`fortress attest`): a signed snapshot of what a live deployment actually
+  enforces.** Where the evidence bundle attests to the *code* at build time, this attests to the *running*
+  process: which controls are enabled (SSO, MFA, per-route authz, the PDP, agent governance, audit chain, egress
+  allowlisting, mTLS-to-backend, redaction, SIEM, tenant isolation, ...) and whether the tamper-evident audit
+  chain verifies, with an event-type breakdown and the period covered. Signed with HMAC-SHA256 (`EVIDENCE_SIGNING_KEY`
+  else `SERVER_SECRET`) over the whole document, so a flipped flag or forged summary fails `fortress attest verify`.
+  Also pullable live via `GET /.fortress/admin/attest`. See `docs/COMPLIANCE_ATTESTATION.md`.
 - **SSRF/egress guard is now a standalone library + a screening sidecar proxy.** The outbound-destination
   screening moved into a dependency-free `fortress/ssrfguard.py` any app can import (`check(url, allow=...)` →
   `(ok, reason)`; always refuses cloud-metadata/link-local through IPv4-mapped/NAT64/integer spellings). `egress.py`
