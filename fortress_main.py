@@ -21,7 +21,7 @@ Usage:
 import os
 import sys
 
-FORTRESS_VERSION = "v34"
+FORTRESS_VERSION = "v35"
 
 
 def _env_int(name, default):
