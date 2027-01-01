@@ -3,7 +3,7 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
-## v34 — 2027-01-01
+## v35 — 2027-01-01
 
 First release to formally capture all work since v32: the five-track hardening roadmap (assurance gates,
 incident-replay suite, distributed-state hardening, module refactor, threat-edge + redaction audit), hybrid
