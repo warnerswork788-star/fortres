@@ -3,6 +3,14 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased
+
+- **Version is resolved from the release tag, not a hand-edited constant.** `fortress version` now reports, in
+  order: `$FORTRESS_VERSION`, a `VERSION` file the release build writes from the git tag (bundled into the
+  PyInstaller binary), `git describe` in a source checkout, else `dev`. The release-binaries workflow stamps
+  `VERSION` from the tag, so the frozen binary reports the exact release with no constant to drift. (The Docker
+  image already carried the tag as an OCI `org.opencontainers.image.version` label.)
+
 ## v35 — 2027-01-01
 
 First release to formally capture all work since v32: the five-track hardening roadmap (assurance gates,

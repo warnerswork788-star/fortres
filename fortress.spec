@@ -3,7 +3,13 @@
 # Build:  pyinstaller --clean -y fortress.spec   ->   dist/fortress
 # A frozen binary cannot use uvicorn's dynamic "auto" importers, so every submodule they might load is collected
 # here; the server entry (fortress_main.serve) also pins loop/ws/http explicitly.
+import os
 from PyInstaller.utils.hooks import collect_submodules
+
+# Bundle the tag-stamped VERSION file (written by the release build from the git tag) so the frozen binary reports
+# the exact release with no git and no hand-edited constant. Absent in a plain local build -> fortress_main falls
+# back to `git describe` / "dev".
+_datas = [("VERSION", ".")] if os.path.exists("VERSION") else []
 
 hidden = []
 # Core runtime: the whole app, the tools (for the operator subcommands), and the ASGI/HTTP stack.
@@ -22,7 +28,7 @@ a = Analysis(
     ["fortress_main.py"],
     pathex=["."],
     binaries=[],
-    datas=[],
+    datas=_datas,
     hiddenimports=sorted(set(hidden)),
     hookspath=[],
     runtime_hooks=[],
