@@ -63,3 +63,30 @@ def test_rust_equivalence_when_built():
         nets = rng.sample(pool, rng.randint(0, 10))
         assert FP.overlaps_any(a, nets) == _ref_overlap(a, nets), (a, nets)
         assert FP.subnet_of_any(a, nets) == _ref_contain(a, nets), (a, nets)
+
+
+def test_prepared_matches_linear_and_ipaddress():
+    """The O(log n) prepared form must give byte-identical answers to the linear scan and to ipaddress, for both
+    predicates, over random net sets -- whichever backend (Rust Prepared or the pure-Python bisect fallback) is
+    active. This is the equivalence the acl block/allow fast path relies on."""
+    rng = random.Random(99)
+    for _ in range(4000):
+        nets = [_rand_net(rng) for _ in range(rng.randint(0, 14))]
+        a = _rand_net(rng)
+        prep = FP.Prepared(nets)
+        assert prep.overlaps(a) == _ref_overlap(a, nets) == FP.overlaps_any(a, nets), (a, nets)
+        assert prep.contains(a) == _ref_contain(a, nets) == FP.subnet_of_any(a, nets), (a, nets)
+
+
+def test_prepared_edges():
+    """Empty set, a /0 covering everything, exact-match, and version isolation."""
+    import ipaddress
+    assert FP.Prepared([]).overlaps(ipaddress.ip_network("1.2.3.4")) is False
+    allv4 = FP.Prepared([ipaddress.ip_network("0.0.0.0/0")])
+    assert allv4.overlaps(ipaddress.ip_network("8.8.8.8")) is True
+    assert allv4.contains(ipaddress.ip_network("10.0.0.0/8")) is True
+    assert allv4.overlaps(ipaddress.ip_network("::1")) is False        # v4 /0 never matches a v6 query
+    exact = FP.Prepared([ipaddress.ip_network("203.0.113.0/24")])
+    assert exact.overlaps(ipaddress.ip_network("203.0.113.9")) is True
+    assert exact.contains(ipaddress.ip_network("203.0.113.0/25")) is True
+    assert exact.contains(ipaddress.ip_network("203.0.0.0/16")) is False   # query larger than the only entry

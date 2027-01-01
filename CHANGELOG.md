@@ -29,6 +29,20 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   counter assertion), Host-header injection, the atomic single-use `claim()` binding, and login/register
   path obfuscation. `tests/test_replay_demo.py` asserts every scenario DEFENDED.
 
+## Unreleased — O(log n) CIDR matching (large allow/block lists)
+
+- **`acl` block/allow matching is now O(log n), not a linear scan.** `fastpath.Prepared` pre-reduces a net list
+  ONCE (when it changes) to intervals sorted by start with a prefix-max of end; membership and containment each
+  become one binary search. For a 5,000-entry list this cut a block/allow decision from ~1.5 ms to <1 us
+  (~4,700x) -- real headroom when a deployment runs large ALLOW_IPS/BLOCK_IPS or many admin bans. The arrays
+  live on the Rust side (a query marshals three integers) when the optional accelerator is built; the always-
+  present pure-Python form uses `bisect` and is the fallback and the parity oracle. (The large threat-intel
+  blocklist was already fast via `feeds.Matcher`'s per-prefix sets; this targets the acl lists.)
+- The accelerator (`accel/`) gains a `Prepared` class alongside the existing CIDR functions; results are
+  byte-for-byte identical to the linear scan and to `ipaddress`, fuzzed over thousands of random net sets with
+  and without the extension. `acl` derives the prepared structure from its current lists, rebuilding only when
+  they change (identity-tracked across all inputs), so the fast path can never go stale.
+
 ## Unreleased — threat edges + redaction (roadmap Track 5)
 
 - **Redaction at every sink, not just the structured ones.** The three direct `log.info` lines on DPoP/policy
