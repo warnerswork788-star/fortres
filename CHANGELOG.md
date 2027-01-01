@@ -3,7 +3,15 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
-## Unreleased — atomic single-use consume + stateful auth fuzzing
+## v34 — 2027-01-01
+
+First release to formally capture all work since v32: the five-track hardening roadmap (assurance gates,
+incident-replay suite, distributed-state hardening, module refactor, threat-edge + redaction audit), hybrid
+envelope encryption, the standalone drop-in binary, and the four adoption/assurance workstreams (atomic
+single-use race fix + stateful auth fuzzer, O(log n) CIDR matching, registry publishing + signed checksums,
+shadow-mode replay). Grouped by area below.
+
+### atomic single-use consume + stateful auth fuzzing
 
 - **Atomic single-use `take()` closes a WebAuthn challenge replay race.** The WebAuthn assertion/registration
   challenge was consumed with `exists()` **then** `delete()` — two round trips, so two assertions replayed
@@ -20,7 +28,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 - Store parity now covers `take` (single-use, expiry, and a 16-way concurrent-consume "exactly one winner" check)
   on Memory/SQLite/Redis and through the Guarded breaker.
 
-## Unreleased — incident replay regression suite (roadmap Track 2)
+### incident replay regression suite (roadmap Track 2)
 
 - **`tools/replay_demo.py` is now an incident regression suite.** Alongside the original smuggling / SSRF /
   SCIM-CAE / DPoP / audit-chain scenarios it replays the real findings this project fixed, each a
@@ -29,7 +37,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   counter assertion), Host-header injection, the atomic single-use `claim()` binding, and login/register
   path obfuscation. `tests/test_replay_demo.py` asserts every scenario DEFENDED.
 
-## Unreleased — O(log n) CIDR matching (large allow/block lists)
+### O(log n) CIDR matching (large allow/block lists)
 
 - **`acl` block/allow matching is now O(log n), not a linear scan.** `fastpath.Prepared` pre-reduces a net list
   ONCE (when it changes) to intervals sorted by start with a prefix-max of end; membership and containment each
@@ -43,7 +51,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   and without the extension. `acl` derives the prepared structure from its current lists, rebuilding only when
   they change (identity-tracked across all inputs), so the fast path can never go stale.
 
-## Unreleased — threat edges + redaction (roadmap Track 5)
+### threat edges + redaction (roadmap Track 5)
 
 - **Redaction at every sink, not just the structured ones.** The three direct `log.info` lines on DPoP/policy
   denials now run the request path through `redact.text()` like the structured sinks (SIEM, OpenTelemetry,
@@ -58,7 +66,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   fast-path and the pure-Python fallback agree byte-for-byte (3,000-case randomized parity, version isolation).
   These are exercised by the existing egress/rebind/fastpath suites — documented here as the audit's outcome.
 
-## Unreleased — envelope encryption (AES-256-GCM + RSA-4096-OAEP)
+### envelope encryption (AES-256-GCM + RSA-4096-OAEP)
 
 - **Hybrid envelope encryption** (`fortress/envelope.py`): encrypt data so only the holder of an RSA
   private key can read it. AES-256-GCM locks the data (authenticated; any tamper is rejected), RSA-OAEP
@@ -68,7 +76,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   <pubkey>` / `open ... --key <privkey>` for confidential evidence/audit exports. See `docs/ENCRYPTION.md`.
   (Confidential identity cookies and at-rest payload encryption build on the same primitive next.)
 
-## Unreleased — adoption: registry publishing + signed binary checksums
+### adoption: registry publishing + signed binary checksums
 
 - **One-command installs are now a tag away.** `publish-packages.yml` publishes the middleware clients on a
   `v*` tag -- PyPI via OIDC trusted publishing (no stored token) and npm with build provenance -- each job
@@ -81,7 +89,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 - New `docs/PUBLISHING.md` (per-registry setup + verification); README points at it. All actions pinned to
   commit SHAs; no runtime code changed.
 
-## Unreleased — continuous assurance (roadmap Track 1)
+### continuous assurance (roadmap Track 1)
 
 - **Cross-backend store parity test.** One spec runs against Memory, SQLite and Redis (and through the
   `Guarded` breaker), asserting identical `get`/`set`/`incr`/`add`/`claim`/`multi`/TTL and single-use
@@ -96,7 +104,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   optional-dep test skips inflate survivors); run on demand with
   `python tools/mutate.py --all --files fortress/policy.py,fortress/dpop.py,fortress/egress.py,fortress/breach.py`.
 
-## Unreleased — distributed-state hardening (roadmap Track 3)
+### distributed-state hardening (roadmap Track 3)
 
 - **Bounded-staleness / split-brain guarantees locked by tests** (`tests/test_distributed_state.py`): a CAE
   revocation is key-rotation-safe (survives a SERVER_SECRET rotation -- the v31 un-revoke bug), bounded by
@@ -108,7 +116,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   slots and starve other tenants. Complements the existing per-identity cap and per-tenant upstream pools;
   control-plane/auth routes are served by Fortress directly and never touch the upstream pool.
 
-## Unreleased — shadow-mode replay + repo navigation
+### shadow-mode replay + repo navigation
 
 - **`tools/shadow_replay.py`:** replay a captured request log through the gate in `SHADOW_MODE` and get a
   per-request would-allow / would-block / would-step-up report -- with the same secret/PII redaction as the
@@ -121,7 +129,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   (`tests/`, `attacks/`, `fuzz/`, `tools/`). QUICKSTART gains a *Try your settings safely first* section
   (live `SHADOW_MODE` canary + the offline replay).
 
-## Unreleased — module refactor (roadmap Track 4)
+### module refactor (roadmap Track 4)
 
 - **`stores.py` split for reviewability (no behavior change).** The 538-line module is now a 104-line public
   aggregator: `stores_base.py` holds `StoreBase`/`StoreDown`/`PROTECTED_PREFIXES`, `stores_backends.py` holds
@@ -140,7 +148,7 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   module globals -- `COOKIE_SECURE`, `TRUSTED`, `BAN_CACHE`, the keyring -- so a mechanical move would risk
   silently breaking those bindings for a cosmetic-only gain; deferred to a globals-to-config change).
 
-## Unreleased — standalone binary (drop-in, no runtime)
+### standalone binary (drop-in, no runtime)
 
 - **Fortress now ships as a single self-contained executable** (`fortress_main.py` + `fortress.spec`, frozen with
   PyInstaller). No Python, virtualenv or container needed on the host: drop the binary on any supported platform
