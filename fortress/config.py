@@ -250,6 +250,17 @@ AGENT_PASSPORT_HEADER = (os.getenv("AGENT_PASSPORT_HEADER", "x-fortress-agent").
                          or "x-fortress-agent")
 AGENT_BUDGET_DAY = _int("AGENT_BUDGET_DAY", 0, 0)
 
+# Access portal (ZTNA app launcher): APPS is a JSON array of applications the signed-in user may be entitled to
+# reach -- [{"name","url","description"?,"require"?{groups/roles/emails/domains/authenticated}}]. The portal at
+# SEC/apps shows each user only the apps their identity satisfies (same rule engine as per-route policy). Off
+# (404) unless APPS is set. See docs/ACCESS_PORTAL.md.
+try:
+    APPS = json.loads(os.getenv("APPS", "") or "[]")
+    if not isinstance(APPS, list) or not all(isinstance(a, dict) and a.get("name") and a.get("url") for a in APPS):
+        raise ValueError('APPS must be a JSON array of {"name","url", optional "description"/"require"}')
+except ValueError as e:
+    sys.exit("APPS: %s" % e)
+
 # CAE step-up: on these high-sensitivity routes an OIDC identity older than CAE_FRESH_SECONDS must re-verify at
 # the IdP before the route is served, so a claims change bounds to the budget instead of the cookie TTL (async
 # revocation is already per-request). OFF unless CAE_STEPUP_PATHS is set. See docs/CAE.md.
