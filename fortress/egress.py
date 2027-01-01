@@ -15,89 +15,37 @@ This guard:
 Hostnames are resolved and **every** resolved IP is checked (a name that resolves to a metadata/blocked address
 is refused). This is best-effort SSRF hardening at configuration time; it is not a substitute for network egress
 rules on the host, which remain the authoritative control.
+
+The screening logic itself lives in the dependency-free :mod:`fortress.ssrfguard` library (so any program can
+reuse it); this module binds it to Fortress's ``EGRESS_ALLOW`` configuration and adds connect-time DNS-rebinding
+pinning for the gateway.
 """
 import asyncio
 import ipaddress
-import socket
 import time
 from urllib.parse import urlsplit
 
+from . import ssrfguard
 from .config import EGRESS_ALLOW
+from .ssrfguard import EgressBlocked  # noqa: F401 - re-exported: callers catch egress.EgressBlocked
 
+# The always-blocked set and the IP-screening primitives live in ssrfguard; alias them here so this module and its
+# tests keep the same names, and so the gateway and the standalone library can never screen differently.
+_METADATA_HOSTS = ssrfguard.METADATA_HOSTS
+_BLOCK_NETS = ssrfguard.BLOCK_NETS
+_NAT64 = ssrfguard.NAT64
+_candidates = ssrfguard.candidates
+_blocked_ip = ssrfguard.blocked_ip
+_resolve = ssrfguard.resolve
 
-class EgressBlocked(Exception):
-    """Raised at connect time when a host resolves to a forbidden (link-local / metadata) address."""
-
-# Always refused, regardless of the allowlist.
-_METADATA_HOSTS = {"metadata.google.internal", "metadata"}
-_BLOCK_NETS = [
-    ipaddress.ip_network("169.254.0.0/16"),     # IPv4 link-local incl. 169.254.169.254 (AWS/GCP/Azure metadata)
-    ipaddress.ip_network("fe80::/10"),          # IPv6 link-local
-    ipaddress.ip_network("fd00:ec2::/32"),      # AWS IMDS over IPv6
-]
-
-
-def _parse_allow():
-    hosts, nets = set(), []
-    for item in EGRESS_ALLOW:
-        try:
-            nets.append(ipaddress.ip_network(item, strict=False))
-        except ValueError:
-            hosts.add(item.lower())
-    return hosts, nets
-
-
-_ALLOW_HOSTS, _ALLOW_NETS = _parse_allow()
-
-
-def _resolve(host):
-    """All IPs a host resolves to (the host itself if it is already a literal IP). Empty on failure."""
-    try:
-        return [ipaddress.ip_address(host)]
-    except ValueError:
-        pass
-    try:
-        return [ipaddress.ip_address(ai[4][0]) for ai in socket.getaddrinfo(host, None)]
-    except (socket.gaierror, OSError, ValueError, UnicodeError):
-        return []
-
-
-_NAT64 = ipaddress.ip_network("64:ff9b::/96")      # well-known NAT64 prefix: last 32 bits are the real IPv4
-
-
-def _candidates(ip):
-    """The address plus any IPv4 it embeds -- so an IPv4-mapped (::ffff:169.254.169.254), 6to4, or NAT64
-    (64:ff9b::169.254.169.254) address can't smuggle a blocked v4 destination past the v6 checks."""
-    out = [ip]
-    v4 = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
-    if v4 is not None:
-        out.append(v4)
-    elif ip.version == 6 and ip in _NAT64:
-        out.append(ipaddress.ip_address(int(ip) & 0xFFFFFFFF))
-    return out
-
-
-def _blocked_ip(ip):
-    return any(c in n for c in _candidates(ip) for n in _BLOCK_NETS)
+_ALLOW_HOSTS, _ALLOW_NETS = ssrfguard.parse_allow(EGRESS_ALLOW)
 
 
 def check(url):
-    """Return (ok, reason) for an outbound destination URL. ok=False means Fortress must not connect there."""
+    """Return (ok, reason) for an outbound destination URL. ok=False means Fortress must not connect there. The
+    always-blocked metadata/link-local set is enforced first; EGRESS_ALLOW (if set) is then required."""
     host = (urlsplit(url).hostname or "").lower().rstrip(".")      # trailing dot ("metadata.google.internal.") too
-    if not host:
-        return False, "no host"
-    if host in _METADATA_HOSTS:
-        return False, "cloud metadata endpoint refused"
-    ips = _resolve(host)
-    if any(_blocked_ip(ip) for ip in ips):
-        return False, "link-local / metadata address refused"
-    if _ALLOW_HOSTS or _ALLOW_NETS:
-        if host in _ALLOW_HOSTS:
-            return True, "allowlisted host"
-        if ips and all(any(ip in n for n in _ALLOW_NETS) for ip in ips):
-            return True, "allowlisted network"
-        return False, "not in EGRESS_ALLOW"
-    return True, "ok"
+    return ssrfguard.decide(host, _resolve(host) if host else [], _ALLOW_HOSTS, _ALLOW_NETS, "EGRESS_ALLOW")
 
 
 def enabled():

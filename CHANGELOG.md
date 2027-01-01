@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **SSRF/egress guard is now a standalone library + a screening sidecar proxy.** The outbound-destination
+  screening moved into a dependency-free `fortress/ssrfguard.py` any app can import (`check(url, allow=...)` →
+  `(ok, reason)`; always refuses cloud-metadata/link-local through IPv4-mapped/NAT64/integer spellings). `egress.py`
+  now binds that same library to `EGRESS_ALLOW` (identical behaviour — one source of truth, so the gateway and the
+  library can't drift). New sidecar `fortress egress-proxy` screens any client's egress (HTTPS via CONNECT, plain
+  HTTP via absolute-form) *before* connecting — point `HTTPS_PROXY` at it. See `docs/SSRF_GUARD.md`.
 - **Standalone authorization API / PDP (`fortress/authz.py`): ask Fortress "may this subject do this action on
   this resource?" over HTTP.** `POST /.fortress/authz` (Bearer `AUTHZ_TOKEN`) with `{resource, action, subject}`
   returns `{allow, reason, shadow}`, decided by the **same** policy engine and `POLICY_FILE` the gate enforces —
