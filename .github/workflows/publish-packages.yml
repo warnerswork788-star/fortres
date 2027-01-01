@@ -1,0 +1,53 @@
+name: publish-packages
+# Publish the drop-in middleware clients to their registries on a v* tag. Each job is INERT until you turn it on
+# with a repository variable (Settings -> Secrets and variables -> Actions -> Variables) AND complete the
+# registry-side setup documented in docs/PUBLISHING.md -- so this workflow is safe to merge before any of that
+# exists. PyPI uses OIDC trusted publishing (no stored token); npm uses provenance + a token secret.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pypi:
+    # Enable with repo variable PUBLISH_PYPI=1 after registering this repo as a PyPI trusted publisher for the
+    # `fortres-middleware` project (workflow: publish-packages.yml).
+    if: vars.PUBLISH_PYPI == '1'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write          # PyPI trusted publishing (OIDC) -- no API token stored anywhere
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Build sdist + wheel
+        working-directory: integrations
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - uses: pypa/gh-action-pypi-publish@6733eb7d741f0b11ec6a39b58540dab7590f9b7d   # v1.14.0
+        with:
+          packages-dir: integrations/dist
+
+  npm:
+    # Enable with repo variable PUBLISH_NPM=1 and secret NPM_TOKEN (an automation token for the `fortres-middleware`
+    # package). --provenance attaches a signed build-provenance attestation (needs id-token: write).
+    if: vars.PUBLISH_NPM == '1'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write          # npm provenance
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903   # v6.0.0
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish with provenance
+        working-directory: integrations
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

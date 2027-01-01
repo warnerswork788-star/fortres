@@ -319,8 +319,10 @@ project, or install it as a package:
 | Ruby | `gem 'fortres-middleware', git: 'https://github.com/warnerswork788-star/fortres', glob: 'integrations/*.gemspec'` | `require 'fortress_rack'` |
 | Java | `mvn -f integrations/java/pom.xml install` | `io.github.warnerswork788-star:fortres-middleware` |
 
-Every package is built, installed into an empty project and loaded in CI (`packages` job). They are not on
-PyPI, npm, Packagist, RubyGems or Maven Central yet; once they are, the usual one-word install works.
+Every package is built, installed into an empty project and loaded in CI (`packages` job). The registry publish
+plumbing is in place — `publish-packages.yml` (PyPI trusted publishing + npm provenance) plus cosign-signed
+`SHA256SUMS` for the binaries — but inert until a maintainer enables it per registry; see
+[docs/PUBLISHING.md](docs/PUBLISHING.md). Until then, the copy-in / git install above is the way.
 
 Run Fortress next to your app; it never needs a public port:
 

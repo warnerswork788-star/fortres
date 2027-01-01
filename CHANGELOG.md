@@ -68,6 +68,19 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
   <pubkey>` / `open ... --key <privkey>` for confidential evidence/audit exports. See `docs/ENCRYPTION.md`.
   (Confidential identity cookies and at-rest payload encryption build on the same primitive next.)
 
+## Unreleased — adoption: registry publishing + signed binary checksums
+
+- **One-command installs are now a tag away.** `publish-packages.yml` publishes the middleware clients on a
+  `v*` tag -- PyPI via OIDC trusted publishing (no stored token) and npm with build provenance -- each job
+  inert until a maintainer opts in with a repo variable (`PUBLISH_PYPI` / `PUBLISH_NPM`) and completes the
+  registry-side setup. RubyGems (trusted publishing), Packagist (webhook), Go (tag-only) and Maven Central
+  (manual) are documented with ready-to-paste steps.
+- **Signed binary checksums.** `release-binaries.yml` now emits one `SHA256SUMS` over every built binary and
+  cosign-signs it keyless (Sigstore/Fulcio via GitHub OIDC), so operators can `cosign verify-blob` + `sha256sum --check`
+  a download without trusting a shared key.
+- New `docs/PUBLISHING.md` (per-registry setup + verification); README points at it. All actions pinned to
+  commit SHAs; no runtime code changed.
+
 ## Unreleased — continuous assurance (roadmap Track 1)
 
 - **Cross-backend store parity test.** One spec runs against Memory, SQLite and Redis (and through the
