@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Usage-metering & billing API: meter a tenant's OWN business metrics, not just gateway requests.** A trusted
+  backend POSTs `{tenant, metric, quantity}` to `/.fortress/meter` (Bearer `METER_TOKEN`); Fortress aggregates
+  each metric per-tenant per-period in the same tenant-isolated store behind quota, and `GET
+  /.fortress/admin/billing` returns costed per-tenant line items using a `RATE_CARD` (`{metric: price_per_unit}`).
+  New `metering.record/usage_of/metrics_snapshot/cost/billing`; request metering unchanged. Multi-tenant only.
+  See `docs/USAGE_METERING.md`.
 - **Runtime compliance attestation (`fortress attest`): a signed snapshot of what a live deployment actually
   enforces.** Where the evidence bundle attests to the *code* at build time, this attests to the *running*
   process: which controls are enabled (SSO, MFA, per-route authz, the PDP, agent governance, audit chain, egress
