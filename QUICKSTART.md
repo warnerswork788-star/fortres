@@ -140,6 +140,24 @@ Run Fortress next to your app as in B, with `FORWARD_AUTH=nginx TRUSTED_PROXIES=
 
 ---
 
+## Try your settings safely first (shadow mode)
+
+Before you turn on the stricter protections (a new policy, proof-of-work, the AI-scraper trap, tighter rate
+limits), you can see **what Fortress _would_ do without actually blocking anyone**:
+
+- **Live canary:** set `SHADOW_MODE=true`. Fortress evaluates every request and logs `shadow: would block ...`
+  (with secrets/PII redacted) and a `fortress_shadow_allowed_total` metric, but lets the request through. Safety
+  refusals (malformed/smuggling, store-down) are still enforced. Turn it off to actually protect the app.
+- **Offline replay:** run a captured request log through the gate with your candidate settings and get a
+  per-request "would allow / would block / would step-up" report, without touching your real backend:
+
+  ```bash
+  SERVER_SECRET=... <your candidate settings> python tools/shadow_replay.py capture.jsonl
+  ```
+
+  Each capture line is `{"method","path","headers","ip"}` or a bare `GET /path`. Great for deciding whether a new
+  rule is too aggressive before you ship it.
+
 ## Must-do checklist before going live
 
 - [ ] Your app can only be reached through Fortress: no public port, or bound to `127.0.0.1`.
