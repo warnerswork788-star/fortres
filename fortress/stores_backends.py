@@ -74,6 +74,13 @@ class MemoryStore(StoreBase):
         self.d[key] = (1, time.time() + ttl)
         return True
 
+    async def take(self, key):
+        """Atomic single-use CONSUME: delete the key and return whether it was present (and unexpired). The read
+        and the delete are one synchronous step with no await between them, so two coroutines can never both
+        consume the same key -- unlike exists()+delete(), where both could pass the exists() check first."""
+        v = self.d.pop(key, None)
+        return bool(v and v[1] > time.time())
+
     async def delete(self, key):
         self.d.pop(key, None)
 
@@ -143,6 +150,11 @@ class RedisStore(StoreBase):
 
     async def add(self, key, ttl):
         return bool(await self.r.set(key, 1, ex=ttl, nx=True))
+
+    async def take(self, key):
+        """Atomic single-use consume: DEL returns the number of keys removed (0 or 1), so the first caller to
+        take a live key gets True and every concurrent/replayed caller gets False -- in one atomic command."""
+        return bool(await self.r.delete(key))
 
     async def claim(self, key, value, ttl):
         async with self.r.pipeline(transaction=True) as p:      # SET NX + GET, atomically
@@ -362,6 +374,12 @@ class SqliteStore(_Sqlite, StoreBase):
             c.execute("INSERT OR IGNORE INTO kv VALUES(?,?,?)", (key, value, now + ttl))
             return c.execute("SELECT val FROM kv WHERE key=?", (key,)).fetchone()[0]
         return await self._run(f)
+
+    async def take(self, key):
+        """Atomic single-use consume: DELETE ... returns rowcount, so only the transaction that actually removed
+        a live row sees 1. An expired row (exp<=now) does not match, i.e. counts as already gone."""
+        now = time.time()
+        return await self._run(lambda c: c.execute("DELETE FROM kv WHERE key=? AND exp>?", (key, now)).rowcount > 0)
 
     async def delete(self, key):
         await self._run(lambda c: c.execute("DELETE FROM kv WHERE key=?", (key,)))

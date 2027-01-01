@@ -21,7 +21,7 @@ class Guarded:
     namespaced to the tenant bound on the current request. The namespacing lives at this single choke point, so
     every call site (bans, limits, sessions, challenges, ACLs, ...) is isolated with no change of its own; when
     no tenant is bound (single-tenant, the default) the prefix is "" and keys are untouched."""
-    _KEYED = frozenset(("incr", "get", "set", "exists", "add", "claim", "delete", "scan"))
+    _KEYED = frozenset(("incr", "get", "set", "exists", "add", "claim", "take", "delete", "scan"))
 
     def __init__(self, inner):
         self.i = inner

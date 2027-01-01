@@ -130,6 +130,42 @@ def test_replayed_assertion_is_rejected():
     asyncio.run(go())
 
 
+def test_concurrent_assertion_replay_is_rejected():
+    """Two identical assertions arriving CONCURRENTLY must not both be accepted. The challenge single-use is an
+    atomic take(), so exactly one wins -- with the old exists()+delete() consume, both coroutines could pass the
+    exists() check before either delete() ran, and the replayed assertion was accepted twice."""
+    import asyncio
+
+    async def go():
+        key = SoftKey()
+        await _enroll(key)
+        a_opts = await W.options("sid")
+        assertion = json.dumps(key.get(_challenge(a_opts)))
+        res = await asyncio.gather(W.verify("sid", assertion), W.verify("sid", assertion))
+        assert sum(1 for r in res if r) == 1, res          # exactly one accepted, not both
+    asyncio.run(go())
+
+
+def test_store_down_makes_verify_refuse(monkeypatch):
+    """If the single-use guard can't be consulted, verify must not silently accept: take() raising StoreDown
+    propagates so the caller fails closed (same contract exists() had)."""
+    import asyncio
+    from fortress import stores
+
+    async def go():
+        key = SoftKey()
+        await _enroll(key)
+        a_opts = await W.options("sid")
+        assertion = json.dumps(key.get(_challenge(a_opts)))
+
+        async def boom(_k):
+            raise stores.StoreDown("store down")
+        monkeypatch.setattr(W.store, "take", boom)
+        with pytest.raises(stores.StoreDown):
+            await W.verify("sid", assertion)
+    asyncio.run(go())
+
+
 def test_unknown_credential_is_rejected():
     import asyncio
 

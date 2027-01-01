@@ -108,10 +108,9 @@ async def verify(sid, credential_json):
         METRICS.inc("fortress_webauthn_total", result="bad")
         return False
     key = "wa:ch:%s:%s" % (sid, challenge_b64)
-    if not await store.exists(key):                 # unknown / expired / already spent for this session
-        METRICS.inc("fortress_webauthn_total", result="replayed")
-        return False
-    await store.delete(key)                         # single-use
+    if not await store.take(key):                   # atomic single-use consume: the first of N concurrent
+        METRICS.inc("fortress_webauthn_total", result="replayed")   # requests wins, replays lose -- exists()+
+        return False                                # delete() let two assertions both pass the check first
     pub = _CREDS.get(cid)
     if pub is None:                                 # not an allowlisted authenticator
         METRICS.inc("fortress_webauthn_total", result="unknown-cred")
@@ -156,9 +155,8 @@ async def register_verify(sid, credential_json):
     except Exception:
         return None
     key = "wa:rch:%s:%s" % (sid, challenge_b64)
-    if not await store.exists(key):
+    if not await store.take(key):                   # atomic single-use consume (see verify())
         return None
-    await store.delete(key)
     try:
         res = verify_registration_response(
             credential=credential_json if isinstance(credential_json, str) else json.dumps(cred),

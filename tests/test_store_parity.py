@@ -99,6 +99,13 @@ def test_core_primitive_parity(kind):
         assert await s.claim(p + "k", 222, 30) == 111
         assert await s.claim(p + "k", 333, 30) == 111
 
+        # take() is an atomic single-use CONSUME: present -> True and gone; a repeat -> False; absent -> False
+        await s.set(p + "t", 30)
+        assert await s.take(p + "t") is True
+        assert await s.take(p + "t") is False
+        assert await s.exists(p + "t") is False
+        assert await s.take(p + "absent") is False
+
         # multi(): ("x",key)->bool exists, ("g",key)->int value, ("i",key,ttl,amount)->int incr, in order
         out = await s.multi([("x", p + "a"), ("x", p + "absent"), ("g", p + "c"), ("i", p + "m", 30, 3)])
         assert out[0] is True and out[1] is False and out[2] == 7 and out[3] == 3
@@ -127,6 +134,27 @@ def test_ttl_expiry_parity(kind):
         assert await s.exists(p + "e") is False
         assert await s.get(p + "e") == 0
         assert await s.add(p + "re", 30) is True
+        assert await s.take(p + "e") is False       # take on an expired key counts as already gone
+    try:
+        _run(spec())
+    finally:
+        _run(_cleanup(s, p))
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_take_atomic_single_use_under_concurrency(kind):
+    """take() must be an ATOMIC consume on every backend: N concurrent takes of one live key yield EXACTLY ONE
+    winner. This is the invariant the WebAuthn challenge single-use now relies on -- exists()+delete() did NOT
+    hold it (all N could pass exists() before any delete() ran), which let a replayed assertion be accepted
+    more than once under a race."""
+    s = _make(kind)
+    p = _ns()
+
+    async def spec():
+        await s.set(p + "once", 30)
+        res = await asyncio.gather(*[s.take(p + "once") for _ in range(16)])
+        assert sum(1 for r in res if r) == 1, res
+        assert await s.exists(p + "once") is False
     try:
         _run(spec())
     finally:
@@ -145,6 +173,8 @@ def test_parity_through_guarded_breaker(kind):
         assert await g.claim(p + "c", 7, 30) == 7
         assert await g.claim(p + "c", 9, 30) == 7
         assert await g.incr(p + "i", 30) == 1 and await g.incr(p + "i", 30) == 2
+        await g.set(p + "t", 30)
+        assert await g.take(p + "t") is True and await g.take(p + "t") is False   # atomic consume via the wrapper
     try:
         _run(spec())
     finally:
