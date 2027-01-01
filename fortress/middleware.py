@@ -11,7 +11,7 @@ import time
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from starlette.datastructures import MutableHeaders
 from urllib.parse import unquote, urlsplit
-from .config import (ADMIN_PATH, SCIM_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
+from .config import (ADMIN_PATH, AUTHZ_PATH, AUTHZ_TOKEN, SCIM_PATH, ALLOWED_HOSTS, ALLOWED_METHODS, APPEAL_PATHS, AUTH_RATE_MAX, BODY_TIMEOUT, CL_RE,
     COOKIE_NAME, CTRL, FAIL_OPEN, FORCED_RATE_MAX, FORWARD_AUTH, GATEWAY, GATEWAY_MAX_BODY, GATEWAY_METHODS, SHADOW_MODE,
     GATEWAY_SECRET, GLOBAL_RATE_MAX, HEALTH, HONEYPOTS, HONEY_PREFIXES, MAX_BODY, MAX_HEADER_BYTES, MAX_URL_BYTES,
     METRICS_PATH, MULTI_TENANT, NO_DUPLICATES, OVERLOAD_CEILING, OVERLOAD_IP_MAX, PUBLIC, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, READY, SEC,
@@ -54,6 +54,7 @@ from . import risk as _risk
 from . import crawlers as _crawlers
 from .crawlers import (crawler_claim, verified_crawler)
 from . import agents as _agents
+from .authz import authz as _authz
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
 from .admin_api import (_in_nets, admin)
 from . import apikeys
@@ -783,6 +784,11 @@ class Fortress:
                 return await PlainTextResponse(METRICS.render(_gauges()), headers={"Cache-Control": "no-store"},
                                                media_type="text/plain; version=0.0.4")(scope, receive, send_w)
             # wrong or missing token: an ordinary request, judged by the gate like any other (strikes, bans)
+        if AUTHZ_TOKEN and scope["path"] == AUTHZ_PATH and scope["method"] == "POST":
+            auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
+            if hmac.compare_digest(auth, ("Bearer " + AUTHZ_TOKEN).encode()):
+                return await _authz(scope, receive, send_w)
+            # wrong or missing token: an ordinary request, judged by the gate like any other
         if ADMIN_TOKEN and scope["path"].startswith(ADMIN_PATH):
             auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), b"")
             if hmac.compare_digest(auth, ("Bearer " + ADMIN_TOKEN).encode()):

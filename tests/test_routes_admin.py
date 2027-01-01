@@ -1,6 +1,7 @@
 """Edges of the verification routes, the built-in app's routes and the admin API: every field check, age, size and
 count limit at its exact boundary."""
 import asyncio
+import itertools
 import json
 import os
 import random
@@ -16,8 +17,15 @@ from fortress import helpers as FH  # noqa: E402
 from fortress import routes as FR  # noqa: E402
 
 
+_IP_SEQ = itertools.count()
+
+
 def new_ip():
-    return "10.75.%d.%d" % (random.randrange(250), random.randrange(1, 250))
+    # Unique per call. This was random 10.75.x.x, which could collide within the 60s strike TTL and make the
+    # exact strike-count assertions below flaky under the persistent stores (sqlite/redis) -- a random two-test
+    # collision read as 4 strikes where 2 was asserted. A monotonic counter never collides.
+    n = next(_IP_SEQ)
+    return "10.%d.%d.%d" % (n // 64516 % 256, n // 254 % 256, 1 + n % 254)
 
 
 def strikes(ip):

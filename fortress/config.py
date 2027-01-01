@@ -410,6 +410,8 @@ READY = SEC + "/readyz" if EDGE else "/readyz"    # readiness (store reachable),
 ADMIN_PATH = SEC + "/admin/"             # admin API: ADMIN_TOKEN + ADMIN_NETWORKS
 SCIM_PATH = (os.getenv("SCIM_PATH", SEC + "/scim/v2").strip() or SEC + "/scim/v2").rstrip("/")  # SCIM 2.0 receiver
 METRICS_PATH = SEC + "/metrics"           # served only with METRICS_TOKEN, to a scraper presenting it
+AUTHZ_PATH = SEC + "/authz"               # standalone authorization API (PDP): served only with AUTHZ_TOKEN
+AUTHZ_TOKEN = os.getenv("AUTHZ_TOKEN", "").strip()    # enables the PDP endpoint (needs a POLICY_FILE loaded too)
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
 PUBLIC = _OWN | {HEALTH, READY} | (set() if EDGE else {"/", "/robots.txt"})
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).

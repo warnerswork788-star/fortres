@@ -5,6 +5,13 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Standalone authorization API / PDP (`fortress/authz.py`): ask Fortress "may this subject do this action on
+  this resource?" over HTTP.** `POST /.fortress/authz` (Bearer `AUTHZ_TOKEN`) with `{resource, action, subject}`
+  returns `{allow, reason, shadow}`, decided by the **same** policy engine and `POLICY_FILE` the gate enforces —
+  so the gateway and the PDP can never drift. Shadow rules are surfaced; every decision is audited
+  (`type: authz`); a missing/wrong token falls through to the gate like the admin/metrics endpoints; `503` when no
+  policy is loaded. Turns the per-route gateway policy into an authorization layer other services call. Off unless
+  `AUTHZ_TOKEN` is set. See `docs/AUTHZ.md`.
 - **Agent governance (`fortress/agents.py`): treat AI crawlers, partner automation and LLM agents as a
   first-class identity with a budget, not an anonymous request to block.** An agent is recognised by a signed
   **passport** (HMAC over id + expiry on the session keyring, so it is tenant-bound and survives key rotation;
