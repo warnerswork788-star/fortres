@@ -94,6 +94,7 @@ async def admin(scope, receive, send, admin_ip):
        POST allow  {"cidr": "...", "ttl": ...}
        POST remove {"list": "block"|"allow", "cidr": "..."}
        GET  usage[?period=day|month]      -> per-tenant request counts (multi-tenant billing export)
+       GET  billing[?period=day|month]    -> per-tenant usage x RATE_CARD -> costed line items
        GET  selfcheck                     -> component health self-diagnosis (200 healthy / 503 degraded)
        GET  attest                         -> signed runtime compliance attestation (controls + audit-chain)
        GET  tenants                        -> list tenants (no secrets); POST tenant / tenant-remove to manage"""
@@ -266,6 +267,15 @@ async def admin(scope, receive, send, admin_ip):
             want = parse_qs(scope.get("query_string", b"").decode("latin1")).get("period", ["month"])[0]
             period = want if want in ("day", "month") else "month"
             return await reply(200, {"period": period, "usage": await metering.snapshot(tenancy.registry, period)})
+        if action == "billing" and method == "GET":
+            # Costed export: per-tenant usage for every rate-card metric (plus `req`), with a cost computed from
+            # RATE_CARD. The invoicing pipeline polls this; custom metrics are reported via POST /.fortress/meter.
+            from . import metering
+            from .config import RATE_CARD
+            want = parse_qs(scope.get("query_string", b"").decode("latin1")).get("period", ["month"])[0]
+            period = want if want in ("day", "month") else "month"
+            rows = await metering.billing(tenancy.registry, period, RATE_CARD) if MULTI_TENANT else {}
+            return await reply(200, {"period": period, "rates": RATE_CARD, "billing": rows})
         if method != "POST":
             return await reply(405, {"detail": "Method not allowed."})
         if action == "cae-revoke":

@@ -412,6 +412,16 @@ SCIM_PATH = (os.getenv("SCIM_PATH", SEC + "/scim/v2").strip() or SEC + "/scim/v2
 METRICS_PATH = SEC + "/metrics"           # served only with METRICS_TOKEN, to a scraper presenting it
 AUTHZ_PATH = SEC + "/authz"               # standalone authorization API (PDP): served only with AUTHZ_TOKEN
 AUTHZ_TOKEN = os.getenv("AUTHZ_TOKEN", "").strip()    # enables the PDP endpoint (needs a POLICY_FILE loaded too)
+# Usage-metering ingestion API (multi-tenant): a trusted backend POSTs its own business metrics (tokens, jobs,
+# GB, ...) to METER_PATH with METER_TOKEN; RATE_CARD {metric: price_per_unit} drives the costed billing export.
+METER_PATH = SEC + "/meter"
+METER_TOKEN = os.getenv("METER_TOKEN", "").strip()
+try:
+    RATE_CARD = json.loads(os.getenv("RATE_CARD", "") or "{}")
+    if not isinstance(RATE_CARD, dict):
+        raise ValueError("RATE_CARD must be a JSON object {metric: price_per_unit}")
+except ValueError as e:
+    sys.exit("RATE_CARD: %s" % e)
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
 PUBLIC = _OWN | {HEALTH, READY} | (set() if EDGE else {"/", "/robots.txt"})
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).

@@ -16,10 +16,18 @@ fail-closed/fail-open behaviour via the caller.
 """
 from __future__ import annotations
 
+import string
 import time
 
 from .stores import StoreDown, store
 from . import tenancy
+
+_METRIC_OK = set(string.ascii_lowercase + string.digits + "_-.")
+
+
+def _ok_metric(m):
+    """A usage metric name is lowercase [a-z0-9_-.] up to 64 chars -- no ':' so it can't break the store key."""
+    return bool(m) and len(m) <= 64 and all(c in _METRIC_OK for c in m)
 
 # counters are kept well past their period so a billing run can read a closed period before it is purged
 _DAY_TTL = 45 * 86400
@@ -79,3 +87,73 @@ async def snapshot(registry, period="month", now=None):
         finally:
             tenancy.reset(tok)
     return out
+
+
+# --- arbitrary usage metrics + priced billing -----------------------------------------------------------------
+# count_request/usage above meter gateway REQUESTS. These let the app report its OWN business metrics (tokens,
+# jobs, GB, ...) through Fortress, so one tenant-isolated, auditable usage store backs both rate-limiting and
+# invoicing. A metric is just another `kind` in the meter:<kind>:<bucket> key space the module already uses.
+
+async def record(metric, qty=1, now=None):
+    """Record `qty` units of an arbitrary usage `metric` for the active tenant; returns its running daily total
+    (0 when no tenant is bound or metric/qty is invalid). Fail-open, exactly like count_request."""
+    if tenancy.current() is None or not _ok_metric(metric):
+        return 0
+    try:
+        qty = int(qty)
+    except (TypeError, ValueError):
+        return 0
+    if qty < 1 or qty > 10 ** 9:
+        return 0
+    day, month = _buckets(now)
+    try:
+        n = await store.incr("meter:%s:%s" % (metric, day), _DAY_TTL, qty)
+        await store.incr("meter:%s:m:%s" % (metric, month), _MONTH_TTL, qty)
+        return n
+    except StoreDown:
+        return 0
+
+
+async def usage_of(metric, period="month", now=None):
+    """The active tenant's count for an arbitrary metric over the current day or month."""
+    if tenancy.current() is None or not _ok_metric(metric):
+        return 0
+    day, month = _buckets(now)
+    key = "meter:%s:%s" % (metric, day) if period == "day" else "meter:%s:m:%s" % (metric, month)
+    try:
+        return int(await store.get(key) or 0)
+    except StoreDown:
+        return 0
+
+
+async def metrics_snapshot(registry, metrics, period="month", now=None):
+    """Per-tenant {metric: count} for the given metric list, binding each tenant's namespace in turn."""
+    out = {}
+    for t in registry.tenants:
+        tok = tenancy.use(t)
+        try:
+            out[t.id] = {m: await usage_of(m, period, now) for m in metrics if _ok_metric(m)}
+        finally:
+            tenancy.reset(tok)
+    return out
+
+
+def cost(usage_map, rates):
+    """Sum(qty * unit-price) for a tenant's usage against a rate card {metric: price_per_unit}. Unpriced metrics
+    contribute 0."""
+    total = 0.0
+    for m, q in usage_map.items():
+        try:
+            total += float(q) * float(rates.get(m, 0) or 0)
+        except (TypeError, ValueError):
+            pass
+    return round(total, 6)
+
+
+async def billing(registry, period="month", rates=None, now=None, extra_metrics=()):
+    """Costed per-tenant export: {tenant_id: {"usage": {metric: qty}, "cost": <rate-card total>}}. Bills every
+    metric named in the rate card, plus `req` and any `extra_metrics`."""
+    rates = rates or {}
+    metrics = sorted(set(rates) | {"req"} | {m for m in extra_metrics if _ok_metric(m)})
+    snap = await metrics_snapshot(registry, metrics, period, now)
+    return {tid: {"usage": u, "cost": cost(u, rates)} for tid, u in snap.items()}
