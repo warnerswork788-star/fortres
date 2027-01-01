@@ -5,6 +5,15 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Agent governance (`fortress/agents.py`): treat AI crawlers, partner automation and LLM agents as a
+  first-class identity with a budget, not an anonymous request to block.** An agent is recognised by a signed
+  **passport** (HMAC over id + expiry on the session keyring, so it is tenant-bound and survives key rotation;
+  presented in `AGENT_PASSPORT_HEADER`, minted with `fortress agent passport <id> [days]`) or by a **UA
+  registry** match (`AGENTS` JSON). Once identified, the agent id is put on the request context (visible to
+  policy / logging / metering) and metered against a per-agent daily **budget** (`budget_day` per agent, else
+  `AGENT_BUDGET_DAY`; over budget → 429), reusing the tenant-quota store counters so budgets are tenant-isolated.
+  A recognised, in-budget agent is governed rather than swept up by `AI_SCRAPER_POLICY`. Off unless `AGENTS` or
+  `AGENT_PASSPORT` is set. First of the platform-expansion capabilities. See `docs/AGENTS.md`.
 - **Version is resolved from the release tag, not a hand-edited constant.** `fortress version` now reports, in
   order: `$FORTRESS_VERSION`, a `VERSION` file the release build writes from the git tag (bundled into the
   PyInstaller binary), `git describe` in a source checkout, else `dev`. The release-binaries workflow stamps

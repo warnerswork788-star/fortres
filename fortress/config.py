@@ -235,6 +235,21 @@ except ValueError:
     AI_SCRAPER_TARPIT = 1.0
 AI_SCRAPER_TARPIT = max(0.0, min(AI_SCRAPER_TARPIT, 30.0))
 
+# Agent governance (fortress/agents.py): recognise non-human clients as a first-class identity with a budget,
+# not just a block. AGENTS is a JSON registry {id: {"ua": <substring>, "budget_day": N}}; AGENT_PASSPORT turns on
+# signed bearer passports presented in AGENT_PASSPORT_HEADER; AGENT_BUDGET_DAY is the default per-agent daily cap
+# (0 = unlimited). Off unless AGENTS or AGENT_PASSPORT is set. See docs/AGENTS.md.
+try:
+    AGENTS = json.loads(os.getenv("AGENTS", "") or "{}")
+    if not isinstance(AGENTS, dict):
+        raise ValueError("AGENTS must be a JSON object {id: {...}}")
+except ValueError as e:
+    sys.exit("AGENTS: %s" % e)
+AGENT_PASSPORT = _flag("AGENT_PASSPORT", False)
+AGENT_PASSPORT_HEADER = (os.getenv("AGENT_PASSPORT_HEADER", "x-fortress-agent").strip().lower()
+                         or "x-fortress-agent")
+AGENT_BUDGET_DAY = _int("AGENT_BUDGET_DAY", 0, 0)
+
 # CAE step-up: on these high-sensitivity routes an OIDC identity older than CAE_FRESH_SECONDS must re-verify at
 # the IdP before the route is served, so a claims change bounds to the budget instead of the cookie TTL (async
 # revocation is already per-request). OFF unless CAE_STEPUP_PATHS is set. See docs/CAE.md.
