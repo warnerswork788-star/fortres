@@ -53,6 +53,7 @@ from . import client_integrity as _client_integrity
 from . import risk as _risk
 from . import crawlers as _crawlers
 from .crawlers import (crawler_claim, verified_crawler)
+from . import agents as _agents
 from .gateway import (GATE_PAGE, UpstreamBroke, _is_open, verified_value, _ws_open, foreign_ws_origin, gate_page, proxy, ws_relay)
 from .admin_api import (_in_nets, admin)
 from . import apikeys
@@ -353,9 +354,23 @@ class Fortress:
             await hit(3, "suspicious-pattern")
             return 400, "Bad request."
 
+        # Governed agents (AI crawlers, partner automation, LLM agents): a first-class IDENTITY with a budget, not
+        # an anonymous request to block. A valid passport or a registry UA match yields an agent id that policy /
+        # logging / metering can see and that is metered against a per-agent daily budget. A recognised, in-budget
+        # agent is governed here and skips the block-or-limit scraper handling below; an unknown self-identifying
+        # scraper falls through to AI_SCRAPER_POLICY.
+        if _agents.enabled() and path not in (HEALTH, READY):
+            _agent, _how = _agents.identify(h, ua)
+            if _agent:
+                ctx["agent"] = _agent
+                if await _agents.over_budget(_agent):
+                    METRICS.inc("fortress_agent_total", agent=_agent, action="budget")
+                    return 429, "Agent budget exceeded.", 3600
+                METRICS.inc("fortress_agent_total", agent=_agent, action="ok")
+
         # AI training / RAG scrapers: a distinct, self-identifying policy class (not verified search, not generic
         # bots). Govern on their own terms -- allow / rate-limit / tarpit / block -- per AI_SCRAPER_POLICY.
-        if AI_SCRAPER_POLICY != "off" and path not in (HEALTH, READY):
+        if AI_SCRAPER_POLICY != "off" and not ctx.get("agent") and path not in (HEALTH, READY):
             ai = _crawlers.ai_scraper_claim(ua, AI_SCRAPER_UAS)
             if ai:
                 ctx["ai_scraper"] = ai

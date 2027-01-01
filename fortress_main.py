@@ -15,6 +15,7 @@ Usage:
   fortress verify-anchor <audit.jsonl> <anchors.jsonl>
   fortress evidence <build|verify|check|baseline> [args...]
   fortress policy-check <args...>
+  fortress agent passport <agent-id> [days]
   fortress firewall <args...>
   fortress admin <args...>
 """
@@ -106,6 +107,7 @@ COMMANDS = {
     "verify-anchor": lambda a: _tool("verify_anchor", a),
     "evidence": lambda a: _tool("evidence_bundle", a),
     "policy-check": lambda a: _tool("policy_check", a),
+    "agent": lambda a: _tool("agents", a),
     "firewall": lambda a: _tool("fortress_firewall", a),
     "admin": lambda a: _tool("fortress_admin", a),
 }
