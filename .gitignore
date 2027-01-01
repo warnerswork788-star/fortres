@@ -31,3 +31,4 @@ fortress_accel*.so
 build/
 dist/
 *.manifest
+/VERSION

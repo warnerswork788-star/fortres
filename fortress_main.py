@@ -21,7 +21,45 @@ Usage:
 import os
 import sys
 
-FORTRESS_VERSION = "v35"
+
+def _detect_version():
+    """The running version, resolved rather than hand-maintained, so it can never drift from the release tag:
+      1. ``$FORTRESS_VERSION`` -- explicit override (handy in a container or a test);
+      2. a ``VERSION`` file bundled beside the binary / source -- the release build writes the git tag into it and
+         PyInstaller bundles it, so the frozen executable reports the exact release with no git and no constant;
+      3. ``git describe --tags`` in a source checkout, so dev shows the real tag/commit;
+      4. ``"dev"`` when nothing else is available.
+    (The Docker image carries the tag separately as an OCI ``org.opencontainers.image.version`` label.)"""
+    env = (os.environ.get("FORTRESS_VERSION") or "").strip()
+    if env:
+        return env
+    bases = []
+    meipass = getattr(sys, "_MEIPASS", None)          # PyInstaller unpacks bundled data here
+    if meipass:
+        bases.append(meipass)
+    bases.append(os.path.dirname(os.path.abspath(__file__)))
+    for b in bases:
+        try:
+            with open(os.path.join(b, "VERSION"), encoding="utf-8") as fh:
+                text = fh.read().strip()
+            if text:
+                return text
+        except OSError:
+            continue
+    if not getattr(sys, "frozen", False):             # never shell out from the frozen binary
+        try:
+            import subprocess  # nosec B404 - fixed-argv `git describe`, dev checkout only
+            r = subprocess.run(["git", "describe", "--tags", "--always", "--dirty"],  # nosec B603 B607
+                               cwd=os.path.dirname(os.path.abspath(__file__)),
+                               capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except Exception:   # noqa: BLE001 - git absent or not a checkout
+            return "dev"
+    return "dev"
+
+
+FORTRESS_VERSION = _detect_version()
 
 
 def _env_int(name, default):
@@ -63,7 +101,7 @@ def _tool(module, argv):
 
 COMMANDS = {
     "serve": serve,
-    "version": lambda a: (sys.stdout.write("Fortress %s\n" % FORTRESS_VERSION), 0)[1],
+    "version": lambda a: (sys.stdout.write("Fortress %s\n" % _detect_version()), 0)[1],
     "verify-audit": lambda a: _tool("verify_audit", a),
     "verify-anchor": lambda a: _tool("verify_anchor", a),
     "evidence": lambda a: _tool("evidence_bundle", a),

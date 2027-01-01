@@ -34,6 +34,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install authlib redis webauthn cbor2 cryptography pyinstaller
+      - name: Stamp version from the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: echo "${GITHUB_REF_NAME}" > VERSION   # bundled by fortress.spec -> `fortress version` reports the tag
       - name: Build
         run: pyinstaller --clean -y fortress.spec
       - name: Smoke (POSIX)
