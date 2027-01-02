@@ -17,6 +17,7 @@ Usage:
   fortress policy-check <args...>
   fortress agent passport <agent-id> [days]
   fortress attest <build|verify> [args...]
+  fortress detect <audit.log> [--json]
   fortress egress-proxy [--host H] [--port P] [--allow h,cidr]
   fortress firewall <args...>
   fortress admin <args...>
@@ -111,6 +112,7 @@ COMMANDS = {
     "policy-check": lambda a: _tool("policy_check", a),
     "agent": lambda a: _tool("agents", a),
     "attest": lambda a: _tool("attest", a),
+    "detect": lambda a: _tool("detect", a),
     "egress-proxy": lambda a: _tool("egress_proxy", a),
     "firewall": lambda a: _tool("fortress_firewall", a),
     "admin": lambda a: _tool("fortress_admin", a),
