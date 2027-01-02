@@ -1,0 +1,6 @@
+# Default reviewer for everything. Pair this with a branch-protection rule on `main` that requires a pull request
+# and at least one approving review, so no change (including a maintainer's own) lands unreviewed -- the single
+# biggest mitigation for a small project's bus-factor risk. Add more owners here as the maintainer set grows,
+# e.g. security-sensitive paths:
+#   /fortress/authz.py /fortress/policy.py /fortress/webauthn.py /fortress/dpop.py @security-reviewer
+* @warnerswork788-star

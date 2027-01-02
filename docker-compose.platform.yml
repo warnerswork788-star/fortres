@@ -1,0 +1,52 @@
+# Reference deployment exercising the platform features, not just the gateway. It adds a shared store (Redis) and
+# turns on the authorization API (PDP), the access portal and the usage-metering API so you can try them:
+#
+#   SERVER_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") \
+#   GATEWAY_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))") \
+#   docker compose -f docker-compose.platform.yml up
+#
+#   curl -H 'Host: localhost' http://127.0.0.1:8000/.fortress/healthz
+#   curl -H 'Host: localhost' -H 'Authorization: Bearer demo-authz-token' \
+#        -d '{"resource":"/admin","action":"GET","subject":{"groups":["admins"]}}' \
+#        http://127.0.0.1:8000/.fortress/authz          # -> {"allow":true,...}
+#
+# Only Fortress publishes a port; the app and Redis stay on the private network. Put HTTPS in front of 8000.
+services:
+  fortress:
+    build: .                                            # or: image: ghcr.io/warnerswork788-star/fortres:v37
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SERVER_SECRET: ${SERVER_SECRET:?set SERVER_SECRET}
+      GATEWAY_SECRET: ${GATEWAY_SECRET:?set GATEWAY_SECRET}
+      ALLOWED_HOSTS: localhost
+      UPSTREAM_URL: http://app:80
+      REDIS_URL: redis://redis:6379/0                   # shared store: sessions, rate limits, metering, bans
+      POLICY_FILE: /etc/fortress/policy.json            # per-route Zero-Trust policy (also used by the PDP + portal)
+      AUTHZ_TOKEN: demo-authz-token                     # POST /.fortress/authz  (change me)
+      METER_TOKEN: demo-meter-token                     # POST /.fortress/meter  (multi-tenant only; change me)
+      RATE_CARD: '{"req":0.00001,"tokens":0.000002}'    # priced metrics for GET /.fortress/admin/billing
+      APPS: '[{"name":"Demo app","url":"http://localhost:8000/","description":"the upstream behind the gate"}]'
+      # WEBHOOK_URL: https://hooks.example.com/fortress  # signed decision webhooks (off unless set)
+      # AGENT_PASSPORT: "true"                           # agent governance (mint: fortress agent passport <id>)
+    volumes:
+      - ./examples/reference-policy.json:/etc/fortress/policy.json:ro
+      - fortress-data:/data
+    restart: unless-stopped
+    depends_on:
+      - app
+      - redis
+
+  app:
+    image: nginxdemos/hello                             # stand-in upstream; no "ports:" so it's not exposed
+    expose:
+      - "80"
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]   # ephemeral demo store
+    restart: unless-stopped
+
+volumes:
+  fortress-data:
