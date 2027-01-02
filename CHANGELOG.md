@@ -5,6 +5,11 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Python SDK (`sdk/python`, `pip install fortress-sdk`).** A dependency-free client (stdlib only) for the
+  platform APIs — `FortressClient.authorize()` (PDP) and `.meter()` (usage) — plus `verify_webhook()` and
+  `verify_attestation()` that reproduce the server's HMAC exactly, so receivers can trust decision webhooks and
+  compliance attestations offline. First of the SDK/adoption items. See `docs/SDK.md`.
+
 - **Hardening pass over the platform surfaces.** Added an adversarial + cross-feature suite
   (`tests/test_platform_hardening.py`) targeting the paths unit tests skip: cross-tenant passport forgery,
   PDP↔gate canonicalization parity (a drift there would be an authorization bypass — verified identical), SSRF
