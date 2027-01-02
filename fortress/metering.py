@@ -99,12 +99,8 @@ async def record(metric, qty=1, now=None):
     (0 when no tenant is bound or metric/qty is invalid). Fail-open, exactly like count_request."""
     if tenancy.current() is None or not _ok_metric(metric):
         return 0
-    try:
-        qty = int(qty)
-    except (TypeError, ValueError):
-        return 0
-    if qty < 1 or qty > 10 ** 9:
-        return 0
+    if not isinstance(qty, int) or isinstance(qty, bool) or qty < 1 or qty > 10 ** 9:
+        return 0          # strict int: no silent "5"->5 / 1.5->1 coercion into a billing counter
     day, month = _buckets(now)
     try:
         n = await store.incr("meter:%s:%s" % (metric, day), _DAY_TTL, qty)

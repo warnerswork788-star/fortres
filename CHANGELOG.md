@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Hardening pass over the platform surfaces.** Added an adversarial + cross-feature suite
+  (`tests/test_platform_hardening.py`) targeting the paths unit tests skip: cross-tenant passport forgery,
+  PDP↔gate canonicalization parity (a drift there would be an authorization bypass — verified identical), SSRF
+  encoding variants, audit-chain aggregate integrity, and portal entitlement edges. It found and fixed one issue:
+  the usage-metering `record()`/ingest path **coerced** `"5"→5` and `1.5→1` into the billing counter; quantities
+  are now a strict `int` (bool/float/string rejected), so a billing count can't be silently coerced or truncated.
 - **Project & release hygiene.** Added `.github/CODEOWNERS` and `CONTRIBUTING.md`; a `release-guard` workflow that
   fails a `v*` tag which is not the tip of `main` — closing the tag-on-wrong-commit class — plus `RELEASING.md`;
   and `docker-compose.platform.yml` + `docs/REFERENCE_DEPLOY.md`, a Redis-backed reference stack that exercises
