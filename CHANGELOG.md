@@ -5,6 +5,17 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Pen-test suite now attacks the platform surfaces (`attacks/run_attacks.py`, `PHASES=platform`).** 29 new
+  adversarial checks against a live multi-tenant gateway exercise the AI gateway (token gate, model allowlist,
+  prompt-injection block, server-side provider-key injection with the caller's token never forwarded, oversized
+  body, method), usage metering (strict non-coercing quantities incl. the v37 regression, unknown-tenant,
+  bad-metric, oversized, and cross-tenant isolation), the authorization PDP (path-canonicalization parity with
+  the gate so traversal can't escalate, requirement enforcement, malformed-JSON 400, oversized), signed
+  compliance attestation (signature verifies; a flipped control flag breaks it), signed decision webhooks
+  (delivered, signature verifies over the exact body, no secret in the body), agent-budget governance (daily cap
+  enforced, other UAs unaffected), and the ZTNA access portal (unauthenticated refused, gated app hidden from an
+  unentitled session). Runs on memory + sqlite; a negative-control confirms the oracles catch a reintroduced bug.
+
 - **Data-plane design doc (`docs/DATA_PLANE.md`).** Honest plan for the high-performance Rust/WASM data plane:
   the control-plane/data-plane split, candidate hot paths in priority order, the PyO3-extension vs sidecar
   options, and the non-negotiables (pure-Python fallback + byte-parity oracle per primitive, no behavior

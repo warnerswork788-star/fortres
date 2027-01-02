@@ -712,7 +712,7 @@ if the internals it needs are missing).
 
 ### Attack harness
 
-`attacks/run_attacks.py` starts the real server and runs about 410 attacks per store (418 with Redis) over HTTP
+`attacks/run_attacks.py` starts the real server and runs about 440 attacks per store (448 with Redis) over HTTP
 and raw sockets. They cover:
 - session forgery, CSRF, proof-of-work bypass and replay races
 - ban evasion, request smuggling, slowloris, injection and header policy
@@ -721,6 +721,7 @@ and raw sockets. They cover:
 - plug-in mode through real nginx, Caddy, Traefik, Envoy and HAProxy, gateway mode behind real Apache, an ingress-nginx emulation and Traefik-shaped requests
 - the drop-in middleware (ASGI, WSGI under gunicorn, Express, Go, PHP, Rack under Puma, Servlet filter in Jetty)
 - metrics, alerts and the admin API
+- the platform surfaces (`PHASES=platform`): AI gateway (token, model policy, prompt-injection block, server-side provider-key injection), usage metering (strict quantities, tenant isolation), the authorization PDP (path-canonicalization parity with the gate, requirement enforcement), signed compliance attestation (signature + tamper detection), signed decision webhooks (delivery + signature), agent-budget governance, and the ZTNA access portal (auth + entitlement)
 
 Each attack passes when the app defends correctly.
 
@@ -737,6 +738,7 @@ python attacks/pathway_campaign.py --families policy,host --json report.json
 python attacks/run_attacks.py            # memory + sqlite stores
 REDIS_URL=redis://127.0.0.1:6379/15 python attacks/run_attacks.py redis   # also: several copies sharing Redis
 PHASES=nginx,caddy python attacks/run_attacks.py sqlite                    # only some phases
+PHASES=platform python attacks/run_attacks.py memory sqlite                # only the platform-API attacks
 EXPRESS_PATH=/path/to/node_modules/express PHASES=asgi,wsgi,express python attacks/run_attacks.py memory
 ```
 The Redis run empties the given Redis database before each test server: use a spare one. Each proxy phase
