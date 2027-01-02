@@ -29,6 +29,9 @@ def test_model_allowed():
     assert AI.model_allowed("gpt-4o", frozenset({"gpt-4o"})) is True
     assert AI.model_allowed("evil", frozenset({"gpt-4o"})) is False
     assert AI.model_allowed("anything", frozenset()) is True        # empty allowlist = all
+    # a non-string model must never raise (list/dict are unhashable) and is never allowed under an allowlist
+    for bad in (["gpt-4o"], {"x": 1}, 123, None):
+        assert AI.model_allowed(bad, frozenset({"gpt-4o"})) is False
 
 
 def test_prompt_text_extraction():

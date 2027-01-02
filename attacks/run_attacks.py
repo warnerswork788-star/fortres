@@ -4155,6 +4155,13 @@ def _():
     expect(len(echo_hits(AI_UP_PATH)) == before, "a GET was forwarded upstream")
 
 
+@platform_attack("PL08 AI gateway: a non-string model is a 400, never a 500 (type confusion)")
+def _():
+    for bad in (["good-model"], {"bad": 1}, 123):
+        r = pc().post("/.fortress/ai", json={"model": bad, "messages": []}, headers=AUTH(AI_GW_TOKEN))
+        expect(code(r) == 400, "non-string model %r -> %s (want 400, a 500 is a crash)" % (bad, code(r)))
+
+
 # ---- Usage metering (POST /.fortress/meter, Bearer METER_TOKEN, multi-tenant) --------------------------------
 @platform_attack("PL10 meter: no/wrong token is not served")
 def _():
@@ -4267,6 +4274,15 @@ def _():
     r = pc().post("/.fortress/authz", headers=AUTH(AUTHZ_TOKEN),
                   json={"resource": "/x", "action": "GET", "subject": {"sub": "A" * 9000}})
     expect(code(r) == 413, "oversized PDP body not rejected: %s" % code(r))
+
+
+@platform_attack("PL26 PDP: a control-character resource is rejected like the gate (no PDP<->gate drift)")
+def _():
+    # The gate 400s a path with a decoded control char (e.g. %00); the PDP must not 'allow' what the gate blocks.
+    for res in ("/public/..%00/admin", "/public/%00", "/admin%01", "/public/\x00/admin"):
+        r = pc().post("/.fortress/authz", headers=AUTH(AUTHZ_TOKEN),
+                      json={"resource": res, "action": "GET", "subject": {}})
+        expect(code(r) == 400, "PDP authorized a control-char resource %r -> %s (gate 400s it)" % (res, code(r)))
 
 
 # ---- Compliance attestation (GET /.fortress/admin/attest, Bearer ADMIN_TOKEN, ADMIN_NETWORKS) ----------------
