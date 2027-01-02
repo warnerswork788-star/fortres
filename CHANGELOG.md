@@ -5,6 +5,13 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Detection engine / XDR-lite (`fortress/detect.py`, `fortress detect`).** Correlates the security-event /
+  audit stream into incidents -- credential-stuffing, policy/authz probing, block storms, agent abuse -- by
+  counting matching events grouped by ip/subject/agent within a sliding window. Pure and offline (no request-
+  path hooks), run over the audit log: `fortress detect audit.log [--json]` (exit 1 when incidents found).
+  Automated response (auto-ban) is a documented next increment, intentionally not wired unverified. See
+  `docs/DETECTION.md`.
+
 - **LLM / AI gateway (`fortress/ai_gateway.py`).** Route model-provider calls through Fortress
   (`POST /.fortress/ai`, Bearer `AI_GATEWAY_TOKEN`) so AI traffic is governed like everything else: a model
   allowlist (`AI_ALLOWED_MODELS`), heuristic prompt-injection screening (`AI_PROMPT_GUARD` off|flag|block),
