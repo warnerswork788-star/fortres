@@ -11,6 +11,8 @@ sys.path.insert(0, ROOT)
 
 from fortress import workload_ca as CA   # noqa: E402
 
+pytest.importorskip("cryptography")      # optional dep; skip where it isn't installed (e.g. the lean coverage job)
+
 SPIFFE = "spiffe://acme/ns/prod/sa/api"
 
 

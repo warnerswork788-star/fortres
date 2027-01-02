@@ -13,18 +13,33 @@ from __future__ import annotations
 
 import datetime as _dt
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-
-_PEM = serialization.Encoding.PEM
-_P8 = serialization.PrivateFormat.PKCS8
-_NOENC = serialization.NoEncryption()
-
 
 class CAError(Exception):
     pass
+
+
+# cryptography is an OPTIONAL dependency in this project (shared with webauthn/envelope). Import it lazily so the
+# module still loads in a lean environment (e.g. the coverage job); every public function checks availability.
+try:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    _PEM = serialization.Encoding.PEM
+    _P8 = serialization.PrivateFormat.PKCS8
+    _NOENC = serialization.NoEncryption()
+    _HAVE_CRYPTO = True
+except ImportError:
+    _HAVE_CRYPTO = False
+
+
+def available():
+    return _HAVE_CRYPTO
+
+
+def _require():
+    if not _HAVE_CRYPTO:
+        raise CAError("the workload CA requires the optional 'cryptography' package")
 
 
 def _key_pem(key):
@@ -37,6 +52,7 @@ def _utcnow():
 
 def self_signed_ca(common_name="Fortress Workload CA", days=3650):
     """Bootstrap an EC self-signed CA. Returns (ca_cert_pem, ca_key_pem). Keep the key offline/in an HSM in prod."""
+    _require()
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
     now = _utcnow()
@@ -57,6 +73,7 @@ def self_signed_ca(common_name="Fortress Workload CA", days=3650):
 
 def issue(spiffe_id, ca_cert_pem, ca_key_pem, ttl_seconds=3600):
     """Issue a short-lived leaf cert for `spiffe_id`, signed by the CA. Returns (cert_pem, key_pem)."""
+    _require()
     if not isinstance(spiffe_id, str) or not spiffe_id.startswith("spiffe://") or len(spiffe_id) > 2048:
         raise CAError("spiffe_id must be a spiffe:// URI")
     try:
@@ -84,6 +101,8 @@ def issue(spiffe_id, ca_cert_pem, ca_key_pem, ttl_seconds=3600):
 
 def spiffe_id_of(cert_pem):
     """The SPIFFE URI in a leaf's SAN, or None."""
+    if not _HAVE_CRYPTO:
+        return None
     try:
         cert = x509.load_pem_x509_certificate(cert_pem)
         san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
@@ -97,6 +116,8 @@ def spiffe_id_of(cert_pem):
 
 def verify(cert_pem, ca_cert_pem, now=None):
     """(ok, reason): leaf is signed by the CA (EC) and within its validity window. `now` overridable for tests."""
+    if not _HAVE_CRYPTO:
+        return False, "cryptography not installed"
     try:
         cert = x509.load_pem_x509_certificate(cert_pem)
         ca_cert = x509.load_pem_x509_certificate(ca_cert_pem)
