@@ -3,7 +3,13 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
-## Unreleased
+## v37 — 2027-01-02
+
+Platform expansion: Fortress grows from a hardened L7 gateway into a coherent application-security **platform**.
+Seven new, independently-flagged capabilities (all default-off, so existing deployments are unchanged), plus the
+version-from-tag fix. Highlights: AI/agent governance (passports + per-agent budgets), a standalone authorization
+API (PDP), the SSRF/egress guard as a reusable library + screening sidecar, a signed runtime compliance
+attestation, a usage-metering & billing API, an identity-aware ZTNA access portal, and signed decision webhooks.
 
 - **Decision webhooks: a programmable data-plane hook.** With `WEBHOOK_URL` set, Fortress pushes a compact,
   already-redacted JSON event for notable gate decisions (block, policy/agent denial, authz decision, shadow
