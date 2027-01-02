@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Ops dashboard (`fortress dashboard`, `fortress/ui/dashboard.html`).** A read-only, self-contained (no
+  framework, CSP-safe) web UI that renders live health (`selfcheck`), the signed attestation's enforced
+  controls, audit-chain integrity, and per-tenant billing from the admin API; the ADMIN_TOKEN stays in the
+  browser tab. Verified by a headless-Chromium Playwright smoke (`scripts/dashboard_smoke.js`) plus static
+  render-target checks. Read-only for now (mutation actions are the next increment). See `docs/DASHBOARD.md`.
+
 - **Terraform provider (`terraform-provider-fortress/`).** Manage Fortress as Terraform resources; the first
   resource, `fortress_tenant`, drives the multi-tenant control plane through the admin API (upsert on
   create/update, list-backed read, remove on delete; secret marked sensitive). Go/terraform-plugin-framework
