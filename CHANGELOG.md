@@ -5,6 +5,14 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Hardening from live red-teaming (two fixes).** A fresh break-in battery against a live gateway found: (1) the
+  **authorization PDP** would `allow` a resource containing a decoded control character (e.g. `/public/..%00/admin`)
+  that the **gate itself rejects with 400** -- a PDP<->gate drift; the PDP now applies the gate's control-char rule
+  (`CTRL`) to the resource and its canonical form and returns 400, so it never authorizes a path the gate blocks.
+  (2) The **AI gateway** raised `TypeError`->HTTP 500 on a non-string `model` (a JSON list/dict is unhashable);
+  it now returns 400 for a non-string/empty model and `model_allowed()` is hardened. Both are covered by new
+  `PHASES=platform` attacks (PL08, PL26) and a unit test. No authentication/authorization bypass was found.
+
 - **Pen-test suite now attacks the platform surfaces (`attacks/run_attacks.py`, `PHASES=platform`).** 29 new
   adversarial checks against a live multi-tenant gateway exercise the AI gateway (token gate, model allowlist,
   prompt-injection block, server-side provider-key injection with the caller's token never forwarded, oversized

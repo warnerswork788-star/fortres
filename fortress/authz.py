@@ -24,8 +24,9 @@ import logging
 from starlette.responses import JSONResponse
 
 from . import policy
-from .config import POLICY_DEFAULT
+from .config import CTRL, POLICY_DEFAULT
 from .observability import security_event
+from .pathrules import canon
 
 _MAX_BODY = 8192
 
@@ -70,6 +71,11 @@ async def authz(scope, receive, send):
     if not (isinstance(resource, str) and resource.startswith("/")
             and isinstance(action, str) and action and isinstance(subject, dict)):
         return await reply(400, {"detail": "resource (path starting with '/'), action (method), subject (object)."})
+    # Mirror the gate: a path carrying control characters (e.g. a decoded %00) is rejected, never authorized --
+    # otherwise the PDP would 'allow' a request the gate would 400, which is exactly the PDP<->gate drift this
+    # endpoint promises never to have. Check the raw resource and its canonical (decoded) form.
+    if CTRL.search(resource) or CTRL.search(canon(resource)):
+        return await reply(400, {"detail": "resource contains control characters"})
 
     identity = _identity(subject) if subject else None
     allow, reason = policy.decide_with(policy.RULES, POLICY_DEFAULT, resource, action.upper(), identity)

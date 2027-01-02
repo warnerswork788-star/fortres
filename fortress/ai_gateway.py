@@ -50,9 +50,12 @@ def enabled():
 
 
 def model_allowed(model, allow=None):
-    """True if `model` is permitted. An empty allowlist permits any model."""
+    """True if `model` is permitted. An empty allowlist permits any model. A non-string model is never allowed
+    (and never reaches `in`, which would raise on an unhashable list/dict)."""
     allow = AI_ALLOWED_MODELS if allow is None else allow
-    return (not allow) or (model in allow)
+    if not allow:
+        return True
+    return isinstance(model, str) and model in allow
 
 
 def scan_prompt(text, patterns=None):
@@ -98,6 +101,9 @@ async def ai(scope, receive, send):
         return await reply(400, {"detail": "JSON object expected."})
 
     model = body.get("model")
+    if not isinstance(model, str) or not model:
+        security_event("ai_gateway", logging.WARNING, "ai: non-string model", decision="deny-model")
+        return await reply(400, {"detail": "model must be a non-empty string."})
     if not model_allowed(model):
         security_event("ai_gateway", logging.WARNING, "ai: model %s not allowed", model, decision="deny-model")
         return await reply(403, {"detail": "Model not permitted."})
