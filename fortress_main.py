@@ -19,6 +19,7 @@ Usage:
   fortress attest <build|verify> [args...]
   fortress detect <audit.log> [--json]
   fortress dlp <file|-> [--redact|--json]
+  fortress dashboard [--host H] [--port P]
   fortress ca <init|issue|verify> [args...]
   fortress egress-proxy [--host H] [--port P] [--allow h,cidr]
   fortress firewall <args...>
@@ -116,6 +117,7 @@ COMMANDS = {
     "attest": lambda a: _tool("attest", a),
     "detect": lambda a: _tool("detect", a),
     "dlp": lambda a: _tool("dlp", a),
+    "dashboard": lambda a: _tool("dashboard", a),
     "ca": lambda a: _tool("workload_ca", a),
     "egress-proxy": lambda a: _tool("egress_proxy", a),
     "firewall": lambda a: _tool("fortress_firewall", a),

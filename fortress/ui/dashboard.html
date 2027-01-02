@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fortress — ops dashboard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{font:14px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#1a1a1a}
+ h1{font-size:1.3rem}h2{font-size:1rem;margin:1.4rem 0 .4rem}
+ .bar{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-bottom:1rem}
+ input{padding:.45rem .6rem;border:1px solid #ccc;border-radius:8px;font:inherit}
+ input#base{flex:1;min-width:16rem}button{padding:.45rem .9rem;border:1px solid #888;border-radius:8px;background:#fafafa;cursor:pointer}
+ table{border-collapse:collapse;width:100%}td,th{border:1px solid #e3e3e3;padding:.35rem .6rem;text-align:left;font-size:.9rem}
+ .card{border:1px solid #e3e3e3;border-radius:10px;padding:.8rem 1rem;margin:.6rem 0}
+ .ok{color:#137333}.bad{color:#c5221f}.muted{color:#777}.pill{display:inline-block;padding:0 .5rem;border-radius:999px;font-size:.8rem}
+ .on{background:#e6f4ea;color:#137333}.off{background:#f1f3f4;color:#777}
+ #err{color:#c5221f}
+</style>
+</head>
+<body>
+<h1>Fortress <span class="muted">ops dashboard</span></h1>
+<p class="muted">Read-only. Enter your gateway URL and <code>ADMIN_TOKEN</code>; everything is fetched live from
+the admin API. The token stays in this tab (sessionStorage) and is sent only as a Bearer header.</p>
+<div class="bar">
+ <input id="base" placeholder="https://gateway.example.com" autocomplete="off">
+ <input id="token" type="password" placeholder="ADMIN_TOKEN" autocomplete="off">
+ <button id="load">Load</button>
+</div>
+<div id="err"></div>
+<div id="out" hidden>
+ <h2>Health</h2><div id="health" class="card"></div>
+ <h2>Enforced controls (signed attestation)</h2><div id="controls" class="card"></div>
+ <h2>Audit chain</h2><div id="audit" class="card"></div>
+ <h2>Billing (month)</h2><div id="billing" class="card"></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+function prefix(base){ return base.includes("://")&&base.replace(/\/+$/,"").endsWith("/security")?"":""; }
+async function get(base,tok,path){
+  const r=await fetch(base.replace(/\/+$/,"")+path,{headers:{Authorization:"Bearer "+tok}});
+  if(!r.ok) throw new Error(path+" → HTTP "+r.status);
+  return r.json();
+}
+function pill(on){return '<span class="pill '+(on?'on':'off')+'">'+(on?'on':'off')+'</span>';}
+async function load(){
+  const base=$("base").value.trim(), tok=$("token").value.trim();
+  $("err").textContent=""; if(!base||!tok){$("err").textContent="Enter a gateway URL and token.";return;}
+  sessionStorage.setItem("fortress_base",base);
+  const P=base.replace(/\/+$/,"").endsWith("/security")?"/security":"/.fortress";
+  try{
+    const [health,att]=await Promise.all([get(base,tok,P+"/admin/selfcheck"),get(base,tok,P+"/admin/attest")]);
+    $("out").hidden=false;
+    $("health").innerHTML='<b class="'+(health.ok?'ok':'bad')+'">'+(health.ok?'healthy':'degraded')+'</b>'+
+      '<table><tr><th>component</th><th>state</th></tr>'+
+      Object.entries(health.components||{}).map(([k,v])=>'<tr><td>'+k+'</td><td>'+String(v)+'</td></tr>').join('')+'</table>';
+    $("controls").innerHTML='<table><tr><th>control</th><th></th></tr>'+
+      Object.entries(att.controls||{}).map(([k,v])=>'<tr><td>'+k+'</td><td>'+pill(!!v)+'</td></tr>').join('')+'</table>';
+    const a=att.audit||{};
+    $("audit").innerHTML='chain intact: <b class="'+(a.chain_intact?'ok':'bad')+'">'+String(a.chain_intact)+
+      '</b> · events: '+(a.events_total||0);
+    try{
+      const bill=await get(base,tok,P+"/admin/billing?period=month");
+      const rows=Object.entries(bill.billing||{});
+      $("billing").innerHTML=rows.length?('<table><tr><th>tenant</th><th>cost</th></tr>'+
+        rows.map(([t,d])=>'<tr><td>'+t+'</td><td>'+(d.cost||0)+'</td></tr>').join('')+'</table>'):'<span class="muted">no tenants</span>';
+    }catch(e){$("billing").innerHTML='<span class="muted">unavailable ('+e.message+')</span>';}
+  }catch(e){$("err").textContent="Error: "+e.message;}
+}
+$("load").addEventListener("click",load);
+$("base").value=sessionStorage.getItem("fortress_base")||"";
+</script>
+</body>
+</html>
