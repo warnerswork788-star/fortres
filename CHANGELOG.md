@@ -3,6 +3,14 @@
 Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the signed-image release workflow
 (build + SBOM + SLSA provenance + cosign keyless signing). This file records notable changes per release.
 
+## Unreleased
+
+- **Project & release hygiene.** Added `.github/CODEOWNERS` and `CONTRIBUTING.md`; a `release-guard` workflow that
+  fails a `v*` tag which is not the tip of `main` — closing the tag-on-wrong-commit class — plus `RELEASING.md`;
+  and `docker-compose.platform.yml` + `docs/REFERENCE_DEPLOY.md`, a Redis-backed reference stack that exercises
+  the PDP, access portal and metering. (Operators: enable a branch-protection review rule on `main` to activate
+  CODEOWNERS.)
+
 ## v37 — 2027-01-02
 
 Platform expansion: Fortress grows from a hardened L7 gateway into a coherent application-security **platform**.

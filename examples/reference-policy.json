@@ -1,0 +1,7 @@
+{
+  "rules": [
+    {"path": "/admin", "methods": ["*"], "require": {"groups": ["admins"]}},
+    {"path": "/reports", "methods": ["GET"], "require": {"roles": ["analyst"]}},
+    {"path": "/health", "methods": ["GET"], "require": {}}
+  ]
+}
