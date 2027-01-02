@@ -51,9 +51,7 @@ async def meter(scope, receive, send):
         return await reply(400, {"detail": "tenant (str) and metric (str) required."})
     if not metering._ok_metric(metric):
         return await reply(400, {"detail": "invalid metric name (lowercase [a-z0-9_-.], <=64 chars)"})
-    try:
-        qty = int(qty)
-    except (TypeError, ValueError):
+    if not isinstance(qty, int) or isinstance(qty, bool):      # strict: reject "5", 1.5, true -- no coercion
         return await reply(400, {"detail": "quantity must be an integer"})
     if not 1 <= qty <= 10 ** 9:
         return await reply(400, {"detail": "quantity out of range"})
