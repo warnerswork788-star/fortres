@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Data-plane design doc (`docs/DATA_PLANE.md`).** Honest plan for the high-performance Rust/WASM data plane:
+  the control-plane/data-plane split, candidate hot paths in priority order, the PyO3-extension vs sidecar
+  options, and the non-negotiables (pure-Python fallback + byte-parity oracle per primitive, no behavior
+  change). Records that the one proven hot path (CIDR membership) is already accelerated, and that a full
+  rewrite is a deliberate, load-tested effort — not an autonomous slice. No code change.
+
 - **Ops dashboard (`fortress dashboard`, `fortress/ui/dashboard.html`).** A read-only, self-contained (no
   framework, CSP-safe) web UI that renders live health (`selfcheck`), the signed attestation's enforced
   controls, audit-chain integrity, and per-tenant billing from the admin API; the ADMIN_TOKEN stays in the
