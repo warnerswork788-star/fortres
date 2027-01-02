@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Workload identity / internal PKI (`fortress/workload_ca.py`, `fortress ca`).** A small internal CA that
+  issues short-lived EC mTLS leaf certs with a SPIFFE identity URI in the SAN -- extending zero-trust from users
+  to workloads. `fortress ca init|issue|verify`; library `self_signed_ca/issue/verify/spiffe_id_of`. TTL clamped
+  to <=90d, keys written 0600. Issuance+verification core is unit-tested; an issuance API + auto-rotation is the
+  documented next increment. See `docs/WORKLOAD_PKI.md`.
+
 - **DLP scanner (`fortress/dlp.py`, `fortress dlp`).** Find and mask sensitive data classes in text -- credit
   cards (Luhn-validated), US SSNs, AWS keys, JWTs, PEM private keys, bearer tokens, emails. Pure/offline:
   `fortress dlp <file|-> [--json|--redact]` (exit 1 when sensitive data is found, for export/CI gates);
