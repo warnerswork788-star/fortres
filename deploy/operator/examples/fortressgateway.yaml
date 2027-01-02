@@ -1,0 +1,26 @@
+# A Secret the gateway reads, then a FortressGateway the operator reconciles into a Deployment + Service.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: fortress-secrets
+  namespace: default
+type: Opaque
+stringData:
+  SERVER_SECRET: "replace-with-32+-random-characters-0123456789"
+  GATEWAY_SECRET: "replace-with-32+-random-characters-abcdef0123"
+---
+apiVersion: fortress.dev/v1alpha1
+kind: FortressGateway
+metadata:
+  name: edge
+  namespace: default
+spec:
+  image: ghcr.io/warnerswork788-star/fortres:v37
+  replicas: 2
+  allowedHosts: "app.example.com"
+  upstreamUrl: "http://app:80"
+  serverSecret:  {secretName: fortress-secrets, key: SERVER_SECRET}
+  gatewaySecret: {secretName: fortress-secrets, key: GATEWAY_SECRET}
+  env:
+    AI_SCRAPER_POLICY: "limit"
+  service: {type: ClusterIP, port: 8000}

@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Kubernetes operator + `FortressGateway` CRD (alpha, `fortress.dev/v1alpha1`).** Declare a gateway as a K8s
+  custom resource; the operator reconciles it into an owner-referenced Deployment + Service. The CR→manifests
+  translation (`fortress_operator/reconcile.py`) is pure and unit-tested; the live reconcile is verified on kind
+  (`deploy/operator/e2e.sh`). Install manifests, RBAC, Dockerfile and an example under `deploy/operator/`. The
+  cloud-native adoption path. See `docs/OPERATOR.md`.
+
 - **Python SDK (`sdk/python`, `pip install fortress-sdk`).** A dependency-free client (stdlib only) for the
   platform APIs — `FortressClient.authorize()` (PDP) and `.meter()` (usage) — plus `verify_webhook()` and
   `verify_attestation()` that reproduce the server's HMAC exactly, so receivers can trust decision webhooks and

@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fortress-operator
+  namespace: default
+  labels: {app.kubernetes.io/name: fortress-operator}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: fortress-operator}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: fortress-operator}}
+    spec:
+      serviceAccountName: fortress-operator
+      containers:
+        - name: operator
+          image: ghcr.io/warnerswork788-star/fortres-operator:latest   # build from deploy/operator/Dockerfile
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: {drop: ["ALL"]}
