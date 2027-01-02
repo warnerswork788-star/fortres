@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **DLP scanner (`fortress/dlp.py`, `fortress dlp`).** Find and mask sensitive data classes in text -- credit
+  cards (Luhn-validated), US SSNs, AWS keys, JWTs, PEM private keys, bearer tokens, emails. Pure/offline:
+  `fortress dlp <file|-> [--json|--redact]` (exit 1 when sensitive data is found, for export/CI gates);
+  `findings()`/`redact()`/`scan_json()` as a library. Findings never echo the full secret. Live response-body
+  wiring is the documented next increment. The egress counterpart to the gate's ingress controls. See `docs/DLP.md`.
+
 - **Detection engine / XDR-lite (`fortress/detect.py`, `fortress detect`).** Correlates the security-event /
   audit stream into incidents -- credential-stuffing, policy/authz probing, block storms, agent abuse -- by
   counting matching events grouped by ip/subject/agent within a sliding window. Pure and offline (no request-
