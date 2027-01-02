@@ -5,6 +5,13 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **LLM / AI gateway (`fortress/ai_gateway.py`).** Route model-provider calls through Fortress
+  (`POST /.fortress/ai`, Bearer `AI_GATEWAY_TOKEN`) so AI traffic is governed like everything else: a model
+  allowlist (`AI_ALLOWED_MODELS`), heuristic prompt-injection screening (`AI_PROMPT_GUARD` off|flag|block),
+  per-tenant metering of `ai_request`/`ai_tokens`, and SSRF screening of the provider URL. The provider key
+  (`AI_UPSTREAM_KEY`) lives only in Fortress, never reaching the caller. Builds on agent governance + metering +
+  egress. Off unless `AI_GATEWAY_TOKEN` and `AI_UPSTREAM` are set. See `docs/AI_GATEWAY.md`.
+
 - **Kubernetes operator + `FortressGateway` CRD (alpha, `fortress.dev/v1alpha1`).** Declare a gateway as a K8s
   custom resource; the operator reconciles it into an owner-referenced Deployment + Service. The CR→manifests
   translation (`fortress_operator/reconcile.py`) is pure and unit-tested; the live reconcile is verified on kind

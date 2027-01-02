@@ -439,6 +439,19 @@ except ValueError as e:
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 WEBHOOK_EVENTS = frozenset(x.strip() for x in os.getenv("WEBHOOK_EVENTS", "").split(",") if x.strip())
 WEBHOOK_SIGNING_KEY = os.getenv("WEBHOOK_SIGNING_KEY", "").strip()
+
+# LLM / AI gateway (fortress/ai_gateway.py): route model-provider calls through the gate so AI traffic is
+# governed like everything else -- model allowlist, prompt-injection screening, metering, egress screening.
+# Off unless AI_GATEWAY_TOKEN and AI_UPSTREAM are set. AI_UPSTREAM_KEY is the provider key (sent to the provider,
+# never returned to the caller). See docs/AI_GATEWAY.md.
+AI_GATEWAY_PATH = SEC + "/ai"
+AI_GATEWAY_TOKEN = os.getenv("AI_GATEWAY_TOKEN", "").strip()
+AI_UPSTREAM = os.getenv("AI_UPSTREAM", "").strip()
+AI_UPSTREAM_KEY = os.getenv("AI_UPSTREAM_KEY", "").strip()
+AI_ALLOWED_MODELS = frozenset(x.strip() for x in os.getenv("AI_ALLOWED_MODELS", "").split(",") if x.strip())
+AI_PROMPT_GUARD = os.getenv("AI_PROMPT_GUARD", "flag").strip().lower()
+if AI_PROMPT_GUARD not in ("off", "flag", "block"):
+    sys.exit("AI_PROMPT_GUARD must be off|flag|block.")
 _OWN = {SEC + "/challenge", SEC + "/verify", SEC + "/csrf"} | ({SEC + "/page"} if EDGE else set())
 PUBLIC = _OWN | {HEALTH, READY} | (set() if EDGE else {"/", "/robots.txt"})
 # A banned IP without a session may reach only what it needs to appeal (load the page, solve a harder PoW).
