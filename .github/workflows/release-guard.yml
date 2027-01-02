@@ -1,0 +1,33 @@
+name: release-guard
+# On a v* tag push, verify the tag points at the current tip of main. A tag placed on the wrong commit -- the
+# v34/v35/v36 class of mistake, where `fortress version` then disagreed with the tag -- shows up here as an
+# immediate red check on the release, instead of a silent version/commit mismatch discovered later. It only
+# observes (it cannot un-cut a tag), but it makes the mistake impossible to miss.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  tag-on-main:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Fetch main
+        run: git fetch --no-tags --depth=1 origin main
+      - name: Tag must be the tip of main
+        shell: bash
+        run: |
+          tag_sha="$(git rev-parse HEAD)"
+          main_sha="$(git rev-parse FETCH_HEAD)"
+          echo "tag ${GITHUB_REF_NAME} -> ${tag_sha}"
+          echo "origin/main           -> ${main_sha}"
+          if [ "$tag_sha" != "$main_sha" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is NOT the tip of main (${main_sha:0:9}). You likely tagged the wrong commit; delete the tag and its release, then re-cut the tag from main. See RELEASING.md."
+            exit 1
+          fi
+          echo "OK: ${GITHUB_REF_NAME} is the tip of main."
