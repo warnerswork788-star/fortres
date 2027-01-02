@@ -5,6 +5,12 @@ Fortress is released as sequential `vN` tags; pushing a `v*` tag triggers the si
 
 ## Unreleased
 
+- **Terraform provider (`terraform-provider-fortress/`).** Manage Fortress as Terraform resources; the first
+  resource, `fortress_tenant`, drives the multi-tenant control plane through the admin API (upsert on
+  create/update, list-backed read, remove on delete; secret marked sensitive). Go/terraform-plugin-framework
+  v1.13; the admin-API client is unit-tested against an httptest mock and the provider builds + `go vet`s clean
+  (acceptance tests need the terraform binary). See `terraform-provider-fortress/README.md`.
+
 - **Workload identity / internal PKI (`fortress/workload_ca.py`, `fortress ca`).** A small internal CA that
   issues short-lived EC mTLS leaf certs with a SPIFFE identity URI in the SAN -- extending zero-trust from users
   to workloads. `fortress ca init|issue|verify`; library `self_signed_ca/issue/verify/spiffe_id_of`. TTL clamped
